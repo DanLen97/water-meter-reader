@@ -1,11 +1,13 @@
-.git
-.venv
-__pycache__
-**/__pycache__
-*.pyc
-data
-tests
-docs
-.github
-.env
-.env.*
+# Default deny, including private prototypes, photos, data and credentials,
+# even if someone places them inside a production source directory.
+**
+!Dockerfile
+!requirements.txt
+!reader/__init__.py
+!reader/app.py
+!reader/security.py
+!reader/store.py
+!reader/volume.py
+!web/index.html
+!web/app.js
+!web/styles.css

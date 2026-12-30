@@ -1,0 +1,26 @@
+"""Protect the explicit public build-context boundary (Docker verifies it in CI)."""
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+PUBLIC_BUILD_FILES = {
+    "Dockerfile",
+    "requirements.txt",
+    "reader/__init__.py",
+    "reader/app.py",
+    "reader/security.py",
+    "reader/store.py",
+    "reader/volume.py",
+    "web/index.html",
+    "web/app.js",
+    "web/styles.css",
+}
+
+
+class BuildContextPolicyTests(unittest.TestCase):
+    def test_only_exact_public_files_may_reenter_build_context(self):
+        rules = [line.strip() for line in (ROOT / ".dockerignore").read_text().splitlines()
+                 if line.strip() and not line.startswith("#")]
+        self.assertEqual(rules[0], "**")
+        self.assertEqual(len(rules), len(PUBLIC_BUILD_FILES) + 1)
+        self.assertEqual(set(rules[1:]), {"!" + path for path in PUBLIC_BUILD_FILES})

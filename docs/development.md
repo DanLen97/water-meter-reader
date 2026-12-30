@@ -21,6 +21,12 @@ stops the service without deleting this volume; `docker compose up -d`
 starts it again and preserves the meter IDs and configuration. Do not use
 `down --volumes` unless you deliberately want to erase the demo database.
 
+The Docker build context uses a default-deny allowlist of exact public runtime
+files. Local prototypes, credentials, data/photos and unexpected files inside
+source directories are excluded. If a later feature adds a runtime file, add
+its exact public path to `.dockerignore` and the context policy test; CI also
+checks Docker's real context handling with synthetic private canaries.
+
 The service runs as UID/GID 10001 in a non-root container with a read-only
 root filesystem and its named volume writable. The default published port
 binds only to the loopback interface. To access from a trusted private LAN,
