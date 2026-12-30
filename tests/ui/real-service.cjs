@@ -99,6 +99,7 @@ test("real app serves the private demo workspace and persists browser-created co
     await page.getByRole("heading",{name:"Kitchen",exact:true}).waitFor();
     await page.getByText("Not set",{exact:true}).waitFor();
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByLabel("Meter name").fill("Synthetic browser meter");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:syntheticJpeg(400,300,[40,90,120])});
