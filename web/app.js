@@ -3,6 +3,7 @@ import {orientationFrame,reprojectGeometry,pointFromClient,moveRegion,resizeRegi
   appendRegion,replaceRegion,removeRegion,reorderRegion,setDialPoint,dialCalibrationValid,regionInsideSource,jpegHeaderDimensions,coordinateUnit}
   from "/calibration-geometry.mjs";
 import {recognitionDiagnostic} from "/recognition-diagnostic.mjs";
+import {readingPanel,resumeReview} from "/reading-history.mjs";
 
 const API = "/api/v1/meters";
 const maxMillilitres = 9223372036854775807n;
@@ -159,7 +160,7 @@ function meterNavigation() {
     className:"meter-nav","aria-current":String(state.page==="meter"&&state.selectedId===meter.id),disabled:state.mutation
   }));
   [...desktop.querySelectorAll(".meter-nav")].forEach((item,index)=>{
-    const meter=state.meters[index];item.append(element("strong",{},meter.name),element("small",{},t("Demo","Demo")));
+    const meter=state.meters[index];item.append(element("strong",{},meter.name),element("small",{},t("Lokal","Local")));
   });
   desktop.append(element("div",{className:"rail-footer"},
     element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),
@@ -174,21 +175,10 @@ function meterNavigation() {
   return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
 }
 function overviewView(record) {
-  return element("div",{className:"content"},
-    element("section",{className:"section"},
-      element("div",{className:"reading-status"},
-        element("p",{className:"readout-label"},t("Letzte bestätigte Messung","Last confirmed reading")),
-        element("p",{className:"readout empty","aria-hidden":"true"},"—"),
-        paragraph(t("Noch keine bestätigte Messung","No confirmed reading yet")),
-        paragraph(t("Dieser Zähler verwendet nur Demo-Daten. Es werden keine Messungen durchgeführt.","This meter uses demo data only. No measurements are performed."),"muted small"))),
-    element("section",{className:"section"},
-      element("p",{className:"readout-label"},t("Manueller Demo-Ausgangswert","Manual demo baseline")),
-      element("p",{className:"readout"},displayVolume(record.baseline_m3)),
-      paragraph(t("Ein Ausgangswert ist keine aufgezeichnete Messung.","A baseline is not a recorded reading."),"muted small")));
+  return readingPanel({meterId:record.id,language,request,isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
 }
-function historyView() {
-  return element("div",{className:"content"},element("h2",{},t("Verlauf","History")),
-    paragraph(t("Keine Messungen vorhanden.","No readings available."),"muted"));
+function historyView(record) {
+  return readingPanel({meterId:record.id,language,history:true,request,isCurrent:()=>state.page==='meter'&&state.tab==='history'&&state.record?.id===record.id});
 }
 function baselineInput(value) {
   return value === null ? "" : language === "de" ? value.replace(".",",") : value;
@@ -576,7 +566,7 @@ const calibrationEntries=new Map();
 const configurationUrl=id=>meterUrl(id)+"/configuration";
 const defaultOrientation=()=>({quarter_turns:0,fine_millidegrees:0});
 const emptyGeometry=()=>({digits:[],dials:[]});
-const defaultOperation=()=>({interval_seconds:300,max_rate_m3_per_hour:"",frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:"",confirmBaseline:false});
+const defaultOperation=()=>({interval_seconds:300,max_rate_m3_per_hour:"",frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:"",confirmBaseline:false,enabled:false,rollover_capacity_m3:"",refreshBaseline:false});
 const clone=value=>structuredClone(value);
 const sameOrientation=(a,b)=>a.quarter_turns===b.quarter_turns&&a.fine_millidegrees===b.fine_millidegrees;
 function calibrationEntry(id){
@@ -625,7 +615,7 @@ function configurationRecord(value,id){
     !Array.isArray(value.digits)||!Array.isArray(value.dials)||!value.operation)throw new Error("invalid configuration response");
   const o=value.operation;
   if(!Number.isInteger(o.interval_seconds)||!Number.isInteger(o.frames_per_attempt)||!Number.isInteger(o.retry_count)||
-    typeof o.ha_included!=="boolean"||typeof o.baseline_confirmed!=="boolean"||
+    typeof o.ha_included!=="boolean"||typeof o.baseline_confirmed!=="boolean"||typeof o.enabled!=="boolean"||!(o.rollover_capacity_m3===null||canonicalDecimal(o.rollover_capacity_m3)===o.rollover_capacity_m3)||
     !(o.baseline_m3===null||canonicalDecimal(o.baseline_m3)===o.baseline_m3)||
     !(o.max_rate_m3_per_hour===null||canonicalDecimal(o.max_rate_m3_per_hour)===o.max_rate_m3_per_hour))throw new Error("invalid operation response");
   if(value.reference!==null){
@@ -641,7 +631,7 @@ function configurationRecord(value,id){
 function configToMeter(config){return meterRecord({id:config.id,name:config.name,source_id:config.source_id,mode:"demo",baseline_m3:config.operation.baseline_m3});}
 function operationFromConfig(config){
   const o=config.operation;
-  return {...o,baseline_m3:baselineInput(o.baseline_m3),max_rate_m3_per_hour:baselineInput(o.max_rate_m3_per_hour),confirmBaseline:false};
+  return {...o,baseline_m3:baselineInput(o.baseline_m3),max_rate_m3_per_hour:baselineInput(o.max_rate_m3_per_hour),rollover_capacity_m3:baselineInput(o.rollover_capacity_m3),confirmBaseline:false,refreshBaseline:false};
 }
 function applyCalibration(entry,config,changed=null){invalidateProposals(entry);
   const old=entry.config;
@@ -1165,6 +1155,7 @@ function baselineCompatibility(entry,baseline){
 }
 function operationData(entry,requireComplete=false){
   const o=entry.operation,raw=o.baseline_m3.trim(),rate=o.max_rate_m3_per_hour.trim();
+  const capacityRaw=o.rollover_capacity_m3.trim(),capacity=capacityRaw===""?null:canonicalDecimal(capacityRaw.replace(",","."));
   const baseline=raw===""?null:canonicalDecimal(raw.replace(",","."));
   const maxRate=rate===""?null:canonicalDecimal(rate.replace(",","."));
   const interval=Number(o.interval_seconds),frames=Number(o.frames_per_attempt),retries=Number(o.retry_count);
@@ -1173,14 +1164,17 @@ function operationData(entry,requireComplete=false){
      !Number.isInteger(interval)||interval<30||interval>86400||!Number.isInteger(frames)||frames<2||frames>10||
      String(o.retry_count).trim()===""||!Number.isInteger(retries)||retries<0||retries>5)return {error:"operation_invalid"};
   if((requireComplete||o.confirmBaseline)&&(baseline===null||!o.confirmBaseline))return {error:"baseline_review"};if(o.confirmBaseline){const error=baselineCompatibility(entry,baseline);if(error)return {error};}
-  return {operation:{interval_seconds:interval,max_rate_m3_per_hour:maxRate,frames_per_attempt:frames,retry_count:retries,ha_included:!!o.ha_included,baseline_m3:baseline},confirm_baseline:!!o.confirmBaseline};
+  if(capacityRaw!==''&&(capacity===null||capacity==='0'||!completeGeometryValid(entry.geometry,currentFrame(entry))))return {error:'operation_invalid'};
+  if(capacity!==null){const [w,f='']=capacity.split('.');const ml=BigInt(w)*1000000n+BigInt(f.padEnd(6,'0'));const places=[...entry.geometry.digits,...entry.geometry.dials].map(r=>10n**BigInt(r.exponent+6));if(ml!==9n*places.reduce((a,b)=>a+b,0n)+places.at(-1))return {error:'operation_invalid'};}
+  if(o.enabled&&(o.confirmBaseline||o.refreshBaseline||baseline!==entry.config?.operation.baseline_m3||!entry.config?.source_id||!entry.config?.operation.baseline_confirmed||entry.config?.calibration_status!=='confirmed'||entry.config?.operation.baseline_confirmation_error||!maxRate||entry.dirty?.source||entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials))return {error:'operation_invalid'};
+  return {operation:{interval_seconds:interval,max_rate_m3_per_hour:maxRate,frames_per_attempt:frames,retry_count:retries,ha_included:!!o.ha_included,baseline_m3:baseline,enabled:!requireComplete&&!!o.enabled,rollover_capacity_m3:capacity},confirm_baseline:!!o.confirmBaseline,...(o.refreshBaseline&&o.confirmBaseline?{refresh_baseline:true}:{})};
 }
 function checkbox(label,id,checked,change,disabled=false){
   return element("label",{className:"calibration-check",for:id},element("input",{id,type:"checkbox",checked,disabled:state.mutation||disabled,onChange:e=>change(e.target.checked)}),label);
 }
 function operationView(entry,wizard=false){
   const o=entry.operation;
-  const change=(key,value)=>{invalidateProposals(entry,{pendingOnly:true});o[key]=value;if(entry.dirty)entry.dirty.operation=true;if(key==="baseline_m3"){o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;}};
+  const change=(key,value)=>{invalidateProposals(entry,{pendingOnly:true});o[key]=value;if(entry.dirty)entry.dirty.operation=true;if(key==="baseline_m3"){o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&!value){o.refreshBaseline=false;const fresh=document.querySelector("#refresh-baseline");if(fresh)fresh.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&value||key==="refreshBaseline"&&value){o.enabled=false;const enabled=document.querySelector("#enable-acquisition");if(enabled)enabled.checked=false;}};
   const fieldFor=(label,key,opts={})=>field(label,"op-"+key,String(o[key]),v=>change(key,v),opts);
   return element("div",{className:"form-area"},
     element("h2",{},t("Ausgangswert & Plausibilität","Baseline & plausibility")),
@@ -1193,6 +1187,10 @@ function operationView(entry,wizard=false){
       fieldFor(t("Maximaler Durchfluss (m³/h)","Maximum rate (m³/h)"),"max_rate_m3_per_hour",{inputmode:"decimal",maxlength:32}),
       fieldFor(t("Bilder je Versuch","Frames per attempt"),"frames_per_attempt",{type:"number",min:2,max:10,step:1}),
       fieldFor(t("Wiederholungen","Retries"),"retry_count",{type:"number",min:0,max:5,step:1})),
+    fieldFor(t("Überlaufgrenze (m³, leer = aus)","Rollover capacity (m³, empty = off)"),"rollover_capacity_m3",{inputmode:"decimal",maxlength:32}),
+    paragraph(t("Überlauf nur bei exakt bekannter Grenze des Zählwerks aktivieren.","Allow rollover only with the exact known display wrap capacity."),"muted small"),
+    !wizard?checkbox(t("Neuen manuellen Ausgangspunkt ausdrücklich speichern","Explicitly save a fresh manual baseline"),"refresh-baseline",o.refreshBaseline,v=>{change("refreshBaseline",v);if(v){change("confirmBaseline",true);const box=document.querySelector("#confirm-baseline");if(box)box.checked=true;}},!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)):null,
+    !wizard?checkbox(t("Automatische Messungen aktivieren","Enable automated readings"),"enable-acquisition",o.enabled,v=>change("enabled",v),!entry.config.source_id||entry.config.calibration_status!=="confirmed"||!entry.config.operation.baseline_confirmed||!!entry.config.operation.baseline_confirmation_error):null,
     checkbox(t("In Home Assistant aufnehmen","Include in Home Assistant"),"include-ha",o.ha_included,v=>change("ha_included",v)),
     paragraph(t("MQTT bleibt deaktiviert. Es werden keine Messungen veröffentlicht.","MQTT remains disabled. No readings are published."),"muted small"));
 }
@@ -1250,7 +1248,9 @@ function configView(record){
       if(!entry.dirty[kind]){showToast(t("Keine Änderungen.","No changes."));return;}
       saveCalibrationStep(record,entry,{step:kind,[kind]:entry.geometry[kind]},t("Änderungen gespeichert.","Changes saved."));
     })];
-  }else content=[operationView(entry),geometryReview(entry,false,record),diagnosticView(record,entry),saveButton(()=>{
+    }else content=[operationView(entry),geometryReview(entry,false,record),diagnosticView(record,entry),resumeReview({config:entry.config,language,request,
+    isCurrent:()=>activeConfiguration(record.id)&&state.configStep===4,
+    eligible:()=>!state.mutation&&!state.uncertainSaves.has(record.id)&&entry.loaded&&!entry.config.operation.enabled&&entry.config.calibration_status==="confirmed"&&entry.config.operation.baseline_confirmed&&!!entry.config.reference&&!!entry.config.source_id&&!Object.values(entry.dirty).some(Boolean)}),saveButton(()=>{
     const data=operationData(entry);if(data.error){state.formError=data.error;render();return;}
     saveCalibrationStep(record,entry,{step:"operation",...data},t("Änderungen gespeichert.","Changes saved."));
   })];
@@ -1286,9 +1286,9 @@ function detailView() {
   if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Demo-Zähler anlegen","Create demo meter"),openWizard,{className:"primary"}));
   const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
   return element("div",{className:"detail"},
-    element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(t("Demo-Zähler · keine automatische Erfassung","Demo meter · no automatic capture"))),
+    element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(t("Lokaler Wasserzähler","Local water meter"))),
     element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
-    element("div",{id:"meter-panel",role:"tabpanel","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView():configView(record)));
+    element("div",{id:"meter-panel",role:"tabpanel","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
 }
 function openWizard(){
   if(state.loading||state.error||state.mutation)return;if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});

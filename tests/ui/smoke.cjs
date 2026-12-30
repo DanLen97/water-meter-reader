@@ -19,7 +19,7 @@ async function fixture(options={}) {
       const m=meterRecords.get(id);if(!m)return null;
       configurations.set(id,{id,name:m.name,source_id:m.source_id,source_revision:m.source_id?sourceRecords.get(m.source_id)?.revision??0:null,revision:0,geometry_revision:0,confirmed_geometry_revision:null,
         calibration_status:"unconfigured",reference:null,orientation:{quarter_turns:0,fine_millidegrees:0},digits:[],dials:[],
-        operation:{interval_seconds:300,max_rate_m3_per_hour:null,frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:m.baseline_m3,baseline_confirmed:false},
+        operation:{interval_seconds:300,max_rate_m3_per_hour:null,frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:m.baseline_m3,baseline_confirmed:false,enabled:false,rollover_capacity_m3:null},
         resolution_ml:null});
     }
     return configurations.get(id);
@@ -28,7 +28,7 @@ async function fixture(options={}) {
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   if(options.extraSource)sourceRecords.set("77777777-7777-4777-8777-777777777777",{id:"77777777-7777-4777-8777-777777777777",name:"Second camera",url:"http://192.168.10.9/snapshot.jpg",has_credentials:false,revision:0});
-  const calls = [],proposalCalls=[],diagnosticCalls=[];let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[];let resumePending=!!options.resumeData;let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
@@ -65,6 +65,17 @@ async function fixture(options={}) {
       return reply(200,{reference:{raw_digest:digest,upright_digest:digest,orientation:mismatch?{quarter_turns:(body.orientation.quarter_turns+1)%4,fine_millidegrees:body.orientation.fine_millidegrees}:body.orientation,revision:config?.revision??null,geometry_revision:config?.geometry_revision??null},
         regions,status:mode,reasons:mode==="manual"?["too_small"]:["layout_not_verified"]});
     }
+    if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/(reading|history)$/.test(url.pathname)){
+      const id=url.pathname.split('/')[4],record=meterRecords.get(id);if(!record)return reply(404,{detail:'missing meter'});
+      const data=options.readingData&&id===initial.id?options.readingData:options.resumeData&&id==='22222222-2222-4222-8222-222222222222'?options.resumeData:null;
+      if(data&&options.readingDelay)await new Promise(resolve=>setTimeout(resolve,options.readingDelay));
+      if(url.pathname.endsWith('/history'))return reply(200,{meter_id:id,readings:data?[data.accepted]:[],attempts:data?[data.attempt]:[]});
+      return reply(200,{meter_id:id,last_accepted:data?.accepted??null,latest_attempt:data?.attempt??null,manual_baseline_m3:record.baseline_m3,manual_baseline_confirmed:!!(options.resumeData&&data===options.resumeData),manual_event_id:options.resumeData&&data===options.resumeData?12:null,resume_required:!!(resumePending&&data===options.resumeData)});
+    }
+    if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/attempts\/[^/]+\/diagnostic\/(original|overlay)$/.test(url.pathname)){
+      const [, , , ,id,,oid]=url.pathname.split('/');if(id!==initial.id||oid!==options.readingData?.attempt.observation_id)return reply(404,{detail:'missing diagnostic'});
+      res.writeHead(200,{'Content-Type':'image/jpeg','Content-Length':testJpeg.length});return res.end(testJpeg);
+    }
     if(url.pathname==="/api/v1/meters/setup"&&req.method==="POST"){
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
       calls.push({method:req.method,body});
@@ -76,6 +87,11 @@ async function fixture(options={}) {
         reference:{digest,width:4,height:3},orientation:body.orientation,digits:body.digits,dials:body.dials,
         operation:{...body.operation,baseline_confirmed:body.confirm_baseline},resolution_ml:"1000000"};
       configurations.set(id,c);syncMeter(c);return reply(201,c);
+    }
+    if(/^\/api\/v1\/meters\/[^/]+\/configuration\/resume$/.test(url.pathname)&&req.method==='POST'){
+      const id=url.pathname.split('/')[4],config=configFor(id);const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));resumeCalls.push(body);
+      if(!resumePending||body.expected_revision!==config.revision||body.reference_digest!==config.reference.digest||body.manual_event_id!==12||body.previous_observation_id!==options.resumeData.accepted.observation_id||body.confirm_replacement!==true)return reply(409,{detail:'stale'});
+      resumePending=false;return reply(200,{meter_id:id,last_accepted:options.resumeData.accepted,latest_attempt:null,manual_baseline_m3:config.operation.baseline_m3,manual_baseline_confirmed:true,manual_event_id:12,resume_required:false});
     }
     if(/^\/api\/v1\/meters\/[^/]+\/configuration\/test-recognition$/.test(url.pathname)&&req.method==='POST'){
       const config=configFor(url.pathname.split('/')[4]);const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));diagnosticCalls.push(body);
@@ -131,13 +147,13 @@ async function fixture(options={}) {
       if(mismatchDetail&&meter){mismatchDetail=false;return reply(200,{...meter,id:"33333333-3333-4333-8333-333333333333"});}
       return meter?reply(200,meter):reply(404,{error:"not_found"});
     }
-    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/recognition-diagnostic.mjs":"recognition-diagnostic.mjs","/styles.css":"styles.css"};
+    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/recognition-diagnostic.mjs":"recognition-diagnostic.mjs","/reading-history.mjs":"reading-history.mjs","/styles.css":"styles.css"};
     const asset=assets[url.pathname];
     if(asset){try {const data=await fs.readFile(path.join(web,asset));res.writeHead(200,{"Content-Type":/\.m?js$/.test(asset)?"text/javascript":asset.endsWith(".css")?"text/css":"text/html"});return res.end(data);}catch{return reply(404,{error:"asset_not_found"});}}
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,proposalCalls,diagnosticCalls,changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -945,4 +961,82 @@ test('configuration operation step explicitly tests saved recognition without ac
     await page.getByText('No readings available.',{exact:true}).waitFor();
     assert.equal(diagnosticCalls.length,1);
   });
+});
+test('reading overview separates exact raw and cumulative accepted data from rejected candidate; history and images stay meter scoped',async()=>{
+  const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
+  const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
+  await withPage(320,'en-US',async({page,calls})=>{
+    await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+    await page.getByText('Raw meter display: 0.000035 m³',{exact:true}).waitFor();
+    await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
+    await page.getByText('Reason: Maximum flow exceeded',{exact:true}).waitFor();
+    await page.getByText('Consecutive failures: 2',{exact:true}).waitFor();
+    assert.match(await page.getByText(/Last valid reading time:/).innerText(),/Last valid reading time: /);
+    await page.getByRole('tab',{name:'History',exact:true}).click();
+    await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Show diagnostic images'}).click();
+    await page.getByRole('img',{name:'Original image'}).evaluate(img=>img.decode());
+    await page.getByRole('img',{name:'Recognition overlay'}).evaluate(img=>img.decode());
+    await page.getByLabel('Select water meter').selectOption('66666666-6666-4666-8666-666666666666');
+    await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
+    assert.equal(await page.getByText('1000.000035 m³',{exact:true}).count(),0);
+    await page.getByRole('tab',{name:'History',exact:true}).click();
+    await page.getByText('No readings available.',{exact:true}).waitFor();
+    assert.equal(await page.getByRole('img',{name:'Original image'}).count(),0);
+    assert.equal(calls.length,0);
+  },{second:true,readingData:{accepted,attempt}});
+});
+
+test('manual resume confirms continuity independently, rollover is explicitly configured, and enabling is a separate save',async()=>{
+  const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
+  await withPage(320,'en-US',async({page,calls,resumeCalls})=>{
+    await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.getByLabel('Meter name',{exact:true}).fill('Reviewed meter');
+    await page.getByRole('option',{name:'Kitchen camera',exact:true}).waitFor({state:'attached'});
+    await page.getByLabel('Camera source',{exact:true}).selectOption('44444444-4444-4444-8444-444444444444');
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await completeWizardGeometry(page);
+    await page.getByLabel('Maximum rate (m³/h)').fill('2');
+    await page.getByLabel('Manual demo baseline (m³)').fill('0');
+    await page.getByLabel('Confirm geometry',{exact:true}).check();
+    await page.getByLabel('Confirm baseline',{exact:true}).check();
+    await page.getByRole('button',{name:'Add demo meter',exact:true}).click();
+    await page.getByRole('heading',{name:'Reviewed meter',exact:true}).waitFor();
+    assert.equal(calls[0].body.operation.enabled,false);
+    assert.equal(calls[0].body.operation.rollover_capacity_m3,null);
+    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+    await page.getByRole('heading',{name:'Manual replacement or resume',exact:true}).waitFor();
+    await page.getByText('Previous confirmed cumulative total: 1000.000035 m³',{exact:true}).waitFor();
+    await page.getByText('New manual raw display: 0 m³',{exact:true}).waitFor();
+    const confirm=page.getByRole('button',{name:'Confirm resume',exact:true});
+    assert.equal(await confirm.isEnabled(),false);assert.equal(resumeCalls.length,0);
+    await page.getByLabel('I confirm manual resume without adding consumption.').check();
+    await confirm.click();
+    await page.getByText('Resume confirmed. Enable and save automated readings separately if desired.',{exact:true}).waitFor();
+    assert.equal(resumeCalls.length,1);assert.equal(resumeCalls[0].manual_event_id,12);assert.equal(resumeCalls[0].previous_observation_id,accepted.observation_id);
+    assert.equal(calls.length,1);
+    assert.equal(await page.getByLabel('Enable automated readings').isChecked(),false);
+    await page.getByLabel('Rollover capacity (m³, empty = off)').fill('0.00001');
+    await page.getByLabel('Enable automated readings').check();
+    await page.getByRole('button',{name:'Save',exact:true}).click();
+    await page.getByText('Changes saved.',{exact:true}).waitFor();
+    assert.equal(calls[1].body.operation.enabled,true);assert.equal(calls[1].body.operation.rollover_capacity_m3,'0.00001');
+    await page.getByRole('tab',{name:'Overview',exact:true}).click();
+    await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+  },{resumeData:{accepted,attempt:null}});
+});
+
+test('late reading snapshot from a previous meter cannot replace the selected meter overview',async()=>{
+  const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
+  await withPage(320,'de-DE',async({page,calls})=>{
+    await page.getByRole('heading',{name:'Hauptwasserzähler',exact:true}).waitFor();
+    const oldResponse=page.waitForResponse(response=>response.url().endsWith('/11111111-1111-4111-8111-111111111111/reading'));
+    await page.getByLabel('Wasserzähler auswählen').selectOption('66666666-6666-4666-8666-666666666666');
+    await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
+    await oldResponse;
+    assert.equal(await page.getByText('1000,000035 m³',{exact:true}).count(),0);
+    await page.getByRole('tab',{name:'Verlauf',exact:true}).click();
+    await page.getByText('Keine Messungen vorhanden.',{exact:true}).waitFor();
+    assert.equal(calls.length,0);
+  },{second:true,readingData:{accepted,attempt:null},readingDelay:500});
 });
