@@ -14,6 +14,7 @@ import math
 import time
 from dataclasses import dataclass
 from contextlib import nullcontext
+from typing import Callable
 
 from PIL import Image, ImageDraw, ImageOps
 
@@ -26,6 +27,7 @@ from .reading_store import AttemptFence, DiagnosticPair, ReadingConflict, Readin
 from .roller import EngineUnavailable, RollerPolicy
 from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
 from .vision import align_observation
+from .phase_runtime import PhaseVision
 from .volume import parse_m3, MAX_VOLUME_ML
 
 
@@ -80,6 +82,7 @@ class _Evaluated:
     decision: Decision
     completed: ClockSample
     diagnostic: DiagnosticPair | None
+    qualification_lease: Callable[[],bool] | None = None
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -288,20 +291,30 @@ class AcquisitionRuntime:
     async def evaluate(self,context,frames,provisional):
         prepared=self._prepared(context);fence=prepared.fence;config=prepared.config
         observations=tuple(f.payload for f in frames)
+        adapter=self.recognize
+        phase_mode=isinstance(adapter,PhaseVision)
         def process():
             self._check(prepared,read_source=False)
             deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
             snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
             if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
             reference=snapshot[0];converted=[];diagnostic=None
-            for observation in observations:
+            for index,observation in enumerate(observations):
                 if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
-                evidence=(self.recognize(reference,observation.image,config,deadline=deadline)
-                          if isinstance(self.recognize,LocalVision) else self.recognize(reference,observation.image,config))
-                if not isinstance(evidence,FrameEvidence):raise AttemptFailure("invalid_evidence",retryable=False)
-                converted.append(Frame(fence.snapshot.meter_id,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
-                    fence.capture_id(observation.sequence),observation.sequence,observation.sample.utc_ms,evidence.regions,
-                    evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side))
+                if phase_mode:
+                    # No fractional contributions or guessed settled digits.
+                    # The complete independent burst is resolved by phase_carry.
+                    evidence=adapter.observe(reference,observation.image,config,fence,
+                        sequence=observation.sequence,observed_at_ms=observation.sample.utc_ms,
+                        deadline=deadline,make_overlay=index==len(observations)-1)
+                    converted.append(evidence)
+                else:
+                    evidence=(adapter(reference,observation.image,config,deadline=deadline)
+                              if isinstance(adapter,LocalVision) else adapter(reference,observation.image,config))
+                    if not isinstance(evidence,FrameEvidence):raise AttemptFailure("invalid_evidence",retryable=False)
+                    converted.append(Frame(fence.snapshot.meter_id,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
+                        fence.capture_id(observation.sequence),observation.sequence,observation.sample.utc_ms,evidence.regions,
+                        evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side))
                 if evidence.overlay is not None:diagnostic=DiagnosticPair(observation.image,evidence.overlay)
             if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
             return tuple(converted),diagnostic
@@ -309,15 +322,27 @@ class AcquisitionRuntime:
             async with self.image_slots if self.image_slots is not None else nullcontext():
                 converted,diagnostic=await _blocking(process)
         completed=self.sample()
+        qualification_lease=None
         if len({o.image.digest for o in observations})!=len(observations):
             # Identical bytes might be a camera cache. Do not count as separate
             # evidence in one burst even when distinct GET requests succeeded.
             decision=Decision(Status.REJECTED,Reason.REPLAY,fence.snapshot.watermark)
         else:
             clock_ok=_clock_continuous((prepared.started,*(o.sample for o in observations),completed))
-            attempt=Attempt(converted,prepared.started.utc_ms,completed.utc_ms,clock_ok)
-            decision=evaluate_burst(fence.snapshot,fence.layout,attempt,prepared.policy,provisional)
-        result=_Evaluated(decision,completed,diagnostic if decision.status!=Status.ACCEPTED else None)
+            if phase_mode:
+                resolution=adapter.resolve(fence,converted,prepared.policy,
+                    started_at_ms=prepared.started.utc_ms,completed_at_ms=completed.utc_ms,
+                    clock_verified=clock_ok,provisional=provisional)
+                decision=resolution.decision
+                if decision.status in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):
+                    adapter_lease=adapter.qualification_lease(fence,converted)
+                    # This closure contains just a small revocation/identity
+                    # fence, never captured images or observed frame buffers.
+                    qualification_lease=lambda: self.recognize is adapter and adapter_lease()
+            else:
+                attempt=Attempt(converted,prepared.started.utc_ms,completed.utc_ms,clock_ok)
+                decision=evaluate_burst(fence.snapshot,fence.layout,attempt,prepared.policy,provisional)
+        result=_Evaluated(decision,completed,diagnostic if decision.status!=Status.ACCEPTED else None,qualification_lease)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:return Evaluation("provisional",decision.reason.value,result,decision.provisional)
         return Evaluation("rejected",decision.reason.value,result,retryable=True)
@@ -326,8 +351,12 @@ class AcquisitionRuntime:
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
         evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
+        effective_lease=lease_check
         if isinstance(evaluation,_Evaluated):
             completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None
+            if evaluation.qualification_lease is not None:
+                phase_lease=evaluation.qualification_lease
+                effective_lease=lambda: lease_check() and phase_lease()
         else:
             completed=self.sample();decision=None;diagnostic=None;failed=outcome.reason
             if outcome.frames:
@@ -341,4 +370,4 @@ class AcquisitionRuntime:
         if completed.utc_ms<max(prior.confirmed.observed_at_ms,prior.watermark.observed_at_ms):return False
         async with self.image_slots if diagnostic is not None and self.image_slots is not None else nullcontext():
             return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
-                                   failed_reason=failed,lease_check=lease_check,diagnostic=diagnostic)
+                                   failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic)
