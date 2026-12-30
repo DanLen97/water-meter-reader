@@ -56,6 +56,115 @@ class ReadingStoreTests(unittest.TestCase):
     def commit(self,fence,decision,done,**kwargs):
         return self.readings.record(fence,decision,completed_at_ms=done,lease_check=kwargs.pop("lease_check",lambda:True),**kwargs)
 
+    def test_real_sqlite_commit_is_inside_lease_guard(self):
+        import threading
+        from contextlib import contextmanager
+        from unittest.mock import patch
+        fence=self.prepare()
+        decision,done=self.evaluate(fence,[2_400_000]*3)
+        class Lease:
+            def __init__(self):
+                self.lock=threading.RLock()
+                self.valid=True
+            def __call__(self):
+                with self.lock:
+                    return self.valid
+            def guard(self):
+                return self.lock
+        lease=Lease()
+        entered=threading.Event()
+        attempted=threading.Event()
+        revoked=threading.Event()
+        ordering=[]
+        def revoke():
+            if not entered.wait(3):
+                return
+            attempted.set()
+            with lease.lock:
+                lease.valid=False
+                revoked.set()
+        worker=threading.Thread(target=revoke,daemon=True)
+        worker.start()
+        connection=self.store.connect
+        @contextmanager
+        def traced():
+            with connection() as db:
+                def trace(statement):
+                    if statement.strip().upper()=="COMMIT":
+                        entered.set()
+                        ordering.append(attempted.wait(2))
+                        ordering.append(revoked.wait(.10))
+                db.set_trace_callback(trace)
+                yield db
+        try:
+            with patch.object(self.store,"connect",traced):
+                self.assertTrue(self.commit(fence,decision,done,lease_check=lease))
+        finally:
+            entered.set()
+            worker.join(3)
+        self.assertEqual(ordering,[True,False])
+        self.assertTrue(revoked.is_set())
+        self.assertEqual(self.readings.last_accepted(METER).total_ml,2_400_000)
+
+    def test_enabled_capacity_is_atomic_and_does_not_count_disabled(self):
+        import threading
+        from concurrent.futures import ThreadPoolExecutor
+        from reader.configuration import ConfigurationConflict
+        from uuid import uuid4
+        enabled={**OPERATION,"max_rate_m3_per_hour":"360","enabled":True}
+        disabled={**enabled,"enabled":False}
+        def create(operation):
+            return self.store.create_setup(str(uuid4()),"Synthetic",SOURCE,0,JPEG,BASE_ORIENTATION,
+                                           DIGITS,DIALS,operation)
+        # One fixture meter is already enabled. Fill to 255, leaving one
+        # slot, then race two real independent configuration mutations.
+        for _ in range(254):
+            create(enabled)
+        left,right=create(disabled),create(disabled)
+        barrier=threading.Barrier(2)
+        def enable(config):
+            barrier.wait(timeout=3)
+            try:
+                result=self.store.patch_configuration(config["id"],config["revision"],"operation",
+                    {"operation":enabled,"confirm_baseline":False},None)
+            except ConfigurationConflict:
+                return False
+            return result["operation"]["enabled"]
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            outcomes=tuple(pool.map(enable,(left,right)))
+        self.assertEqual(sorted(outcomes),[False,True])
+        self.assertFalse(create(disabled)["operation"]["enabled"])
+        with self.assertRaises(ConfigurationConflict):
+            create(enabled)
+        # Verify the user-facing HTTP conflict without starting acquisition.
+        from fastapi.testclient import TestClient
+        from reader.app import create_app
+        from test_calibration_api import setup_body
+        blocked=left if not outcomes[0] else right
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            response=client.post("/api/v1/meters/setup",json=setup_body(JPEG.data,
+                source_id=SOURCE,source_revision=0,operation=enabled))
+            self.assertEqual(response.status_code,409,response.text)
+            self.assertIn("256 enabled meters",response.json()["detail"])
+            response=client.patch(f"/api/v1/meters/{blocked['id']}/configuration",json={
+                "expected_revision":blocked["revision"],"step":"operation","confirm_baseline":False,
+                "operation":enabled})
+            self.assertEqual(response.status_code,409,response.text)
+            self.assertIn("256 enabled meters",response.json()["detail"])
+        # Editing an already-enabled meter does not consume another slot.
+        current=self.store.get_configuration(METER)
+        changed=self.store.patch_configuration(METER,current["revision"],"operation",
+            {"operation":{**enabled,"interval_seconds":600},"confirm_baseline":False},None)
+        self.assertTrue(changed["operation"]["enabled"])
+        # Explicit disable frees the slot; the previously rejected meter can
+        # then be enabled without clearing unrelated meters.
+        self.store.patch_configuration(METER,changed["revision"],"operation",
+            {"operation":disabled,"confirm_baseline":False},None)
+        blocked=left if not outcomes[0] else right
+        updated=self.store.patch_configuration(blocked["id"],blocked["revision"],"operation",
+            {"operation":enabled,"confirm_baseline":False},None)
+        self.assertTrue(updated["operation"]["enabled"])
+
     def test_initial_manual_baseline_not_accepted_restart_rejection_and_progression(self):
         from reader.reading_store import ReadingStore
         fence=self.prepare()
