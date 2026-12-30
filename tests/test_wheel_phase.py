@@ -119,3 +119,17 @@ def test_experimental_adjacent_pair_does_not_promote_strict_evidence():
     assert result.experimental_phase_tenth==94
     assert result.raw_phase_tenth==94
     assert result.group_mass<PhasePolicy().min_mass
+
+
+def load_tests(loader, tests, pattern):
+    """Include pure phase seams in repository unittest discovery."""
+    import unittest
+    return unittest.TestSuite(unittest.FunctionTestCase(test) for test in (
+        test_observed_nine_to_zero_is_finite_adjacent_pair_not_resolved_digit,
+        test_missing_mass_must_not_be_renormalized_into_settled_candidate,
+        test_settled_zero_is_candidate_but_near_nine_to_zero_boundary_unknown,
+        test_geometry_and_context_mismatch_never_reach_model,
+        test_hard_blank_blur_and_occluded_regions_fail_before_model,
+        test_invalid_or_nonfinite_model_distribution_rejected,
+        test_experimental_adjacent_pair_does_not_promote_strict_evidence,
+    ))

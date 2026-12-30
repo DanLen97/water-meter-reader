@@ -52,3 +52,10 @@ def test_optional_exact_models_return_finite_under_normalized_phase_evidence():
         assert abs(evidence.missing_mass-max(0,1-total))<1e-6
         # The fixture has no physical target guarantee; never force an answer.
         assert evidence.status in ("settled_candidate","uncertain","transition_candidate")
+
+
+def load_tests(loader, tests, pattern):
+    return unittest.TestSuite(unittest.FunctionTestCase(test) for test in (
+        test_missing_or_unpinned_model_fails_closed_without_fetch,
+        test_optional_exact_models_return_finite_under_normalized_phase_evidence,
+    ))

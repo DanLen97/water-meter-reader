@@ -1,7 +1,7 @@
 # Optional VisionState wheel phase candidate provider
 
-This optional module is separate from the stock OCR implementation and
-current application/packaging. It does not publish or accept readings, adjust
+This phase candidate provider is separate from stock OCR and reading acceptance.
+The model is bundled at build time for explicit saved-reference diagnostics. It does not publish or accept readings, adjust
 calibration, access a camera, download a model, infer a prior reading, or
 add any fractional volume contribution. It must remain candidate-only until
 representative private physical evidence and independent validation are ready.
@@ -28,8 +28,8 @@ Pinned upstream revision:
 
 Optional deployment may provision pinned artifact at build-time from the
 exact official URL plus verified SHA, or use explicit trusted local model
-file matching same verified bytes. Never download during reading. Current
-branch adds no runtime dependencies or Docker/package changes. OnnxRuntime
+file matching same verified bytes. Never download during reading. The
+container now pins the optional model runtime separately. OnnxRuntime
 CPU and NumPy dependencies are optional, lazy; tested ORT1.23.2, NumPy2.3.5,
 Python3.12/Pillow13.0.0. Inference session receives the exact hash-verified
 bytes, not unchecked path; fixed CPU provider one thread, one nonblocking
@@ -110,7 +110,7 @@ pair inputs from actual adjacent synthetic pixels, not inferred neighbors.
   Explicit PhasePolicy(.8) can expose experimental v2 candidate hypotheses
   for further local diagnostics, but does not qualify measurement.
 - Actual device recognition and user-specific mechanical carry remain
-  unverified. No model bundle, live photos or external inference.
+  unverified. No model weights checked into Git, live photos or external inference.
 
 ## Test
 Pure tests at public seams: observed 9→0, missing mass must not renormalize,
@@ -122,7 +122,8 @@ only if explicit local model fixture directory provided:
 python -m pytest -q tests/test_wheel_phase.py tests/test_onnx_wheel_phase.py tests/test_wheel_phase_calibration.py
 WMR_WHEEL_TEST_MODEL_DIR=/local/pinned-models python -m pytest -q tests/test_onnx_wheel_phase.py
 ```
-No test downloads artifacts automatically. No model file checked in.
+No unit test downloads artifacts automatically; container CI provisions verified
+model at build time. No model file checked in.
 
 For an optional reference diagnostic UI, fixed experimental threshold .8
 exposes `experimental_candidate` (integer) or `experimental_adjacent`
@@ -134,3 +135,43 @@ hard geometry, blank, severe blur, occlusion checks still fail closed.
 Experimental options are not accepted readings or inputs to automated
 publication. The previous synthetic v2 .8 errors explicitly forbid treating
 these options as safe final values.
+
+## Bundled diagnostic wiring
+The normal container now provisions v2 only at build time from the exact
+official pinned URL using Docker ADD checksum; verifies model and license
+SHA256 again before switching to non-root. Local trusted build can instead
+supply same exact bytes, provided the hash check remains. The read-only model
+path is /opt/wmr-models/wheels-v2.onnx. ONNXRuntime1.23.2, NumPy2.3.5 and all
+CPU transitive wheels are pinned with official PyPI hashes for CPython3.12
+Linux amd64/aarch64 in requirements-phase.txt. No wheels/model downloads
+during recognition, no external inference. The upstream Apache-2.0 license
+is included separately in licenses/ and copied beside the bundled model;
+ATTRIBUTION.md in image identifies source and artifact. Stock Tesseract remains
+available as explicit diagnostic alternative.
+
+POST /api/v1/meters/{id}/configuration/test-recognition takes exact
+expected_revision/reference_digest and optional engine ("phase" default,
+"stock" explicitly). Result includes chosen engine. Per-digit phase rows
+have nested phase evidence (strict status, observed candidate or adjacent
+pair, raw phase/group/missing mass, 100 masses, experimental .8 options).
+Top-level candidate is only strict settled integer; a strict/experimental
+transition is unknown as whole digit until downstream resolution. Stock rows
+have phase:null. Phase unavailable or any missed quality/low mass does NOT
+fall through to stock or use previous values; operator explicitly selects
+stock, which is independently evaluated. Configuration CAS, bounded saved
+reference crops, no EXIF, one shared vision worker, deadline, and no mutations
+unchanged. No real device/publication. CI builds image, runs exact stock
+and phase synthetic diagnostics. The phase endpoint test ensures v2 can read
+raw phase near 7.0 from a wholly synthetic saved reference, without requiring
+a settled candidate (real acceptance remains separately unqualified).
+
+Packaging verification: official PyPI wheel metadata and all nine hashed
+dependency wheels downloaded successfully for CPython3.12 linux amd64 and
+aarch64. The x86 wheel set installed into an isolated offline target and
+actual pinned CPU runtime imported. Compressed wheel sets about40MiB amd64
+and36MiB arm64; installed isolated dependency tree207MiB disk (not RSS).
+Arm64 dependency resolution/hash integrity checked; runtime not executed
+on arm64 here. Container build/actual host performance remains CI/target
+validation. License file is exact upstream bytes SHA256
+b6f83845b79f9d4ae1b40311f0475a9544115061d25ec9baa69a102b01a16de1,
+protected from checkout line-ending conversion.

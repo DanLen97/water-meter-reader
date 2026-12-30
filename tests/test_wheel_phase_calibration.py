@@ -43,3 +43,11 @@ def test_reference_edge_does_not_fabricate_neighbor_context():
     assert items[0].evidence.reason=="context_outside_reference"
     assert items[0].evidence.candidate is None
     assert engine.calls==0
+
+
+def load_tests(loader, tests, pattern):
+    import unittest
+    return unittest.TestSuite(unittest.FunctionTestCase(test) for test in (
+        test_reference_phase_adapter_keeps_exact_region_order_and_never_computes_volume,
+        test_reference_edge_does_not_fabricate_neighbor_context,
+    ))

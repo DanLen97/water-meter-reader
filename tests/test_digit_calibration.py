@@ -77,3 +77,14 @@ def test_stale_geometry_never_calls_engine():
     else:
         raise AssertionError("unconfirmed current geometry accepted")
     assert engine.calls==0
+
+
+def load_tests(loader, tests, pattern):
+    """Include calibrated digit public seam in repository unittest discovery."""
+    import unittest
+    return unittest.TestSuite(unittest.FunctionTestCase(test) for test in (
+        test_confirmed_calibrated_digits_preserve_ids_significance_and_zero,
+        test_unknown_adjacent_roll_is_not_filled_by_first_candidate,
+        test_bad_alignment_never_calls_engine_or_fills_from_reference,
+        test_stale_geometry_never_calls_engine,
+    ))
