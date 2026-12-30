@@ -13,8 +13,20 @@ async function fixture(options={}) {
   const meterRecords = new Map(options.empty?[]:[[initial.id,{...initial}]]);
   if(options.second)meterRecords.set("66666666-6666-4666-8666-666666666666",{id:"66666666-6666-4666-8666-666666666666",name:"Second meter",mode:"demo",baseline_m3:null,source_id:null});
   const references=new Map();let referenceReadbackError=null;
+  const configurations=new Map();
+  const configFor=id=>{
+    if(!configurations.has(id)){
+      const m=meterRecords.get(id);if(!m)return null;
+      configurations.set(id,{id,name:m.name,source_id:m.source_id,source_revision:m.source_id?sourceRecords.get(m.source_id)?.revision??0:null,revision:0,geometry_revision:0,confirmed_geometry_revision:null,
+        calibration_status:"unconfigured",reference:null,orientation:{quarter_turns:0,fine_millidegrees:0},digits:[],dials:[],
+        operation:{interval_seconds:300,max_rate_m3_per_hour:null,frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:m.baseline_m3,baseline_confirmed:false},
+        resolution_ml:null});
+    }
+    return configurations.get(id);
+  };
+  const syncMeter=c=>meterRecords.set(c.id,{id:c.id,name:c.name,source_id:c.source_id,baseline_m3:c.operation.baseline_m3,mode:"demo"});
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
-  const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false}]]);
+  const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   const calls = []; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
@@ -23,7 +35,7 @@ async function fixture(options={}) {
     if (url.pathname === "/api/v1/sources" && req.method === "GET")return reply(200,{sources:[...sourceRecords.values()]});
     if (url.pathname === "/api/v1/sources" && req.method === "POST"){
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
-      const record={id:"55555555-5555-4555-8555-555555555555",name:body.name,url:body.url,has_credentials:typeof body.username==="string"};sourceRecords.set(record.id,record);return reply(201,record);
+      const record={id:"55555555-5555-4555-8555-555555555555",name:body.name,url:body.url,has_credentials:typeof body.username==="string",revision:0};sourceRecords.set(record.id,record);return reply(201,record);
     }
     if (url.pathname.endsWith("/capture")&&url.pathname.startsWith("/api/v1/sources/")&&req.method==="POST"){
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
@@ -34,9 +46,45 @@ async function fixture(options={}) {
     if (url.pathname.startsWith("/api/v1/sources/") && req.method === "PATCH"){
       const id=url.pathname.split('/').at(-1),previous=sourceRecords.get(id);if(!previous)return reply(404,{detail:"not found"});
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
-      const record={...previous,...(body.name!==undefined?{name:body.name}:{}),...(body.url!==undefined?{url:body.url}:{}),...("username" in body?{has_credentials:typeof body.username==="string"}:{})};sourceRecords.set(id,record);return reply(200,record);
+      const record={...previous,...(body.name!==undefined?{name:body.name}:{}),...(body.url!==undefined?{url:body.url}:{}),...("username" in body?{has_credentials:typeof body.username==="string"}:{}),revision:previous.revision+1};sourceRecords.set(id,record);return reply(200,record);
     }
     if (url.pathname.startsWith("/api/v1/sources/") && req.method === "GET"){const r=sourceRecords.get(url.pathname.split('/').at(-1));return r?reply(200,r):reply(404,{detail:"not found"});}
+    if(url.pathname==="/api/v1/meters/setup"&&req.method==="POST"){
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      calls.push({method:req.method,body});
+      if(failCreate){failCreate=false;return reply(422,{detail:"simulated rejection"});}
+      if(body.source_revision!==(body.source_id?sourceRecords.get(body.source_id)?.revision:null))return reply(409,{code:"configuration_conflict",detail:"source changed"});
+      const id="22222222-2222-4222-8222-222222222222",bytes=Buffer.from(body.reference_jpeg_base64,"base64"),digest=createHash("sha256").update(bytes).digest("hex");
+      references.set(id,bytes);
+      const c={id,name:body.name,source_id:body.source_id,source_revision:body.source_revision,revision:1,geometry_revision:1,confirmed_geometry_revision:1,calibration_status:"confirmed",
+        reference:{digest,width:4,height:3},orientation:body.orientation,digits:body.digits,dials:body.dials,
+        operation:{...body.operation,baseline_confirmed:body.confirm_baseline},resolution_ml:"1000000"};
+      configurations.set(id,c);syncMeter(c);return reply(201,c);
+    }
+    if(/^\/api\/v1\/meters\/[^/]+\/configuration(?:\/confirm)?$/.test(url.pathname)){
+      const id=url.pathname.split("/")[4],previous=configFor(id);
+      if(!previous)return reply(404,{detail:"not found"});
+      if(req.method==="GET")return reply(200,previous);
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
+      if(failPatch){failPatch=false;return reply(422,{detail:"simulated rejection"});}
+      if(body.expected_revision!==previous.revision)return reply(409,{detail:"stale revision"});
+      const c=structuredClone(previous);c.revision++;
+      if(req.method==="POST"){c.confirmed_geometry_revision=c.geometry_revision;c.calibration_status="confirmed";}
+      else{
+        const invalidate=()=>{c.geometry_revision++;c.confirmed_geometry_revision=null;c.calibration_status=c.reference&&c.digits.length?"needs_confirmation":"unconfigured";};
+        if(body.step==="source"){if("source_id" in body&&body.source_revision!==(body.source_id?sourceRecords.get(body.source_id)?.revision:null))return reply(409,{code:"configuration_conflict",detail:"source changed"});c.name=body.name??c.name;if("source_id" in body){c.source_id=body.source_id;c.source_revision=body.source_revision;invalidate();}}
+        if(body.step==="reference"){
+          if(body.reference_jpeg_base64){const bytes=Buffer.from(body.reference_jpeg_base64,"base64");references.set(id,bytes);
+            c.reference={digest:createHash("sha256").update(bytes).digest("hex"),width:4,height:3};c.digits=[];c.dials=[];c.operation.baseline_confirmed=false;c.operation.baseline_confirmation_error="baseline_geometry_incomplete";}
+          c.orientation=body.orientation;invalidate();
+        }
+        if(body.step==="digits"||body.step==="dials"){c[body.step]=body[body.step];invalidate();}
+        if(body.step==="operation"){const same=c.operation.baseline_m3===body.operation.baseline_m3;c.operation={...body.operation,baseline_confirmed:body.confirm_baseline||(same&&c.operation.baseline_confirmed)};}
+      }
+      configurations.set(id,c);syncMeter(c);
+      if(uncertainPatch){uncertainPatch=false;return reply(503,{detail:"simulated uncertain result"});}
+      return reply(200,c);
+    }
     if(url.pathname.startsWith("/api/v1/meters/")&&url.pathname.endsWith("/reference")){
       const id=url.pathname.split('/')[4];
       if(req.method==="GET"){const data=references.get(id);if(referenceReadbackError&&data){const status=referenceReadbackError;referenceReadbackError=null;return reply(status,{detail:"simulated readback failure"});}if(!data)return reply(404,{detail:"no reference"});res.writeHead(200,{"Content-Type":"image/jpeg","X-WMR-Image-Width":"4","X-WMR-Image-Height":"3","ETag":referenceTag(data)});return res.end(data);}
@@ -62,13 +110,13 @@ async function fixture(options={}) {
       if(mismatchDetail&&meter){mismatchDetail=false;return reply(200,{...meter,id:"33333333-3333-4333-8333-333333333333"});}
       return meter?reply(200,meter):reply(404,{error:"not_found"});
     }
-    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/styles.css":"styles.css"};
+    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/styles.css":"styles.css"};
     const asset=assets[url.pathname];
-    if(asset){try {const data=await fs.readFile(path.join(web,asset));res.writeHead(200,{"Content-Type":asset.endsWith(".js")?"text/javascript":asset.endsWith(".css")?"text/css":"text/html"});return res.end(data);}catch{return reply(404,{error:"asset_not_found"});}}
+    if(asset){try {const data=await fs.readFile(path.join(web,asset));res.writeHead(200,{"Content-Type":/\.m?js$/.test(asset)?"text/javascript":asset.endsWith(".css")?"text/css":"text/html"});return res.end(data);}catch{return reply(404,{error:"asset_not_found"});}}
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -98,40 +146,38 @@ test("loads persisted demo meter and shows exact baseline without inventing a re
 });
 
 
-test("edits a demo baseline exactly, stays in configuration, and keeps a failed draft",async()=>{
+test("edits source name and demo baseline independently, preserves exact value and keeps a failed draft",async()=>{
   await withPage(320,"de-DE",async({page,calls,setFailPatch})=>{
     await page.getByRole("tab",{name:"Konfiguration"}).click();
-    const name=page.getByLabel("Zählername");
+    await page.getByRole("button",{name:"1 Bildquelle",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});await page.getByLabel("Zählername").fill("Test Wasser");
+    await page.getByRole("button",{name:"Zuordnung speichern",exact:true}).click();
+    await page.getByText("Kamerazuordnung gespeichert.",{exact:true}).waitFor();
+    assert.deepEqual(calls[0].body,{expected_revision:0,step:"source",name:"Test Wasser"});
+    await page.getByRole("button",{name:"5 Betrieb",exact:true}).click();
     const baseline=page.getByLabel("Manueller Demo-Ausgangswert (m³)");
-    await name.fill("Test Wasser");
     await baseline.fill("9223372036854,775808");
     const saveButton=page.getByRole("button",{name:"Speichern",exact:true});
-    const originalPosition=await saveButton.boundingBox();
+    await saveButton.scrollIntoViewIfNeeded();const originalPosition=await saveButton.boundingBox();
     await saveButton.click();
     await page.getByText("Gib einen gültigen nichtnegativen Dezimalwert mit höchstens sechs Nachkommastellen ein.",{exact:true}).waitFor();
-    assert.equal(calls.length,0);
+    assert.equal(calls.length,1);
     assert.deepEqual(await saveButton.boundingBox(),originalPosition,"validation must not move form controls");
     await baseline.fill("9223372036854,775807");
-    setFailPatch();
-    await page.getByRole("button",{name:"Speichern",exact:true}).click();
-    await page.getByText("Speichern fehlgeschlagen. Die Änderungen bleiben erhalten.",{exact:true}).waitFor();
+    setFailPatch();await saveButton.click();
+    await page.getByText("Ungültige Kalibrierung. Prüfe Bereiche, Reihenfolge und Werte.",{exact:true}).waitFor();
     assert.equal(await baseline.inputValue(),"9223372036854,775807");
-    await page.getByRole("button",{name:"Speichern",exact:true}).click();
-    await page.getByText("Änderungen gespeichert.",{exact:true}).waitFor();
-    assert.deepEqual(calls.map(c=>c.body),[
-      {name:"Test Wasser",baseline_m3:"9223372036854.775807"},
-      {name:"Test Wasser",baseline_m3:"9223372036854.775807"}
-    ]);
-    assert.equal(await page.getByRole("tab",{name:"Konfiguration"}).getAttribute("aria-selected"),"true");
-    assert.equal(await name.inputValue(),"Test Wasser");
-    await page.reload();
-    await page.getByRole("heading",{name:"Test Wasser",exact:true}).waitFor();
+    await saveButton.click();await page.getByText("Änderungen gespeichert.",{exact:true}).waitFor();
+    assert.deepEqual(calls[1].body,calls[2].body);
+    assert.equal(calls[2].body.operation.baseline_m3,"9223372036854.775807");
+    assert.equal(calls[2].body.confirm_baseline,false);
+    assert.equal(await page.getByRole("button",{name:"5 Betrieb",exact:true}).getAttribute("aria-current"),"step");
+    await page.reload();await page.getByRole("heading",{name:"Test Wasser",exact:true}).waitFor();
     await page.getByText("9223372036854,775807 m³",{exact:true}).waitFor();
   });
 });
 
-
-test("new demo meter is created only after the required wizard steps, with no HTML injection",async()=>{
+test("new demo meter is created only after all required wizard steps, with no HTML injection",async()=>{
   await withPage(320,"en-US",async({page,calls,setFailCreate})=>{
     const malicious="<img src=x onerror=alert(1)>";
     await page.getByRole("button",{name:"New meter",exact:true}).click();
@@ -144,30 +190,37 @@ test("new demo meter is created only after the required wizard steps, with no HT
     await page.getByRole("button",{name:"New meter",exact:true}).click();
     await page.getByLabel("Meter name").fill(malicious);
     await page.getByRole("button",{name:"Continue",exact:true}).click();
-    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
     await page.getByRole("button",{name:"Back",exact:true}).click();
     assert.equal(await page.getByLabel("Meter name").inputValue(),malicious);
     await page.getByRole("button",{name:"Continue",exact:true}).click();
-    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
+    await completeWizardGeometry(page);
+    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
     assert.equal(calls.length,0);
-    setFailCreate();
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    setFailCreate();await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
     await page.getByText("Creation failed. Your setup is retained.",{exact:true}).waitFor();
     assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
     await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
     await page.getByRole("heading",{name:malicious,exact:true}).waitFor();
     assert.equal(await page.locator("img").count(),0);
-    assert.deepEqual(calls.map(c=>c.body),[
-      {name:malicious,baseline_m3:"0.000001"},
-      {name:malicious,baseline_m3:"0.000001"}
-    ]);
-    await page.reload();
-    await page.getByLabel("Select water meter").selectOption("22222222-2222-4222-8222-222222222222");
+    assert.deepEqual(calls[0].body,calls[1].body);
+    assert.equal(calls[1].body.name,malicious);
+    await page.reload();await page.getByLabel("Select water meter").selectOption("22222222-2222-4222-8222-222222222222");
     await page.getByRole("heading",{name:malicious,exact:true}).waitFor();
     await page.getByText("0.000001 m³",{exact:true}).waitFor();
   });
 });
-
+async function completeWizardGeometry(page){
+  await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+  await page.getByRole("img",{name:"Reference image"}).waitFor();
+  await page.getByRole("button",{name:"Continue",exact:true}).click();
+  await page.getByRole("button",{name:"Add digit",exact:true}).click();
+  await page.getByLabel("Decimal exponent").fill("-6");
+  await page.getByRole("button",{name:"Continue",exact:true}).click();
+  await page.getByRole("button",{name:"Continue",exact:true}).click();
+}
 
 test("recovers list and mismatched detail responses, with accessible preferences and no integration calls",async()=>{
   await withPage(400,"fr-FR",async({page,calls})=>{
@@ -192,23 +245,32 @@ test("recovers list and mismatched detail responses, with accessible preferences
 });
 
 
-test("an empty installation can add a demo meter without fabricating a baseline or reading",async()=>{
+test("empty installation requires a reference and explicit baseline before adding a meter, never invents a reading",async()=>{
   await withPage(1200,"en-US",async({page,calls})=>{
     await page.getByRole("heading",{name:"No meters",exact:true}).waitFor();
     await page.getByRole("button",{name:"Create demo meter",exact:true}).click();
-    await page.getByLabel("Meter name").fill("Uncalibrated");
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});await page.getByLabel("Meter name").fill("Calibrated");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();await page.getByLabel("Upload JPEG reference").waitFor();
     await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByText("Choose a valid reference image.",{exact:true}).waitFor();
     assert.equal(calls.length,0);
+    await completeWizardGeometry(page);
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
     await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
-    await page.getByRole("heading",{name:"Uncalibrated",exact:true}).waitFor();
-    assert.deepEqual(calls.map(c=>c.body),[{name:"Uncalibrated",baseline_m3:null}]);
-    await page.getByText("Not set",{exact:true}).waitFor();
+    await page.getByText("Review all regions and explicitly confirm geometry.",{exact:true}).waitFor();
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByText("Enter an exact baseline and explicitly confirm it.",{exact:true}).waitFor();
+    assert.equal(calls.length,0);
+    await page.getByLabel("Manual demo baseline (m³)").fill("0");
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("heading",{name:"Calibrated",exact:true}).waitFor();
+    assert.equal(calls.length,1);assert.equal(calls[0].body.operation.baseline_m3,"0");
     await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
-    await page.getByRole("tab",{name:"Overview"}).focus();
-    await page.keyboard.press("ArrowRight");
+    await page.getByRole("tab",{name:"Overview"}).focus();await page.keyboard.press("ArrowRight");
     assert.equal(await page.getByRole("tab",{name:"Configuration"}).getAttribute("aria-selected"),"true");
-    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"");
-    await page.keyboard.press("End");
+    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0");
     await page.getByRole("tab",{name:"History"}).click();
     await page.getByText("No readings available.",{exact:true}).waitFor();
   },{empty:true});
@@ -217,19 +279,18 @@ test("an empty installation can add a demo meter without fabricating a baseline 
 test("uncertain save requires reloading and checking the stored state before another save",async()=>{
   await withPage(320,"en-US",async({page,calls,setUncertainPatch})=>{
     await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
     await page.getByLabel("Meter name").fill("Possibly saved");
-    setUncertainPatch();
-    await page.getByRole("button",{name:"Save",exact:true}).click();
+    setUncertainPatch();await page.getByRole("button",{name:"Save assignment",exact:true}).click();
     await page.getByText("Save could not be confirmed. Check the stored configuration before retrying.",{exact:true}).waitFor();
-    assert.equal(await page.getByRole("button",{name:"Save",exact:true}).isDisabled(),true);
-    await page.getByRole("tab",{name:"Overview"}).click();
-    await page.getByRole("tab",{name:"Configuration"}).click();
-    assert.equal(await page.getByRole("button",{name:"Save",exact:true}).isDisabled(),true);
+    assert.equal(await page.getByRole("button",{name:"Save assignment",exact:true}).isDisabled(),true);
+    await page.getByRole("tab",{name:"Overview"}).click();await page.getByRole("tab",{name:"Configuration"}).click();
+    assert.equal(await page.getByRole("button",{name:"Save assignment",exact:true}).isDisabled(),true);
     assert.equal(calls.length,1);
     await page.getByRole("button",{name:"Reload and review"}).click();
     await page.getByRole("heading",{name:"Possibly saved",exact:true}).waitFor();
-    await page.getByRole("tab",{name:"Configuration"}).click();
-    assert.equal(await page.getByRole("button",{name:"Save",exact:true}).isDisabled(),false);
+    await page.getByRole("tab",{name:"Configuration"}).click();await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});assert.equal(await page.getByRole("button",{name:"Save assignment",exact:true}).isDisabled(),false);
   });
 });
 
@@ -242,7 +303,7 @@ test("camera sources are shared records, credentials are write-only, and meter a
     assert.equal(calls.length,0);
     await page.getByRole("button",{name:"Save assignment"}).click();
     await page.getByText("Camera assignment saved.",{exact:true}).waitFor();
-    assert.deepEqual(calls[0],{method:"PATCH",body:{source_id:"44444444-4444-4444-8444-444444444444"}});
+    assert.deepEqual(calls[0],{method:"PATCH",body:{expected_revision:0,step:"source",name:"Hauptwasserzähler",source_id:"44444444-4444-4444-8444-444444444444",source_revision:0}});
     await page.getByRole("button",{name:"New camera source"}).click();
     await page.getByLabel("Camera name").fill("Garden camera");
     await page.getByLabel("Snapshot URL").fill("http://192.168.10.8/snapshot.jpg");
@@ -263,10 +324,10 @@ test("camera sources are shared records, credentials are write-only, and meter a
     await page.getByRole("button",{name:"Save camera source"}).click();
     await page.getByRole("button",{name:"Save camera source"}).waitFor({state:"hidden"});
     await page.getByText("Camera source saved.",{exact:true}).waitFor();
-    assert.deepEqual(calls[2].body,{name:"Garden renamed"});
+    assert.deepEqual(calls[2].body,{name:"Garden renamed"});await page.getByRole("button",{name:"Review selected camera",exact:true}).click();
     await page.getByRole("button",{name:"Save assignment"}).click();
     await page.getByText("Camera assignment saved.",{exact:true}).waitFor();
-    assert.deepEqual(calls[3].body,{source_id:"55555555-5555-4555-8555-555555555555"});
+    assert.deepEqual(calls[3].body,{expected_revision:1,step:"source",name:"Hauptwasserzähler",source_id:"55555555-5555-4555-8555-555555555555",source_revision:1});
     await page.reload();
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByRole("button",{name:"1 Image source",exact:true}).click();
@@ -314,15 +375,15 @@ test("demo reference upload is explicit, isolated and reloadable as local JPEG",
     await file.setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
     assert.equal(calls.length,0);
     await page.getByRole("button",{name:"Store reference",exact:true}).click();
-    const image=page.getByRole("img",{name:"Stored reference image"});
+    const image=page.getByRole("img",{name:"Reference image"});
     await image.waitFor();
-    assert.equal(await image.evaluate(img=>img.naturalWidth),4);
-    assert.deepEqual(calls[0],{method:"POST",contentType:"image/jpeg",uploadHeader:"1",bytes:testJpeg.length});
+    assert.equal(await image.getAttribute("viewBox"),"0 0 4 3");
+    await page.getByText("Reference image stored.",{exact:true}).waitFor();assert.deepEqual(calls[0],{method:"PATCH",body:{expected_revision:0,step:"reference",orientation:{quarter_turns:0,fine_millidegrees:0},reference_jpeg_base64:testJpeg.toString("base64")}});
     await page.reload();
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByRole("button",{name:"2 Reference",exact:true}).click();
     await image.waitFor();
-    assert.equal(await image.evaluate(img=>img.naturalHeight),3);
+    assert.equal(await image.getAttribute("viewBox"),"0 0 4 3");
     await page.getByRole("tab",{name:"Overview"}).click();
     await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
     assert.equal(calls.length,1);
@@ -383,7 +444,7 @@ test("an in-flight camera test on one meter never blocks or paints another meter
   },{second:true});
 });
 
-test("accepted upload without matching readable reference never displays verified success",async()=>{
+test("accepted reference save without matching readable bytes never displays verified success",async()=>{
   await withPage(320,"en-US",async({page,calls,setReferenceReadbackError})=>{
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByRole("button",{name:"2 Reference",exact:true}).click();
@@ -391,12 +452,14 @@ test("accepted upload without matching readable reference never displays verifie
     await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
     setReferenceReadbackError(404);
     await page.getByRole("button",{name:"Store reference",exact:true}).click();
-    await page.getByText("Upload accepted, but the stored image could not be verified. Reload the reference.",{exact:true}).waitFor();
+    await page.getByText("Reference could not be verified. Reload it.",{exact:true}).first().waitFor();
     assert.equal(await page.getByText("Reference image stored.",{exact:true}).count(),0);
-    assert.equal(await page.getByRole("button",{name:"Store reference",exact:true}).isDisabled(),true);
-    await page.getByRole("button",{name:"Reload reference",exact:true}).click();
-    await page.getByRole("img",{name:"Stored reference image"}).waitFor();
-    assert.equal(await page.getByText("Upload accepted, but the stored image could not be verified. Reload the reference.",{exact:true}).count(),0);
+    assert.equal(await page.getByRole("img",{name:"Reference image"}).count(),0);
+    assert.equal(calls.length,1);
+    await page.getByRole("button",{name:"Reload and review"}).click();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByRole("img",{name:"Reference image"}).waitFor();
     assert.equal(calls.length,1);
   });
 });
@@ -412,5 +475,184 @@ test("German camera diagnostics remain localized and do not invent a reading",as
     await page.getByRole("tab",{name:"Übersicht"}).click();
     await page.getByText("Noch keine bestätigte Messung",{exact:true}).waitFor();
     assert.equal(calls.length,1);
+  });
+});
+
+test("guided calibration requires a reviewed reference, exact regions and explicit baseline before setup",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).waitFor();
+    await page.getByLabel("Meter name").fill("Synthetic calibrated meter");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByLabel("Rotate 90 degrees clockwise").click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Add digit",exact:true}).click();
+    await page.getByLabel("Decimal exponent").fill("-6");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    assert.equal(calls.length,0);
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("heading",{name:"Synthetic calibrated meter",exact:true}).waitFor();
+    assert.equal(calls.length,1);
+    assert.equal(calls[0].body.orientation.quarter_turns,1);
+    assert.equal(calls[0].body.reference_jpeg_base64,testJpeg.toString("base64"));
+    assert.equal(calls[0].body.confirm_calibration,true);
+    assert.equal(calls[0].body.confirm_baseline,true);
+    assert.equal(calls[0].body.digits.length,1);
+    assert.equal(calls[0].body.operation.baseline_m3,"0.000001");
+  });
+});
+
+test("pointer-dragged roller stays a local draft until explicit independent save",async()=>{
+  await withPage(1200,"en-US",async({page,calls})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    await page.getByText("Reference image stored.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    await page.getByRole("button",{name:"Add digit",exact:true}).click();
+    await page.getByLabel("Decimal exponent").fill("-6");
+    const box=page.locator("svg .roi-box");const before=await box.boundingBox();
+    const oldX=Number(await page.getByLabel("X (%)",{exact:true}).inputValue());
+    await page.mouse.move(before.x+before.width/2,before.y+before.height/2);
+    await page.mouse.down();await page.mouse.move(before.x+before.width/2+30,before.y+before.height/2+10,{steps:5});await page.mouse.up();
+    const newX=Number(await page.getByLabel("X (%)",{exact:true}).inputValue());
+    assert(newX>oldX,"drag must move the selected roller");
+    assert.equal(calls.length,1,"drag must not save");
+    await page.getByRole("button",{name:"Save",exact:true}).click();
+    await page.getByText("Changes saved.",{exact:true}).waitFor();
+    assert.equal(calls.length,2);
+    assert.equal(calls[1].body.step,"digits");
+    assert.equal(calls[1].body.digits[0].rect.x,Math.round(newX*10000));
+    assert.equal(await page.getByRole("button",{name:"3 Roller digits",exact:true}).getAttribute("aria-current"),"step");
+    await page.getByRole("button",{name:"5 Operation",exact:true}).click();
+    await page.getByRole("button",{name:"Confirm geometry",exact:true}).click();
+    await page.getByText("Geometry confirmed.",{exact:true}).first().waitFor();
+    assert.equal(calls.length,3);
+  });
+});
+
+test("wizard rejects a changed selected camera revision, retains drafts and requires explicit source review before a new setup",async()=>{
+  await withPage(320,"en-US",async({page,calls,changeSource,meterRecords})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Revision guarded meter");
+    await page.getByLabel("Camera source",{exact:true}).selectOption("44444444-4444-4444-8444-444444444444");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await completeWizardGeometry(page);
+    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    changeSource();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByText("The selected camera changed. Review it again before continuing.",{exact:true}).first().waitFor();
+    assert.equal(calls.length,1);assert.equal(calls[0].body.source_revision,0);
+    assert.equal(meterRecords.size,1);
+    assert.equal(await page.getByLabel("Meter name").inputValue(),"Revision guarded meter");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.getByRole("button",{name:"1 Image source",exact:true}).getAttribute("aria-current"),"step");
+    await page.getByRole("button",{name:"Review selected camera",exact:true}).click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("img",{name:"Reference image"}).waitFor();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.getByLabel("Decimal exponent").inputValue(),"-6");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
+    assert.equal(await page.getByLabel("Confirm geometry",{exact:true}).isChecked(),false);
+    assert.equal(await page.getByLabel("Confirm baseline",{exact:true}).isChecked(),false);
+    assert.equal(calls.length,1);
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("heading",{name:"Revision guarded meter",exact:true}).waitFor();
+    assert.equal(calls.length,2);assert.equal(calls[1].body.source_revision,1);
+    assert.equal(calls[1].body.reference_jpeg_base64,calls[0].body.reference_jpeg_base64);
+  });
+});
+test("dirty regions prevent reference changes and both drafts can be explicitly discarded without reload",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    await page.getByText("Reference image stored.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    await page.getByRole("button",{name:"Add digit",exact:true}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByText("Save or discard unsaved digit or dial regions first.",{exact:true}).waitFor();
+    assert.equal(await page.getByLabel("Rotate 90 degrees clockwise").isDisabled(),true);
+    assert.equal(await page.getByLabel("Upload JPEG reference").isDisabled(),true);
+    assert.equal(calls.length,1);
+    await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    assert.equal(await page.getByRole("button",{name:"Digit 1",exact:true}).count(),1);
+    await page.getByRole("button",{name:"Discard changes",exact:true}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByLabel("Rotate 90 degrees clockwise").click();
+    assert.equal(await page.getByRole("img",{name:"Reference image"}).getAttribute("viewBox"),"0 0 3 4");
+    await page.getByRole("button",{name:"Discard reference changes",exact:true}).click();
+    assert.equal(await page.getByRole("img",{name:"Reference image"}).getAttribute("viewBox"),"0 0 4 3");
+    await page.getByLabel("Fine angle (°)").fill("46");
+    await page.getByLabel("Fine angle (°)").fill("0");
+    assert.equal(await page.getByLabel("Fine angle (°)").getAttribute("aria-invalid"),"false");
+    assert.equal(await page.getByRole("button",{name:"Save rotation",exact:true}).isDisabled(),true);
+    assert.equal(calls.length,1);
+  });
+});
+
+test("reselecting byte-identical wizard reference preserves rotated geometry and original bytes",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Unchanged image");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByLabel("Rotate 90 degrees clockwise").click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Add digit",exact:true}).click();
+    const before=await page.getByLabel("Width (%)",{exact:true}).inputValue();
+    await page.getByRole("button",{name:"Back",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"same.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByRole("img",{name:"Reference image"}).waitFor();
+    assert.equal(await page.getByRole("img",{name:"Reference image"}).getAttribute("viewBox"),"0 0 3 4");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.getByLabel("Width (%)",{exact:true}).inputValue(),before);
+    assert.equal(calls.length,0);
+  });
+});
+
+test("replacing a reference keeps the historical manual value but visibly invalidates its current confirmation",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Calibration boundary");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await completeWizardGeometry(page);
+    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("heading",{name:"Calibration boundary",exact:true}).waitFor();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByText("Stored baseline confirmed.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    const jpeg=await page.evaluate(()=>{const c=document.createElement("canvas");c.width=4;c.height=3;const ctx=c.getContext("2d");ctx.fillStyle="#854270";ctx.fillRect(0,0,4,3);return c.toDataURL("image/jpeg").split(",")[1];});
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"replacement.jpg",mimeType:"image/jpeg",buffer:Buffer.from(jpeg,"base64")});
+    await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    await page.getByText("Reference image stored.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"5 Operation",exact:true}).click();
+    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
+    await page.getByText("Manual baseline stored, not confirmed for the current calibration.",{exact:true}).waitFor();
+    assert.equal(await page.getByLabel("Confirm baseline",{exact:true}).isDisabled(),true);
+    assert.equal(await page.getByText("Stored baseline confirmed.",{exact:true}).count(),0);
+    assert.equal(calls.length,2);
   });
 });

@@ -47,6 +47,7 @@ jobs:
           curl --fail --silent --show-error http://127.0.0.1:8080/ >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/app.js >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/styles.css >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/calibration-geometry.mjs >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/api/v1/meters
       - name: Container logs
         if: failure()
@@ -65,7 +66,7 @@ jobs:
       - run: npm ci
       - name: Install pinned Playwright Chromium and system dependencies
         run: npx --no-install playwright-core install --with-deps chromium
-      - name: Browser UI regression tests
+      - name: Calibration geometry and browser UI regression tests
         run: npm test
       - uses: actions/setup-python@v6
         with:
@@ -73,5 +74,5 @@ jobs:
           cache: pip
           cache-dependency-path: requirements.txt
       - run: python -m pip install -r requirements.txt
-      - name: Browser against real local service and SQLite restart
+      - name: Browser against real local service, calibration and SQLite restart
         run: npm run test:service

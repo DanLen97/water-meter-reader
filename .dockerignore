@@ -5,7 +5,12 @@
 !requirements.txt
 !reader/__init__.py
 !reader/app.py
+!reader/alignment.py
+!reader/proposals.py
+!reader/vision.py
 !reader/camera.py
+!reader/calibration.py
+!reader/configuration.py
 !reader/images.py
 !reader/security.py
 !reader/store.py
@@ -13,3 +18,4 @@
 !web/index.html
 !web/app.js
 !web/styles.css
+!web/calibration-geometry.mjs
