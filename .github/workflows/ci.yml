@@ -1,0 +1,35 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m unittest discover -s tests -v
+      - name: Build and start the container
+        run: docker compose up --build --wait --wait-timeout 120
+      - name: Verify the served workspace and demo API
+        run: |
+          curl --fail --silent --show-error http://127.0.0.1:8080/healthz
+          curl --fail --silent --show-error http://127.0.0.1:8080/ >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/app.js >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/styles.css >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/api/v1/meters
+      - name: Container logs
+        if: failure()
+        run: docker compose logs
+      - name: Stop test containers
+        if: always()
+        run: docker compose down --volumes

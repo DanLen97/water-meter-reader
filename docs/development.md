@@ -1,0 +1,145 @@
+# Development – first runnable demo
+
+This slice stores **demo configuration only**. All records have mode `demo`.
+The first database initialization creates one synthetic meter with a sample
+baseline of 12.345678 m³. A baseline is an editable demonstration value, not
+an automatically recognized reading, confirmed production measurement or
+consumption history. There is no camera acquisition, recognition, scheduler,
+Home Assistant or MQTT code in this slice.
+
+## Start with Docker Compose
+
+From the repository root:
+
+```sh
+docker compose up --build --wait
+```
+
+Open <http://127.0.0.1:8080/>. The database is in the named volume
+`reader-data` (Compose may prefix its project name). `docker compose down`
+stops the service without deleting this volume; `docker compose up -d`
+starts it again and preserves the meter IDs and configuration. Do not use
+`down --volumes` unless you deliberately want to erase the demo database.
+
+The service runs as UID/GID 10001 in a non-root container with a read-only
+root filesystem and its named volume writable. The default published port
+binds only to the loopback interface. To access from a trusted private LAN,
+explicitly set `WMR_BIND_ADDRESS` to the server's private IP address in a
+local `.env` file (example address, replace with your server's actual address):
+
+```dotenv
+WMR_BIND_ADDRESS=192.168.1.50
+WMR_PORT=8080
+# Optional exact DNS hostnames; leave empty when using the private IP.
+WMR_ALLOWED_HOSTS=water-reader.local
+```
+
+Do not bind to a public address, set up router port forwarding, or expose
+the service on the Internet. This is intentionally a **no-login** application;
+any client that can directly connect to its trusted address can read and
+modify demo configuration. It is not a security boundary against other
+clients on that network. Verify the host firewall and private-network
+access before enabling LAN access. It does not configure your router or
+firewall itself.
+
+The service restricts Host headers to localhost, loopback/private/link-local
+literal addresses, or exact DNS names explicitly configured in
+`WMR_ALLOWED_HOSTS` to reduce DNS-rebinding risk. Browser mutations require
+JSON and reject explicit foreign origins or a cross-site fetch marker; no
+CORS permission is returned. CLI clients can omit Origin. These protections
+are not authentication. Proxy headers are disabled and hosting behind a
+public reverse proxy is outside the approved deployment boundary.
+
+## Local development
+
+Python 3.12:
+
+```sh
+python -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements-dev.txt
+python -m unittest discover -s tests -v
+uvicorn reader.app:app --host 127.0.0.1 --port 8080 --no-proxy-headers --no-access-log
+```
+
+On Windows PowerShell, activate with `.venv\Scripts\Activate.ps1`. The
+default local database is `data/reader.sqlite3`; override with the environment
+variable `WMR_DATABASE` for an isolated development run. CI runs public API
+behavior tests, then builds and starts the Compose service and smoke-checks
+the served workspace and demo API.
+
+The target full-service resource goal remains approximately 150–250 MB RAM
+on a server with about 2 GB total RAM, not a measured guarantee. This demo
+does not exercise the future recognition, camera acquisition or multi-meter
+workload. Those must be measured independently before claiming target-host
+resource usage or hardware accuracy.
+
+## Current API
+
+All mutation requests have `Content-Type: application/json`.
+The service caps JSON request bodies at 8 KiB and the demo collection at
+1,000 records. Meter IDs are stable UUIDs; renaming does not change IDs.
+The name contains 1–100 characters without control characters and is trimmed.
+The baseline is `null` or an unsigned decimal string using `.` with zero
+through six decimal places, e.g. `"12.345678"`. JSON numbers, exponents, signs,
+locale commas, and excess precision/range are rejected. Responses return
+canonical decimal strings without unnecessary trailing zeroes. The storage
+unit is the integer millilitre (1 m³ = 1,000,000 mL) up to the signed
+64-bit SQLite maximum, 9223372036854.775807 m³. Neither parsing nor formatting
+uses binary floating point.
+
+| Method | Path | Request / result |
+|---|---|---|
+| GET | `/healthz` | `{"status":"ok"}` once application startup has succeeded |
+| GET | `/api/v1/meters` | `{"meters":[record, ...]}` |
+| GET | `/api/v1/meters/{id}` | Record or 404 |
+| POST | `/api/v1/meters` | `{"name":"Demo","baseline_m3":null}`, returns record with 201 |
+| PATCH | `/api/v1/meters/{id}` | Either or both fields, omitted values preserved, returns record |
+
+Record example:
+
+```json
+{"id":"00000000-0000-4000-8000-000000000001","name":"Demo meter","mode":"demo","baseline_m3":"12.345678"}
+```
+
+Unknown fields (including an attempted mode change) and ambiguous JSON
+are refused. A missing row returns 404; an invalid field/body 422;
+untrusted host 400; foreign origin 403; unsupported content type 415;
+oversized body 413. Controlled validation errors return a JSON
+`{"detail":"..."}` message without echoing the submitted values.
+
+## Future public behavior seams (design contract, not implemented)
+
+These are the three approved testing seams. The first demo slice implements
+the third seam's configuration persistence only. The names below describe
+the behavioral boundary, not a promise of internal classes or persistence
+schemas before the next tickets.
+
+1. **Picture plus confirmed calibration → frame candidate/evidence.** An
+   acquisition identifies meter/source and capture time; the confirmed
+   calibration is versioned independently of suggestions. Candidate volume,
+   if all configured components are readable, is integer millilitres at the
+   configured resolution. Preserve component uncertainty, carry/ambiguity,
+   geometry/alignment quality and diagnostic rejection information. A
+   candidate is neither a reading nor permission to publish.
+2. **Attempt (bounded burst) plus current confirmed history → decision.**
+   The attempt groups actual captured candidates; an attempt ID, timestamps,
+   evidence and rejection reason are distinct from the last confirmed
+   reading. A successful decision stores raw display and continuous
+   cumulative volume (both exact integers) and actual observation time
+   atomically; rejected attempts preserve last confirmed state. Manual
+   baseline/replacement is a separate auditable action, never an OCR guess.
+   Production MQTT can observe only a newly accepted or explicitly eligible
+   valid production reading after opt-in; demo state cannot enter it.
+3. **UI/configuration commands → persisted settings and observable state.**
+   Explicit per-meter configuration has stable identity, independent of
+   display name. Future source, calibration, operation and integration
+   settings need separate validation; ordinary UI response/diagnostics
+   must not expose credentials. The latest candidate/attempt status cannot
+   be confused with the last confirmed reading. Demo/API records are
+   deliberately not production reading history.
+
+Future implementation must maintain the source, candidate, attempt,
+confirmed-reading and manual-baseline distinctions across restart and
+retention. No unsupported or missing data is converted into a guessed
+reading or published as a confirmed total.
