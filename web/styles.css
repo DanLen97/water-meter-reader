@@ -170,3 +170,12 @@ input,select {width:100%;min-width:0;padding:8px}
 .recognition-region h3 {margin:0 0 5px;font-size:14px}
 .recognition-region p {margin:3px 0}
 .recognition-region img {display:block;width:auto;max-width:min(100%,128px);max-height:128px;object-fit:contain;margin:6px 0;background:var(--rail)}
+.history-heading {display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+.history-status {min-height:1.5em;margin:4px 0}
+.history-content {min-width:0;overflow-wrap:anywhere}
+.history-content .section {margin-top:8px}
+.attempt-row {border-top:1px solid var(--line);padding:10px 0;min-width:0}
+.attempt-row p {margin:3px 0}
+.attempt-images {display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;min-width:0}
+.attempt-image {min-width:0;max-width:100%;margin:0}
+.attempt-image img {display:block;max-width:100%;max-height:300px;object-fit:contain;background:var(--rail)}
