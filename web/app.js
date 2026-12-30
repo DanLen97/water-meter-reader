@@ -1190,7 +1190,8 @@ function operationView(entry,wizard=false){
     fieldFor(t("Überlaufgrenze (m³, leer = aus)","Rollover capacity (m³, empty = off)"),"rollover_capacity_m3",{inputmode:"decimal",maxlength:32}),
     paragraph(t("Überlauf nur bei exakt bekannter Grenze des Zählwerks aktivieren.","Allow rollover only with the exact known display wrap capacity."),"muted small"),
     !wizard?checkbox(t("Neuen manuellen Ausgangspunkt ausdrücklich speichern","Explicitly save a fresh manual baseline"),"refresh-baseline",o.refreshBaseline,v=>{change("refreshBaseline",v);if(v){change("confirmBaseline",true);const box=document.querySelector("#confirm-baseline");if(box)box.checked=true;}},!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)):null,
-    !wizard?checkbox(t("Automatische Messungen aktivieren","Enable automated readings"),"enable-acquisition",o.enabled,v=>change("enabled",v),!entry.config.source_id||entry.config.calibration_status!=="confirmed"||!entry.config.operation.baseline_confirmed||!!entry.config.operation.baseline_confirmation_error):null,
+    !wizard?checkbox(t("Geplante Diagnosen aktivieren","Enable scheduled diagnostics"),"enable-acquisition",o.enabled,v=>change("enabled",v),!entry.config.source_id||entry.config.calibration_status!=="confirmed"||!entry.config.operation.baseline_confirmed||!!entry.config.operation.baseline_confirmation_error):null,
+    !wizard?paragraph(t("Kein KI-Modell ausgewählt. Geplante Erfassung speichert nur Diagnosen; keine bestätigten Messungen.","No AI model selected. Scheduled acquisition stores diagnostics only; no accepted readings."),"muted small"):null,
     checkbox(t("In Home Assistant aufnehmen","Include in Home Assistant"),"include-ha",o.ha_included,v=>change("ha_included",v)),
     paragraph(t("MQTT bleibt deaktiviert. Es werden keine Messungen veröffentlicht.","MQTT remains disabled. No readings are published."),"muted small"));
 }

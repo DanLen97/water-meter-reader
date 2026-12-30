@@ -1,6 +1,6 @@
 # Explicit phase acquisition adapter
 
-The packaged phase_runtime module is an optional in-process adapter, not an HTTP switch, default scheduler choice, camera transport, persistence or MQTT implementation. The ordinary runtime remains unqualified for physical readings until actual device/model, clock, carry semantics and acceptance thresholds have been verified. No built-in qualification or real-meter accuracy is claimed.
+The packaged phase_runtime module is an optional in-process adapter, not an HTTP switch, camera transport, persistence or MQTT implementation. The application defaults to this generic adapter with an unavailable engine, so scheduled diagnostics cannot invoke any selected model. The ordinary runtime remains unqualified for physical readings until actual device/model, clock, carry semantics and acceptance thresholds have been verified. No built-in qualification or real-meter accuracy is claimed.
 
 PhaseVision(engine, qualification=None) defaults to diagnostic-only. A reviewed code caller must explicitly supply a PhaseQualification bound to the exact engine instance and persisted calibration/acquisition identities, with alignment and analog-dial qualification functions. Raw alignment correlation, raw OCR output and dial structural scores are not automatically probabilities. The adapter only attaches qualified quality to observed actual candidates. Any replaced/revoked/reacquired qualification or engine, including ABA, invalidates the previously observed burst phase evidence. No configuration flag or UI can construct the qualification.
 

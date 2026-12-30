@@ -129,7 +129,7 @@ export function resumeReview({config,language='en',request,isCurrent=()=>true,el
       if(!current()||!v.resume_required)return;
       panel.append(node('h2',t('Manuelle Wiederaufnahme','Manual replacement or resume')),node('p',t('Die bisherige bestätigte Gesamtsumme und Historie bleiben unverändert. Der neue Rohstand ist ein manueller Ausgangspunkt, keine Messung oder zusätzlicher Verbrauch.','The previous confirmed cumulative total and history remain unchanged. The new raw display is a manual starting point, not a reading or additional consumption.'),'muted small'));
       if(!v.last_accepted||!v.manual_baseline_confirmed||!v.manual_event_id||v.manual_baseline_m3===null||v.manual_baseline_m3!==config.operation.baseline_m3||!eligible()){
-        panel.append(node('p',t('Speichere zuerst einen ausdrücklich bestätigten neuen manuellen Ausgangspunkt bei deaktivierten Messungen.','First store an explicitly confirmed fresh manual baseline with automated readings disabled.'),'notice'));return;
+        panel.append(node('p',t('Speichere zuerst einen ausdrücklich bestätigten neuen manuellen Ausgangspunkt bei deaktivierten geplanten Diagnosen.','First store an explicitly confirmed fresh manual baseline with scheduled diagnostics disabled.'),'notice'));return;
       }
       panel.append(node('p',`${t('Bisherige bestätigte Gesamtsumme','Previous confirmed cumulative total')}: ${volumeText(v.last_accepted.total_m3,language)}`),node('p',`${t('Neuer manueller Rohstand','New manual raw display')}: ${volumeText(v.manual_baseline_m3,language)}`));
       const check=node('input');check.type='checkbox';check.id='resume-confirm';
@@ -142,7 +142,7 @@ export function resumeReview({config,language='en',request,isCurrent=()=>true,el
           const result=readingSnapshot(await request(path+'/configuration/resume','POST',{expected_revision:config.revision,reference_digest:config.reference.digest,manual_event_id:v.manual_event_id,previous_observation_id:v.last_accepted.observation_id,confirm_replacement:true}),config.id);
           if(!current())return;
           if(result.resume_required||!result.last_accepted||result.last_accepted.observation_id!==v.last_accepted.observation_id||result.last_accepted.total_m3!==v.last_accepted.total_m3)throw new Error('unconfirmed resume');
-          status.textContent=t('Wiederaufnahme bestätigt. Automatische Messungen bei Bedarf separat aktivieren und speichern.','Resume confirmed. Enable and save automated readings separately if desired.');
+          status.textContent=t('Wiederaufnahme bestätigt. Geplante Diagnosen bei Bedarf separat aktivieren und speichern.','Resume confirmed. Enable and save scheduled diagnostics separately if desired.');
         }catch{if(current())status.textContent=t('Wiederaufnahme nicht bestätigt. Lade die Konfiguration neu und prüfe den Stand vor einem weiteren Versuch.','Resume not confirmed. Reload configuration and review the current state before trying again.');}
       });
       confirm.disabled=true;check.addEventListener('change',()=>{confirm.disabled=!check.checked||!eligible()||busy;});
