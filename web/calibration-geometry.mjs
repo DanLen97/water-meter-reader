@@ -152,3 +152,38 @@ export function regionInsideSource(region,frame){
     return raw.x>=-tolerance&&raw.y>=-tolerance&&raw.x<=frame.rawWidth+tolerance&&raw.y<=frame.rawHeight+tolerance;
   });
 }
+// Read only bounded JPEG marker headers before a browser decoder can allocate
+// pixels. SOF dimensions are raw raster dimensions (EXIF may swap the axes).
+// Complete pixel validation still belongs to the browser and the server.
+export function jpegHeaderDimensions(bytes){
+  const fail=(code)=>{const error=new Error(code);error.code=code;throw error;};
+  if(!(bytes instanceof Uint8Array)||bytes.length<4||bytes[0]!==255||bytes[1]!==216||
+    bytes[bytes.length-2]!==255||bytes[bytes.length-1]!==217)fail("image_invalid");
+  if(bytes.length>5*1024*1024)fail("image_size");
+  let offset=2,dimensions=null,inScan=false,seenScan=false;
+  while(offset<bytes.length){
+    if(inScan){while(offset<bytes.length&&bytes[offset]!==255)offset++;}
+    if(bytes[offset++]!==255)fail("image_invalid");
+    while(bytes[offset]===255)offset++;
+    const marker=bytes[offset++];
+    if(inScan&&(marker===0||marker===1||marker>=208&&marker<=215))continue;
+    inScan=false;
+    if(marker===217){if(dimensions&&seenScan&&offset===bytes.length)return dimensions;fail("image_invalid");}
+    if(marker===1)continue; // TEM, no segment length
+    if(marker===0||marker===216||marker===220||marker===222||marker===223||marker>=208&&marker<=215||offset+2>bytes.length)fail("image_invalid");
+    const length=bytes[offset]*256+bytes[offset+1];
+    if(length<2||offset+length>bytes.length)fail("image_invalid");
+    const sof=marker>=192&&marker<=207&&![196,200,204].includes(marker);
+    if(sof){
+      if(dimensions||length<11)fail("image_invalid");
+      const height=bytes[offset+3]*256+bytes[offset+4],width=bytes[offset+5]*256+bytes[offset+6],
+        components=bytes[offset+7];
+      if(!width||!height||!components||length!==8+3*components)fail("image_invalid");
+      if(width>4096||height>4096||width*height>4000000)fail("image_dimensions");
+      dimensions={width,height};
+    }
+    if(marker===218){if(!dimensions||length<8)fail("image_invalid");inScan=true;seenScan=true;}
+    offset+=length;
+  }
+  fail("image_invalid");
+}
