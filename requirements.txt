@@ -16,3 +16,4 @@ httpx==0.28.1
 httpcore==1.0.9
 certifi==2026.10.19
 pillow==13.0.0
+paho-mqtt==2.2.0

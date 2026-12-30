@@ -38,3 +38,7 @@
 !licenses/VisionState-wheel-reader-LICENSE
 !docs/wheel-phase-model.md
 !web/reading-history.mjs
+!reader/mqtt_output.py
+!reader/mqtt_transport.py
+!reader/mqtt_settings.py
+!reader/mqtt_runtime.py

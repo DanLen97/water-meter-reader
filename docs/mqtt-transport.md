@@ -1,7 +1,7 @@
 # Optional local Home Assistant MQTT transport (#10)
 
-This is the backend transport/configuration seam. There is no automatic production
-connection, runtime scheduler, mounted settings API, real HA or live-device validation in
+This is the mounted backend transport/configuration worker. There is no automatic production
+connection, physical qualification, real HA or live-device validation in
 this isolated branch. The existing reconciliation journal is shared by the future
 worker. Install the exact tested dependency `paho-mqtt==2.2.0` without extras
 when wiring the application/build context.
@@ -144,7 +144,7 @@ and last worker-confirmed cleanup work (same-broker exclusion count is
 unknown until worker runs). Settings API responses are no-store, bounded,
 strict duplicate-key JSON, same-origin Host/Origin checks. Nine new API and
 SQLite tests = 43 total isolated MQTT tests; no real outbound call on save,
-even with enabled:true. Mounted route and worker still require final integration.
+even with enabled:true. The isolated application branch mounts the route and separate worker in its lifespan.
 
 ## Durable worker and qualification guard
 
@@ -188,3 +188,7 @@ qualification preserves previous retained ownership without traffic, explicit
 exclusion/global offline-disable cleanup after restart, in-flight generation
 change, periodic broker-retained recovery and shutdown drain. No live broker,
 HA, private credentials, camera or physical reliability claim.
+
+### Mounted application checks
+
+The application mounts this route and owns a separate stock MqttRuntime task next to acquisition. Startup initializes private settings after Store; shutdown stops and drains MQTT independently. Tests cover actual create_app default off, explicit global opt-in and credentials redaction, restart, blocked stock qualification without connection, and disable. Windows exact package suite: 54 MQTT tests (one TLS certificate test skipped because openssl unavailable; same TLS test passed on Linux). No real broker or HA verification.
