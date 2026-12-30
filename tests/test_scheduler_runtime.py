@@ -72,6 +72,20 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.readings.history(METER)),1)
         await runtime.scheduler.close()
 
+    async def test_early_timer_wake_does_not_shorten_physical_burst_spacing(self):
+        self.enable();runtime=self.runtime();original=self.clock.sleep
+        calls=[]
+        async def early_once(seconds):
+            calls.append(seconds)
+            if len(calls)==1:
+                self.clock.advance(seconds-.1);await asyncio.sleep(0)
+            else:await original(seconds)
+        self.clock.sleep=early_once
+        await self.once(runtime)
+        self.assertEqual(self.readings.last_accepted(METER).total_ml,2_400_000)
+        self.assertGreaterEqual(len(calls),3)
+        await runtime.scheduler.close()
+
     async def test_duplicate_jpeg_and_unverified_utc_never_accept_and_recover(self):
         self.enable(); self.duplicate=True; runtime=self.runtime()
         await self.once(runtime)
