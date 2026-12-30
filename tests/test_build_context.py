@@ -35,6 +35,8 @@ PUBLIC_BUILD_FILES = {
     "web/recognition-diagnostic.mjs",
     "requirements-phase.txt",
     "reader/wheel_phase.py",
+    "reader/phase_carry.py",
+    "reader/phase_runtime.py",
     "reader/onnx_wheel_phase.py",
     "reader/wheel_phase_calibration.py",
     "licenses/VisionState-wheel-reader-LICENSE",
