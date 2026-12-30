@@ -151,6 +151,15 @@ const regionRect=async(page,x,y,width,height)=>{
   await field(page,"Width (%)",width);await field(page,"Height (%)",height);
 };
 const configPath=id=>"/api/v1/meters/"+encodeURIComponent(id)+"/configuration";
+async function waitConfig(get,id,predicate){
+  const deadline=Date.now()+7500;
+  do {
+    const config=await get(configPath(id));
+    if(predicate(config))return config;
+    await delay(25);
+  }while(Date.now()<deadline);
+  assert.fail("Persisted configuration did not reach expected state");
+}
 const rect=(x,y,width,height)=>({x,y,width,height});
 
 test("interrupted five-step setup keeps the demo collection unchanged and does not persist the selected image or regions",{timeout:90000},async()=>{
@@ -261,16 +270,14 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     await action(page,"Save").click();
     await activeStep(page,"5 Operation");
     await page.getByRole("button",{name:"Save",exact:true}).waitFor();
-    await page.waitForFunction(async id=>(await(await fetch("/api/v1/meters/"+id+"/configuration")).json()).operation.interval_seconds===420,meter.id);
-    config=await get(configPath(meter.id));
+    config=await waitConfig(get,meter.id,c=>c.operation.interval_seconds===420);
     assert.equal(config.operation.baseline_m3,baseline);
     assert.equal(config.confirmed_geometry_revision,config.geometry_revision);
     await action(page,"2 Reference").click();
     await action(page,"Rotate 90 degrees clockwise").click();
     await action(page,"Save rotation").click();
     await activeStep(page,"2 Reference");
-    await page.waitForFunction(async id=>(await(await fetch("/api/v1/meters/"+id+"/configuration")).json()).orientation.quarter_turns===1,meter.id);
-    config=await get(configPath(meter.id));
+    config=await waitConfig(get,meter.id,c=>c.orientation.quarter_turns===1);
     assert.deepEqual(config.orientation,{quarter_turns:1,fine_millidegrees:0});
     assert.notEqual(config.confirmed_geometry_revision,config.geometry_revision);
     assert.equal(config.calibration_status,"needs_confirmation");
@@ -323,8 +330,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     await field(page,"Height (%)",15);
     await action(page,"Save").click();
     await activeStep(page,"3 Roller digits");
-    await page.waitForFunction(async id=>(await(await fetch("/api/v1/meters/"+id+"/configuration")).json()).digits[0].rect.x===640000,meter.id);
-    config=await get(configPath(meter.id));
+    config=await waitConfig(get,meter.id,c=>c.digits[0].rect.x===640000);
     assert.deepEqual(config.digits[0].rect,rect(640000,100000,190000,150000));
     assert.equal(config.operation.baseline_m3,baseline);
     assert.equal(config.calibration_status,"needs_confirmation");
@@ -333,23 +339,20 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     await field(page,"Direction","ccw");
     await action(page,"Save").click();
     await activeStep(page,"4 Analog dials");
-    await page.waitForFunction(async id=>(await(await fetch("/api/v1/meters/"+id+"/configuration")).json()).dials[0].direction==="ccw",meter.id);
-    config=await get(configPath(meter.id));
+    config=await waitConfig(get,meter.id,c=>c.dials[0].direction==="ccw");
     assert.equal(config.dials[0].direction,"ccw");
     assert.notEqual(config.confirmed_geometry_revision,config.geometry_revision);
     await action(page,"5 Operation").click();
     assert.equal(await page.getByLabel("Manual demo baseline (m³)",{exact:true}).inputValue(),baseline);
     await action(page,"Confirm geometry").click();
-    await page.waitForFunction(async id=>(await(await fetch("/api/v1/meters/"+id+"/configuration")).json()).calibration_status==="confirmed",meter.id);
-    config=await get(configPath(meter.id));
+    config=await waitConfig(get,meter.id,c=>c.calibration_status==="confirmed");
     assert.equal(config.confirmed_geometry_revision,config.geometry_revision);
     assert.equal(config.operation.baseline_m3,baseline);
     await action(page,"2 Reference").click();
     await field(page,"Fine angle (°)",17);
     await action(page,"Save rotation").click();
     await activeStep(page,"2 Reference");
-    await page.waitForFunction(async id=>(await(await fetch("/api/v1/meters/"+id+"/configuration")).json()).orientation.fine_millidegrees===17000,meter.id);
-    config=await get(configPath(meter.id));
+    config=await waitConfig(get,meter.id,c=>c.orientation.fine_millidegrees===17000);
     assert.deepEqual(config.orientation,{quarter_turns:1,fine_millidegrees:17000});
     assert.equal(config.calibration_status,"needs_confirmation");
     assert.notEqual(config.confirmed_geometry_revision,config.geometry_revision);
