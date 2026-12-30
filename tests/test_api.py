@@ -117,3 +117,24 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(response.status_code, 413)
             self.assertEqual(client.patch(url + "/invalid", json={"name":"untouched"}).status_code, 404)
             self.assertEqual(len(client.get(url).json()["meters"]), 1)
+
+    def test_names_are_canonical_for_the_browser_after_restart(self):
+        with self.client() as client:
+            response = client.post("/api/v1/meters", json={
+                "name": "\ufeff\u2003Kitchen\u00a0\ufeff", "baseline_m3": None})
+            self.assertEqual(response.status_code, 201)
+            meter = response.json()
+            self.assertEqual(meter["name"], "Kitchen")
+            path = f"/api/v1/meters/{meter['id']}"
+            response = client.patch(path, json={"name": "\ufeff" + "💧" * 100 + "\ufeff"})
+            self.assertEqual(response.status_code, 200)
+            self.assertEqual(response.json()["name"], "💧" * 100)
+            for name in ("\ufeff\u2003", "\u0085Kitchen", "Kitchen\u0085",
+                         "\u001cKitchen", "Kitchen\u001d", "\u001eKitchen", "Kitchen\u001f",
+                         "💧" * 101):
+                with self.subTest(name=name):
+                    self.assertEqual(client.patch(path, json={"name": name}).status_code, 422)
+        with self.client() as client:
+            self.assertEqual(client.get(path).json()["name"], "💧" * 100)
+            self.assertIn({"id": meter["id"], "name": "💧" * 100, "mode": "demo", "baseline_m3": None},
+                          client.get("/api/v1/meters").json()["meters"])

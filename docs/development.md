@@ -29,7 +29,12 @@ checks Docker's real context handling with synthetic private canaries.
 
 The service runs as UID/GID 10001 in a non-root container with a read-only
 root filesystem and its named volume writable. The default published port
-binds only to the loopback interface. To access from a trusted private LAN,
+binds to the loopback interface on current Docker Engine versions. Versions
+earlier than 28.0.0 had a [same-L2-network localhost publishing caveat](https://docs.docker.com/engine/network/port-publishing/):
+other hosts on the same local link could reach a localhost-published port.
+Use Docker Engine 28.0.0 or newer and verify isolation with appropriate
+firewall rules; do not assume an older Engine's loopback binding is private.
+To access from a trusted private LAN,
 explicitly set `WMR_BIND_ADDRESS` to the server's private IP address in a
 local `.env` file (example address, replace with your server's actual address):
 
@@ -53,8 +58,18 @@ literal addresses, or exact DNS names explicitly configured in
 `WMR_ALLOWED_HOSTS` to reduce DNS-rebinding risk. Browser mutations require
 JSON and reject explicit foreign origins or a cross-site fetch marker; no
 CORS permission is returned. CLI clients can omit Origin. These protections
-are not authentication. Proxy headers are disabled and hosting behind a
-public reverse proxy is outside the approved deployment boundary.
+are not authentication. Use direct trusted-LAN access; proxy headers are
+disabled in the supplied Uvicorn deployment. A reverse proxy can replace
+the original Host header with its upstream hostname (see
+[NGINX proxy header behavior](https://nginx.org/en/docs/http/ngx_http_proxy_module.html#proxy_set_header))
+or terminate HTTPS, which changes the scheme visible to the application.
+That can bypass Host-based safeguards or break same-origin mutations.
+Proxy deployment is unsupported here: do not expose this service publicly,
+and do not enable forwarded headers or loosen the checks to make a proxy
+work. If you independently deploy a private proxy, it must validate the
+original Host at its ingress, preserve the expected Host, enforce access
+controls/authentication itself, and reject untrusted requests before they
+reach the reader. These protections are not configured by this project.
 
 ## Local development
 
@@ -94,7 +109,9 @@ resource usage or hardware accuracy.
 All mutation requests have `Content-Type: application/json`.
 The service caps JSON request bodies at 8 KiB and the demo collection at
 1,000 records. Meter IDs are stable UUIDs; renaming does not change IDs.
-The name contains 1–100 characters without control characters and is trimmed.
+The name is normalized using the browser's ECMAScript whitespace trimming
+rules (including U+FEFF); raw control characters and lone surrogates are
+rejected. The remaining name must contain 1–100 Unicode code points.
 The baseline is `null` or an unsigned decimal string using `.` with zero
 through six decimal places, e.g. `"12.345678"`. JSON numbers, exponents, signs,
 locale commas, and excess precision/range are rejected. Responses return
