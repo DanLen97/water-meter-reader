@@ -179,3 +179,7 @@ input,select {width:100%;min-width:0;padding:8px}
 .attempt-images {display:flex;flex-wrap:wrap;gap:8px;margin-top:8px;min-width:0}
 .attempt-image {min-width:0;max-width:100%;margin:0}
 .attempt-image img {display:block;max-width:100%;max-height:300px;object-fit:contain;background:var(--rail)}
+.ha-settings-status {height:4.5em;margin-bottom:8px;overflow-wrap:anywhere;overflow-y:auto}
+.ha-settings .section {margin-top:7px}
+.ha-actions {display:flex;flex-wrap:wrap;gap:7px}
+.ha-actions button {max-width:100%;white-space:normal}

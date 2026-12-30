@@ -28,11 +28,21 @@ async function fixture(options={}) {
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   if(options.extraSource)sourceRecords.set("77777777-7777-4777-8777-777777777777",{id:"77777777-7777-4777-8777-777777777777",name:"Second camera",url:"http://192.168.10.9/snapshot.jpg",has_credentials:false,revision:0});
-  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[];let resumePending=!!options.resumeData;let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[];let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
     res.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    if(url.pathname==='/api/v1/home-assistant'){
+      if(req.method==='GET')return reply(200,{...haSettings});
+      if(req.method==='PATCH'){
+        const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));haCalls.push(body);
+        if(haConflict){haConflict=false;haSettings={...haSettings,revision:haSettings.revision+1,url:'mqtt://192.168.10.77',enabled:false,status:'disabled'};return reply(409,{detail:'stale'});}
+        if(body.expected_revision!==haSettings.revision)return reply(409,{detail:'stale'});
+        haSettings={...haSettings,revision:haSettings.revision+1,enabled:body.enabled??haSettings.enabled,url:'url' in body?body.url:haSettings.url,has_credentials:'username' in body?body.username!==null:haSettings.has_credentials,status:body.enabled?'pending':haSettings.cleanup_pending?'cleanup_pending':'disabled'};
+        return reply(200,{...haSettings});
+      }
+    }
     if (url.pathname === "/api/v1/sources" && req.method === "GET")return reply(200,{sources:[...sourceRecords.values()]});
     if (url.pathname === "/api/v1/sources" && req.method === "POST"){
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
@@ -153,7 +163,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,setHaConflict:()=>{haConflict=true;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -274,7 +284,7 @@ test("recovers list and mismatched detail responses, with accessible preferences
     await page.getByRole("tab",{name:"Übersicht"}).waitFor();
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
     await page.getByRole("button",{name:"Home Assistant Integration"}).click();
-    await page.getByText("MQTT wird in dieser Version noch nicht unterstützt. Es werden keine Verbindungen aufgebaut.",{exact:true}).waitFor();
+    await page.getByText("Deaktiviert",{exact:true}).waitFor();
     assert.equal(calls.length,0);
     await page.getByLabel("Wasserzähler auswählen").selectOption(initial.id);
     await page.getByRole("heading",{name:"Hauptwasserzähler",exact:true}).waitFor();
@@ -1041,4 +1051,83 @@ test('late reading snapshot from a previous meter cannot replace the selected me
     await page.getByText('Keine Messungen vorhanden.',{exact:true}).waitFor();
     assert.equal(calls.length,0);
   },{second:true,readingData:{accepted,attempt:null},readingDelay:500});
+});
+
+test('global MQTT settings are off by default, validate private broker and require explicit opt-in with write-only credentials',async()=>{
+  await withPage(320,'en-US',async({page,calls,haCalls})=>{
+    await page.getByRole('button',{name:'Home Assistant Integration'}).click();
+    const enable=page.getByLabel('Enable Home Assistant MQTT');
+    await enable.waitFor();assert.equal(await enable.isChecked(),false);assert.equal(haCalls.length,0);
+    await page.getByLabel('MQTT broker URL').fill('mqtt://8.8.8.8');
+    await page.getByRole('button',{name:'Save MQTT settings'}).click();
+    await page.getByText('Enter a private MQTT broker IP address without credentials or path.',{exact:true}).waitFor();
+    assert.equal(haCalls.length,0);
+    await page.getByLabel('MQTT broker URL').fill('mqtt://192.168.5.20:1883');
+    await page.getByLabel('Credentials').selectOption('replace');
+    await page.getByLabel('MQTT username').fill('synthetic-user');
+    await page.getByLabel('MQTT password').fill('synthetic-secret');
+    await enable.check();await page.getByRole('button',{name:'Save MQTT settings'}).click();
+    await page.getByText('MQTT settings saved.',{exact:true}).waitFor();
+    assert.deepEqual(haCalls[0],{expected_revision:0,enabled:true,url:'mqtt://192.168.5.20',username:'synthetic-user',password:'synthetic-secret'});
+    assert.equal(await page.getByLabel('MQTT password').count(),0);
+    await page.getByText('Waiting for successful delivery',{exact:true}).waitFor();
+    assert.equal(await page.getByText('synthetic-secret',{exact:true}).count(),0);
+    await page.getByLabel('MQTT broker URL').fill('mqtts://192.168.5.21');
+    assert.equal(await enable.isChecked(),false);
+    await page.getByRole('button',{name:'Save MQTT settings'}).click();
+    await page.getByText('Changing the broker requires replacing or clearing stored credentials.',{exact:true}).waitFor();
+    assert.equal(haCalls.length,1);
+    await page.getByLabel('Credentials').selectOption('clear');
+    const cleared=page.waitForResponse(r=>r.url().endsWith('/api/v1/home-assistant')&&r.request().method()==='PATCH');
+    await page.getByRole('button',{name:'Save MQTT settings'}).click();
+    await cleared;await page.getByText('Disabled',{exact:true}).waitFor();
+    assert.deepEqual(haCalls[1],{expected_revision:1,enabled:false,url:'mqtts://192.168.5.21',username:null,password:null});
+    assert.equal(calls.length,0);
+  });
+});
+
+test('MQTT stale settings conflict requires explicit reload and never silently reuses credentials',async()=>{
+  await withPage(400,'de-DE',async({page,haCalls,setHaConflict})=>{
+    await page.getByRole('button',{name:'Home Assistant Integration'}).click();
+    await page.getByLabel('MQTT-Broker-URL').fill('mqtt://192.168.5.10');
+    setHaConflict();await page.getByRole('button',{name:'MQTT-Einstellungen speichern'}).click();
+    await page.getByText('MQTT-Einstellungen wurden geändert. Lade den gespeicherten Stand neu und prüfe ihn.',{exact:true}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'MQTT-Einstellungen speichern'}).isEnabled(),false);
+    assert.equal(haCalls.length,1);
+    await page.getByRole('button',{name:'Gespeicherte Einstellungen neu laden'}).click();
+    await page.waitForFunction(()=>document.querySelector('#ha-url')?.value==='mqtt://192.168.10.77');
+    assert.equal(await page.getByLabel('MQTT-Broker-URL').inputValue(),'mqtt://192.168.10.77');
+    assert.equal(await page.getByLabel('Home Assistant MQTT aktivieren').isChecked(),false);
+    assert.equal(haCalls.length,1);
+  });
+});
+
+test('MQTT acknowledged status is not a live-connectivity claim, draft secrets are discarded on navigation, and disable preserves credentials for cleanup',async()=>{
+  await withPage(320,'en-US',async({page,calls,haCalls})=>{
+    await page.getByRole('button',{name:'Home Assistant Integration'}).click();
+    await page.getByText('Last delivery acknowledged',{exact:true}).waitFor();
+    await page.getByText('Status reflects the last known delivery, not a continuous connection.',{exact:true}).waitFor();
+    await page.getByText('Pending cleanup items: 5',{exact:true}).waitFor();
+    await page.getByLabel('Credentials').selectOption('replace');
+    await page.getByLabel('MQTT username').fill('unsaved-user');
+    await page.getByLabel('MQTT password').fill('unsaved-password');
+    assert.equal(await page.getByLabel('Enable Home Assistant MQTT').isChecked(),false);
+    await page.getByLabel('Select water meter').selectOption(initial.id);
+    await page.getByRole('heading',{name:'Hauptwasserzähler',exact:true}).waitFor();
+    await page.getByRole('button',{name:'Home Assistant Integration'}).click();
+    await page.getByText('Last delivery acknowledged',{exact:true}).waitFor();
+    assert.equal(await page.getByLabel('MQTT password').count(),0);
+    assert.equal(await page.getByLabel('Credentials').inputValue(),'keep');
+    assert.equal(await page.getByLabel('Enable Home Assistant MQTT').isChecked(),true);
+    assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('unsaved-password')),false);
+    assert.equal(haCalls.length,0);
+    await page.getByLabel('Enable Home Assistant MQTT').uncheck();
+    await page.getByRole('button',{name:'Save MQTT settings'}).click();
+    await page.getByText('Cleanup pending',{exact:true}).waitFor();
+    assert.deepEqual(haCalls[0],{expected_revision:4,enabled:false,url:'mqtts://[fd00::1]'});
+    assert.equal(calls.length,0);
+    await page.getByLabel('Select water meter').selectOption(initial.id);
+    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+    assert.equal(await page.getByLabel('Include in Home Assistant').isChecked(),false);
+  },{haSettings:{revision:4,enabled:true,url:'mqtts://[fd00::1]',has_credentials:true,cleanup_pending:5,status:'ready'}});
 });

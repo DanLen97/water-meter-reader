@@ -82,6 +82,7 @@ async function request(path, method = "GET", data, signal) {
 const meterUrl = id => API+"/"+encodeURIComponent(id);
 const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,uncertainSaves:new Set(),formError:null,wizard:null,configStep:4};
 let loadSequence = 0, selectionController, toastTimer;
+let haState={loading:false,record:null,draft:null,error:null,blocked:false};
 
 function showToast(message) {
   clearTimeout(toastTimer);
@@ -108,7 +109,7 @@ function replaceRecord(value) {
   state.record=value;
 }
 async function selectMeter(id) {
-  if(state.mutation || !state.meters.some(m=>m.id===id)) return;if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
+  if(state.mutation || !state.meters.some(m=>m.id===id)) return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
   const turn=++loadSequence;
   selectionController?.abort();
   selectionController=new AbortController();
@@ -150,7 +151,7 @@ async function loadMeters() {
 function openIntegration() {
   if(state.loading||state.mutation)return;if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
   ++loadSequence;selectionController?.abort();
-  state.loading=false;state.error=null;state.page="integration";cameraState.editor=null;render();
+  state.loading=false;state.error=null;if(state.page!=="integration")clearHaSettings();state.page="integration";cameraState.editor=null;render();
 }
 function meterNavigation() {
   const desktop=element("div",{className:"desktop-nav"},
@@ -1192,7 +1193,7 @@ function operationView(entry,wizard=false){
     !wizard?checkbox(t("Neuen manuellen Ausgangspunkt ausdrücklich speichern","Explicitly save a fresh manual baseline"),"refresh-baseline",o.refreshBaseline,v=>{change("refreshBaseline",v);if(v){change("confirmBaseline",true);const box=document.querySelector("#confirm-baseline");if(box)box.checked=true;}},!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)):null,
     !wizard?checkbox(t("Automatische Messungen aktivieren","Enable automated readings"),"enable-acquisition",o.enabled,v=>change("enabled",v),!entry.config.source_id||entry.config.calibration_status!=="confirmed"||!entry.config.operation.baseline_confirmed||!!entry.config.operation.baseline_confirmation_error):null,
     checkbox(t("In Home Assistant aufnehmen","Include in Home Assistant"),"include-ha",o.ha_included,v=>change("ha_included",v)),
-    paragraph(t("MQTT bleibt deaktiviert. Es werden keine Messungen veröffentlicht.","MQTT remains disabled. No readings are published."),"muted small"));
+    paragraph(t("Die Aufnahme allein veröffentlicht nichts. Aktiviere MQTT separat unter Einstellungen; nur geeignete bestätigte Messwerte werden ausgegeben.","Inclusion alone publishes nothing. Enable MQTT separately in Settings; only eligible confirmed readings are sent."),"muted small"));
 }
 async function confirmGeometry(record,entry){
   if(state.mutation||!entry.loaded||!entry.image||entry.dirty.reference||entry.dirty.digits||entry.dirty.dials||
@@ -1291,7 +1292,7 @@ function detailView() {
     element("div",{id:"meter-panel",role:"tabpanel","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
 }
 function openWizard(){
-  if(state.loading||state.error||state.mutation)return;if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
+  if(state.loading||state.error||state.mutation)return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
   cameraState.editor=null;cameraState.capture=null;
   state.wizard={id:"wizard",step:0,name:"",source_id:null,sourceRevision:null,sourceReviewRequired:false,image:null,pendingImage:null,
     orientation:defaultOrientation(),geometry:emptyGeometry(),operation:defaultOperation(),selection:{},confirmGeometry:false,
@@ -1370,10 +1371,94 @@ function wizardView(){
         button(step===4?t("Demo-Zähler hinzufügen","Add demo meter"):t("Weiter","Continue"),advanceWizard,
           {className:"primary",disabled:state.mutation||draft.uncertain||draft.referenceLoading}))));
 }
+const HA_API='/api/v1/home-assistant';
+const haStatuses={disabled:['Deaktiviert','Disabled'],cleanup_pending:['Bereinigung ausstehend','Cleanup pending'],pending:['Erfolgreiche Übermittlung ausstehend','Waiting for successful delivery'],ready:['Letzte Übermittlung bestätigt','Last delivery acknowledged'],offline:['Broker nicht erreichbar','Broker offline'],delivery_uncertain:['Übermittlung nicht bestätigt','Delivery uncertain'],blocked:['Übermittlung blockiert','Delivery blocked'],unauthorized:['Übermittlung nicht autorisiert','Delivery not authorized']};
+function brokerUrl(value){
+  if(typeof value!=='string'||value.length>256||value!==value.trim())return null;
+  const match=/^(mqtts?):\/\/(\[[0-9A-Fa-f:]+\]|[0-9.]+)(?::([0-9]{1,5}))?\/?$/.exec(value);if(!match)return null;
+  const [,scheme,host,port]=match,number=port===undefined?(scheme==='mqtts'?8883:1883):Number(port);
+  if(number<1||number>65535)return null;
+  let canonical;
+  if(host.startsWith('[')){
+    try{canonical=new URL('http://'+host).hostname;if(!/^\[f[cd][0-9a-f]{2}:/i.test(canonical))return null;}catch{return null;}
+  }else{
+    const octets=host.split('.');if(octets.length!==4||octets.some(x=>! /^(?:0|[1-9][0-9]{0,2})$/.test(x)||Number(x)>255))return null;
+    const [a,b]=octets.map(Number);if(!(a===10||a===172&&b>=16&&b<=31||a===192&&b===168))return null;canonical=host;
+  }
+  return scheme+'://'+canonical+(number===(scheme==='mqtts'?8883:1883)?'':':'+number);
+}
+function haRecord(value){
+  if(!value||typeof value!=='object'||Array.isArray(value)||!Number.isSafeInteger(value.revision)||value.revision<0||typeof value.enabled!=='boolean'||typeof value.has_credentials!=='boolean'||
+    !(value.url===null||brokerUrl(value.url)===value.url)||((value.enabled||value.has_credentials)&&value.url===null)||!Number.isSafeInteger(value.cleanup_pending)||value.cleanup_pending<0||!Object.hasOwn(haStatuses,value.status))throw new Error('invalid MQTT settings');
+  const {revision,enabled,url,has_credentials,cleanup_pending,status}=value;return {revision,enabled,url,has_credentials,cleanup_pending,status};
+}
+function clearHaSecrets(entry=haState){if(entry.draft){entry.draft.username='';entry.draft.password='';}}
+function clearHaSettings(){clearHaSecrets();haState={loading:false,record:null,draft:null,error:null,blocked:false};}
+function applyHaRecord(entry,record){clearHaSecrets(entry);entry.record=record;entry.draft={enabled:record.enabled,url:record.url??'',credentialMode:'keep',username:'',password:''};entry.error=null;entry.blocked=false;}
+async function loadHaSettings(){
+  if(state.page!=='integration'||haState.loading||state.mutation)return;
+  const entry=haState;entry.loading=true;entry.error=null;clearHaSecrets(entry);render();
+  try{const record=haRecord(await request(HA_API));if(haState!==entry||state.page!=='integration')return;applyHaRecord(entry,record);}
+  catch{if(haState===entry){entry.error='load';entry.blocked=true;}}
+  finally{if(haState===entry){entry.loading=false;if(state.page==='integration')render();}}
+}
+function mqttCredential(value,max){return typeof value==='string'&&Array.from(value).length>=1&&Array.from(value).length<=max&&!/[\p{Cc}\p{Cs}]/u.test(value);}
+async function saveHaSettings(){
+  const entry=haState,d=entry.draft,r=entry.record;
+  if(state.page!=='integration'||state.mutation||entry.loading||entry.blocked||!d||!r)return;
+  const raw=d.url.trim(),url=raw?brokerUrl(raw):null;
+  const reject=code=>{entry.error=code;render();};
+  if((raw&&!url)||(!url&&(d.enabled||d.credentialMode==='replace')))return reject('url');
+  if(r.has_credentials&&d.credentialMode==='keep'&&url!==r.url)return reject('authority');
+  if(d.credentialMode==='replace'&&(!mqttCredential(d.username,128)||!mqttCredential(d.password,256)))return reject('credentials');
+  if(!url&&r.has_credentials&&d.credentialMode!=='clear')return reject('authority');
+  const body={expected_revision:r.revision,enabled:d.enabled,url};
+  if(d.credentialMode==='replace'){body.username=d.username;body.password=d.password;}
+  else if(d.credentialMode==='clear'){body.username=null;body.password=null;}
+  const expectedCredentials=d.credentialMode==='replace'||(d.credentialMode==='keep'&&r.has_credentials);
+  entry.error=null;state.mutation=true;render();
+  try{
+    const updated=haRecord(await request(HA_API,'PATCH',body));
+    if(updated.revision<r.revision||updated.enabled!==body.enabled||updated.url!==body.url||updated.has_credentials!==expectedCredentials)throw new Error('unconfirmed MQTT settings');
+    applyHaRecord(entry,updated);showToast(t('MQTT-Einstellungen gespeichert.','MQTT settings saved.'));
+  }catch(error){
+    clearHaSecrets(entry);
+    if(error.status===409){entry.error='conflict';entry.blocked=true;}
+    else if(error.status===422||error.status===400)entry.error='invalid';
+    else{entry.error='uncertain';entry.blocked=true;}
+  }finally{state.mutation=false;if(haState===entry&&state.page==='integration')render();}
+}
 function integrationView() {
-  return element("div",{className:"detail"},
-    element("header",{className:"detail-head"},element("h1",{},"Home Assistant Integration"),paragraph(t("Optional · deaktiviert","Optional · disabled"))),
-    element("div",{className:"content"},paragraph(t("MQTT wird in dieser Version noch nicht unterstützt. Es werden keine Verbindungen aufgebaut.","MQTT is not supported in this version. No connections are opened."),"notice")));
+  const entry=haState,r=entry.record,d=entry.draft;
+  const messages={load:t('MQTT-Einstellungen konnten nicht geladen werden.','MQTT settings could not be loaded.'),url:t('Gib eine private MQTT-Broker-IP ohne Anmeldedaten oder Pfad ein.','Enter a private MQTT broker IP address without credentials or path.'),authority:t('Bei einem Brokerwechsel müssen gespeicherte Anmeldedaten ersetzt oder entfernt werden.','Changing the broker requires replacing or clearing stored credentials.'),credentials:t('Gib einen gültigen Benutzernamen und ein Passwort ein.','Enter a valid username and password.'),invalid:t('MQTT-Einstellungen ungültig. Prüfe Adresse und Anmeldedaten.','Invalid MQTT settings. Check the address and credentials.'),conflict:t('MQTT-Einstellungen wurden geändert. Lade den gespeicherten Stand neu und prüfe ihn.','MQTT settings changed. Reload and review the stored settings.'),uncertain:t('Speichern nicht bestätigt. Lade den gespeicherten Stand neu, bevor du es erneut versuchst.','Save not confirmed. Reload the stored settings before trying again.')};
+  if(!r&&!entry.loading&&!entry.error)queueMicrotask(()=>{if(haState===entry&&state.page==='integration')loadHaSettings();});
+  const refresh=button(t('Gespeicherte Einstellungen neu laden','Reload stored settings'),loadHaSettings,{disabled:entry.loading||state.mutation});
+  const info=element('div',{className:'ha-settings-status'},paragraph(entry.loading?t('Einstellungen werden geladen…','Loading settings…'):entry.error?messages[entry.error]:'',entry.error?'source-error':'muted small'));
+  info.setAttribute('role','status');
+  let settings=null;
+  if(r&&d){
+    const locked=entry.blocked||entry.loading||state.mutation;
+    const disarm=()=>{d.enabled=false;const box=document.querySelector('#ha-enabled');if(box)box.checked=false;};
+    const credentials=element('select',{id:'ha-credentials',disabled:locked,onChange:event=>{d.credentialMode=event.target.value;clearHaSecrets(entry);disarm();render();}},
+      element('option',{value:'keep'},r.has_credentials?t('Gespeicherte Anmeldedaten behalten','Keep stored credentials'):t('Ohne Anmeldedaten','No credentials')),
+      element('option',{value:'replace'},t('Anmeldedaten eingeben / ersetzen','Enter / replace credentials')),
+      element('option',{value:'clear'},t('Anmeldedaten entfernen','Clear credentials')));credentials.value=d.credentialMode;
+    const locale=haStatuses[r.status][language==='de'?0:1];
+    settings=element('div',{className:'form-area ha-settings'},
+      element('section',{className:'section'},element('h2',{},t('Gespeicherter Status','Stored status')),element('p',{className:'readout-label'},locale),
+        paragraph(t('Der Status zeigt die letzte bekannte Übermittlung, keine dauerhafte Verbindung.','Status reflects the last known delivery, not a continuous connection.'),'muted small'),
+        r.cleanup_pending?paragraph(t('Ausstehende Bereinigung: ','Pending cleanup items: ')+r.cleanup_pending,'notice'):null),
+      element('section',{className:'section'},element('h2',{},t('MQTT-Broker','MQTT broker')),
+        field(t('MQTT-Broker-URL','MQTT broker URL'),'ha-url',d.url,v=>{d.url=v;if((v.trim()?brokerUrl(v.trim()):null)!==r.url)disarm();},{disabled:locked,maxlength:256,placeholder:'mqtt://192.168.1.20',autocomplete:'off',spellcheck:'false'}),
+        paragraph(t('Private IP-Adresse mit mqtt:// oder mqtts://, optional Port. Kein Pfad, Hostname oder Zugangsdaten in der URL. mqtt:// ist unverschlüsselt; mqtts:// prüft das Zertifikat für die IP-Adresse.','Private IP address with mqtt:// or mqtts:// and optional port. No path, hostname or credentials in the URL. mqtt:// is unencrypted; mqtts:// verifies the certificate for the IP address.'),'muted small'),
+        element('div',{className:'field'},element('label',{for:'ha-credentials'},t('Anmeldedaten','Credentials')),credentials),
+        r.has_credentials?paragraph(t('Anmeldedaten gespeichert; sie werden nicht angezeigt.','Credentials are stored; they are not displayed.'),'muted small'):null,
+        d.credentialMode==='replace'?[field(t('MQTT-Benutzername','MQTT username'),'ha-username',d.username,v=>{d.username=v;disarm();},{disabled:locked,maxlength:128,autocomplete:'off'}),field(t('MQTT-Passwort','MQTT password'),'ha-password',d.password,v=>{d.password=v;disarm();},{type:'password',disabled:locked,maxlength:256,autocomplete:'new-password'})]:null,
+        checkbox(t('Home Assistant MQTT aktivieren','Enable Home Assistant MQTT'),'ha-enabled',d.enabled,v=>{d.enabled=v;},locked),
+        paragraph(t('Global deaktiviert, bis du es ausdrücklich aktivierst und speicherst. Bei Änderungen am Broker oder den Anmeldedaten wird die Freigabe zurückgesetzt. Nur ausdrücklich aufgenommene Zähler mit geeigneten bestätigten Messungen werden veröffentlicht.','Globally disabled until explicitly enabled and saved. Editing the broker or credentials resets the draft authorization. Only explicitly included meters with eligible confirmed readings are published.'),'muted small'),
+        element('div',{className:'form-footer ha-actions'},refresh,button(t('MQTT-Einstellungen speichern','Save MQTT settings'),saveHaSettings,{className:'primary',disabled:locked}))));
+  }
+  return element('div',{className:'detail'},element('header',{className:'detail-head'},element('h1',{},'Home Assistant Integration'),paragraph(t('Optional · lokale MQTT-Ausgabe','Optional · local MQTT output'))),element('div',{className:'content'},info,settings??refresh));
 }
 function renderFormAlert() {
   const inConfig=state.page==="meter"&&state.tab==="config"&&!!state.record;
