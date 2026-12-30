@@ -5,6 +5,9 @@
 !requirements.txt
 !reader/__init__.py
 !reader/app.py
+!reader/alignment.py
+!reader/proposals.py
+!reader/vision.py
 !reader/camera.py
 !reader/calibration.py
 !reader/configuration.py
