@@ -73,6 +73,8 @@ def bump(state, *, geometry=False):
         state["confirmed_geometry_revision"] = None
         state["confirmed_reference_digest"] = None
         state["confirmed_source_id"] = None
+        state["operation"]["enabled"] = False
+        state["operation"]["rollover_capacity_m3"] = None
 
 
 def require_revision(state, expected):
@@ -108,6 +110,7 @@ def baseline_issue(state, reference, baseline_ml):
 
 
 def invalidate_baseline(db, meter_id, state, baseline_ml, reason):
+    state["operation"]["enabled"] = False
     if state["baseline_confirmed"]:
         state["baseline_confirmed"] = False
         state["baseline_invalidation_reason"] = reason
@@ -146,7 +149,7 @@ def configuration_record(db, meter, state, reference):
         "confirmed_geometry_revision":state["confirmed_geometry_revision"] if status == "confirmed" else None,
         "calibration_status":status, "reference":reference,
         "orientation":state["orientation"], "digits":state["digits"], "dials":state["dials"],
-        "operation":{**state["operation"], "baseline_m3":format_m3(meter["baseline_ml"]),
+        "operation":{**DEFAULT_OPERATION, **state["operation"], "baseline_m3":format_m3(meter["baseline_ml"]),
                      "baseline_confirmed":state["baseline_confirmed"] and issue is None,
                      "baseline_confirmation_error":reason},
         "resolution_ml":resolution_ml,

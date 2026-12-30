@@ -14,6 +14,8 @@
 !reader/images.py
 !reader/security.py
 !reader/store.py
+!reader/consensus.py
+!reader/reading_store.py
 !reader/volume.py
 !web/index.html
 !web/app.js
@@ -27,6 +29,7 @@
 !reader/dials.py
 !reader/dial_calibration.py
 !web/recognition-diagnostic.mjs
+!web/reading-history.mjs
 !requirements-phase.txt
 !reader/wheel_phase.py
 !reader/onnx_wheel_phase.py

@@ -1,0 +1,603 @@
+"""Transactional #8/#9 persistence seam, not a scheduler or publication adapter.
+
+Volumes are exact integer millilitres; timestamps are actual UTC capture
+milliseconds. Only a vetted consensus Decision may create an accepted event.
+Manual baseline/resume is distinct. Config and accepted-state snapshots are
+fenced again inside BEGIN IMMEDIATE immediately before mutation.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+import hashlib
+import json
+import re
+from typing import Callable
+from uuid import uuid4
+
+from .configuration import configuration_record, load_state, reference_meta
+from .calibration import format_m3
+from .volume import parse_m3
+from .consensus import (
+    AcceptedReading, CompleteCandidate, Confirmed, Decision, Layout, Reason, Region, Snapshot, Status, Watermark,
+)
+from .images import VerifiedJpeg, verify_jpeg
+from .store import Store
+from .volume import MAX_VOLUME_ML
+
+_MAX_MS = MAX_VOLUME_ML
+_REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
+_EPOCH = datetime(1970,1,1,tzinfo=timezone.utc)
+
+
+class ReadingConflict(ValueError):
+    """Stale configuration/accepted state or manual review required."""
+
+
+def _integer(value, low=0, high=MAX_VOLUME_ML):
+    return type(value) is int and low <= value <= high
+
+
+def _token(*values):
+    return hashlib.sha256(json.dumps(values,separators=(",",":"),sort_keys=True,allow_nan=False).encode()).hexdigest()
+
+
+def _utc_ms(value):
+    try:
+        dt=datetime.fromisoformat(value)
+        if dt.tzinfo is None:
+            raise ValueError
+        delta=dt.astimezone(timezone.utc)-_EPOCH
+        result=delta.days*86400000+delta.seconds*1000+delta.microseconds//1000
+    except (ValueError,TypeError,OverflowError):
+        raise ReadingConflict("Manual baseline timestamp is invalid") from None
+    if not _integer(result):
+        raise ReadingConflict("Manual baseline timestamp is invalid")
+    return result
+
+
+@dataclass(frozen=True)
+class Retention:
+    history_count: int = 1000
+    attempt_count: int = 200
+    diagnostic_count: int = 10
+    diagnostic_total_bytes: int = 64*1024*1024
+
+    def __post_init__(self):
+        if not (_integer(self.history_count,1,10_000) and _integer(self.attempt_count,1,1000)
+                and _integer(self.diagnostic_count,0,50)
+                and _integer(self.diagnostic_total_bytes,0,128*1024*1024)):
+            raise ValueError("Invalid retention limits")
+
+
+@dataclass(frozen=True)
+class DiagnosticPair:
+    original: VerifiedJpeg
+    overlay: VerifiedJpeg
+
+
+@dataclass(frozen=True)
+class AcceptedEvent:
+    observation_id: str
+    meter_id: str
+    raw_ml: int
+    total_ml: int
+    observed_at_ms: int
+    calibration_revision: str
+    acquisition_revision: str
+    capture_sequence: int
+
+
+@dataclass(frozen=True)
+class AttemptRecord:
+    observation_id: str
+    meter_id: str
+    completed_at_ms: int
+    status: str
+    reason: str
+    candidate_raw_ml: int | None
+    quality_ppm: int | None
+    consecutive_failures: int
+    has_diagnostic: bool
+
+
+@dataclass(frozen=True)
+class AttemptFence:
+    observation_id: str
+    generation: int
+    source_revision: int
+    reference_digest: str
+    geometry_revision: int
+    manual_event_id: int
+    first_sequence: int
+    last_sequence: int
+    snapshot: Snapshot
+    layout: Layout
+
+    def capture_id(self, sequence: int) -> str:
+        if not _integer(sequence,self.first_sequence,self.last_sequence):
+            raise ValueError("Capture sequence outside reserved attempt")
+        return f"{self.observation_id}:{sequence}"
+
+
+@dataclass(frozen=True)
+class _Context:
+    meter_id: str
+    generation: int
+    source_revision: int
+    reference_digest: str
+    geometry_revision: int
+    manual_event_id: int
+    manual_raw_ml: int
+    manual_at_ms: int
+    acquisition_revision: str
+    layout: Layout
+    frame_count: int
+    max_ml_per_hour: int
+
+
+def create_reading_tables(db):
+    """Additive DDL; caller owns migration transaction and user_version."""
+    statements=(
+        """CREATE TABLE IF NOT EXISTS reading_state (
+            meter_id TEXT PRIMARY KEY REFERENCES meters(id) ON DELETE CASCADE,
+            calibration_revision TEXT NOT NULL, manual_event_id INTEGER NOT NULL,
+            raw_ml INTEGER NOT NULL CHECK(raw_ml>=0), total_ml INTEGER NOT NULL CHECK(total_ml>=0),
+            observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms>=0),
+            watermark_sequence INTEGER NOT NULL DEFAULT 0 CHECK(watermark_sequence>=0),
+            watermark_at_ms INTEGER NOT NULL DEFAULT -1,
+            reserved_sequence INTEGER NOT NULL DEFAULT 0 CHECK(reserved_sequence>=watermark_sequence),
+            active_attempt_id TEXT, active_acquisition TEXT,
+            consecutive_failures INTEGER NOT NULL DEFAULT 0 CHECK(consecutive_failures>=0))""",
+        """CREATE TABLE IF NOT EXISTS accepted_history (
+            observation_id TEXT PRIMARY KEY,
+            meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+            raw_ml INTEGER NOT NULL CHECK(raw_ml>=0), total_ml INTEGER NOT NULL CHECK(total_ml>=0),
+            observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms>=0),
+            calibration_revision TEXT NOT NULL, acquisition_revision TEXT NOT NULL,
+            capture_sequence INTEGER NOT NULL CHECK(capture_sequence>0),
+            UNIQUE(meter_id,capture_sequence))""",
+        """CREATE TABLE IF NOT EXISTS last_accepted (
+            meter_id TEXT PRIMARY KEY REFERENCES meters(id) ON DELETE CASCADE,
+            observation_id TEXT NOT NULL UNIQUE,
+            raw_ml INTEGER NOT NULL CHECK(raw_ml>=0), total_ml INTEGER NOT NULL CHECK(total_ml>=0),
+            observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms>=0),
+            calibration_revision TEXT NOT NULL, acquisition_revision TEXT NOT NULL,
+            capture_sequence INTEGER NOT NULL CHECK(capture_sequence>0))""",
+        """CREATE TABLE IF NOT EXISTS reading_attempts (
+            observation_id TEXT PRIMARY KEY,
+            meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+            completed_at_ms INTEGER NOT NULL CHECK(completed_at_ms>=0),
+            status TEXT NOT NULL CHECK(status IN ('accepted','rejected','provisional','failed')),
+            reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 64),
+            candidate_raw_ml INTEGER CHECK(candidate_raw_ml>=0),
+            quality_ppm INTEGER CHECK(quality_ppm BETWEEN 0 AND 1000000),
+            consecutive_failures INTEGER NOT NULL CHECK(consecutive_failures>=0))""",
+        """CREATE TABLE IF NOT EXISTS reading_diagnostics (
+            observation_id TEXT PRIMARY KEY REFERENCES reading_attempts(observation_id) ON DELETE CASCADE,
+            original BLOB NOT NULL, overlay BLOB NOT NULL,
+            size_bytes INTEGER NOT NULL CHECK(size_bytes=length(original)+length(overlay)))""",
+        """CREATE TABLE IF NOT EXISTS reading_resumes (
+            id INTEGER PRIMARY KEY,
+            meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+            manual_event_id INTEGER NOT NULL, source_revision INTEGER NOT NULL,
+            calibration_revision TEXT NOT NULL, previous_observation_id TEXT NOT NULL,
+            raw_ml INTEGER NOT NULL, retained_total_ml INTEGER NOT NULL,
+            observed_at_ms INTEGER NOT NULL)""",
+        "CREATE INDEX IF NOT EXISTS accepted_by_meter ON accepted_history(meter_id,capture_sequence DESC)",
+        "CREATE INDEX IF NOT EXISTS attempts_by_meter ON reading_attempts(meter_id,completed_at_ms DESC)",
+        "CREATE INDEX IF NOT EXISTS resumes_by_meter ON reading_resumes(meter_id,id DESC)",
+    )
+    for statement in statements:
+        db.execute(statement)
+
+
+def _calibration_identity(meter_id,source_id,state,reference):
+    return _token(meter_id,source_id,state["geometry_revision"],reference["digest"],
+                  state["orientation"],state["digits"],state["dials"])
+
+
+def requires_resume(db,meter_id,state,reference,source_id):
+    row=_state(db,meter_id)
+    if _last(db,meter_id) is None:
+        return False
+    if row is None:
+        # Corrupt/incomplete durable state must never fabricate a new
+        # starting baseline over existing accepted history.
+        return True
+    manual=db.execute("SELECT id,confirmed FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
+                      (meter_id,)).fetchone()
+    return (reference is None or source_id is None or manual is None or manual["confirmed"]!=1
+            or not state["baseline_confirmed"]
+            or row["manual_event_id"]!=manual["id"]
+            or row["calibration_revision"]!=_calibration_identity(meter_id,source_id,state,reference))
+
+
+def _context(db,meter_id,generation,capacity_ml=None,*,require_enabled=True):
+    meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
+    if meter is None:
+        raise ReadingConflict("Unknown meter")
+    state=load_state(db,meter_id)
+    reference=reference_meta(db,meter_id)
+    config=configuration_record(db,meter,state,reference)
+    if (not _integer(generation) or config["revision"]!=generation
+            or config["calibration_status"]!="confirmed"
+            or config["operation"]["baseline_confirmed"] is not True
+            or (require_enabled and config["operation"]["enabled"] is not True)
+            or config["source_id"] is None or config["source_revision"] is None
+            or reference is None or config["resolution_ml"] is None):
+        raise ReadingConflict("Current source, calibration and confirmed manual baseline are required")
+    manual=db.execute("SELECT * FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
+                      (meter_id,)).fetchone()
+    if manual is None or manual["confirmed"]!=1 or manual["baseline_ml"]!=meter["baseline_ml"]:
+        raise ReadingConflict("Explicit confirmed manual baseline required")
+    calibration=_calibration_identity(meter_id,config["source_id"],state,reference)
+    configured_capacity=parse_m3(config["operation"]["rollover_capacity_m3"])
+    if capacity_ml is not None and (type(capacity_ml) is not int or capacity_ml!=configured_capacity):
+        raise ReadingConflict("Rollover capacity does not match explicit persisted configuration")
+    capacity_ml=configured_capacity
+    try:
+        layout=Layout(calibration,int(config["resolution_ml"]),
+                tuple(Region(region["id"],10**(region["exponent"]+6),kind)
+                      for kind,regions in (("roller",config["digits"]),("dial",config["dials"])) for region in regions),
+                capacity_ml)
+    except (TypeError,ValueError):
+        raise ReadingConflict("Unsupported reading layout or rollover capacity") from None
+    max_flow=parse_m3(config["operation"]["max_rate_m3_per_hour"])
+    if not _integer(max_flow,1):
+        raise ReadingConflict("Explicit maximum flow required")
+    acquisition=_token(calibration,generation,config["source_revision"],manual["id"],
+                       config["operation"],capacity_ml)
+    return _Context(meter_id,generation,config["source_revision"],reference["digest"],
+                    config["geometry_revision"],manual["id"],manual["baseline_ml"],
+                    _utc_ms(manual["recorded_at"]),acquisition,layout,
+                    config["operation"]["frames_per_attempt"],max_flow)
+
+
+def _state(db,meter_id):
+    return db.execute("SELECT * FROM reading_state WHERE meter_id=?",(meter_id,)).fetchone()
+
+
+def _snapshot(context,row):
+    return Snapshot(context.meter_id,context.layout.calibration_revision,context.acquisition_revision,
+                    Confirmed(row["raw_ml"],row["total_ml"],row["observed_at_ms"]),
+                    Watermark(row["watermark_sequence"],row["watermark_at_ms"]))
+
+
+def _event(row):
+    return None if row is None else AcceptedEvent(**{field:row[field] for field in AcceptedEvent.__dataclass_fields__})
+
+
+def _last(db,meter_id):
+    return _event(db.execute("SELECT * FROM last_accepted WHERE meter_id=?",(meter_id,)).fetchone())
+
+
+def _check_bound(fence,context,row):
+    return (row is not None and row["active_attempt_id"]==fence.observation_id
+            and row["active_acquisition"]==context.acquisition_revision
+            and row["reserved_sequence"]==fence.last_sequence
+            and fence.first_sequence==fence.last_sequence-context.frame_count+1
+            and fence.generation==context.generation and fence.reference_digest==context.reference_digest
+            and fence.source_revision==context.source_revision and fence.geometry_revision==context.geometry_revision
+            and fence.manual_event_id==context.manual_event_id and fence.layout==context.layout
+            and _snapshot(context,row)==fence.snapshot)
+
+
+def _decision_fields(fence,context,decision,completed_at_ms,failed_reason):
+    old=fence.snapshot.watermark
+    if decision is None:
+        if not isinstance(failed_reason,str) or not _REASON.fullmatch(failed_reason):
+            raise ValueError("Failed attempt needs a safe reason code")
+        return "failed",failed_reason,old,None,None,None
+    if (not isinstance(decision,Decision) or not isinstance(decision.status,Status)
+            or not isinstance(decision.reason,Reason) or not isinstance(decision.watermark,Watermark)
+            or not isinstance(decision.candidates,tuple) or len(decision.candidates)>context.frame_count):
+        raise ValueError("Invalid consensus decision")
+    watermark=decision.watermark
+    if (not _integer(watermark.sequence,old.sequence,fence.last_sequence)
+            or not _integer(watermark.observed_at_ms,old.observed_at_ms,completed_at_ms)
+            or (watermark.sequence==old.sequence and watermark!=old)
+            or (watermark.sequence!=old.sequence and watermark.sequence<fence.first_sequence)):
+        raise ValueError("Decision watermark is outside the reserved attempt")
+    last=None
+    for candidate in decision.candidates:
+        if (not isinstance(candidate,CompleteCandidate)
+                or not _integer(candidate.capture_sequence,fence.first_sequence,fence.last_sequence)
+                or candidate.capture_id!=fence.capture_id(candidate.capture_sequence)
+                or not _integer(candidate.raw_ml,0,context.layout.maximum_raw_ml)
+                or candidate.raw_ml%context.layout.resolution_ml
+                or not _integer(candidate.observed_at_ms,0,completed_at_ms)
+                or not _integer(candidate.minimum_confidence_ppm,0,1_000_000)
+                or not _integer(candidate.alignment_ppm,0,1_000_000)
+                or candidate.capture_sequence>watermark.sequence or candidate.observed_at_ms>watermark.observed_at_ms
+                or (last and (last.capture_sequence>=candidate.capture_sequence or last.observed_at_ms>=candidate.observed_at_ms))):
+            raise ValueError("Consensus candidate is outside the reserved attempt")
+        last=candidate
+    candidate_raw=None if last is None else last.raw_ml
+    quality=None if last is None else min(min(c.minimum_confidence_ppm,c.alignment_ppm) for c in decision.candidates)
+    if decision.status!=Status.ACCEPTED:
+        if decision.accepted is not None:
+            raise ValueError("Nonaccepted decision cannot contain a measurement")
+        return ("provisional" if decision.status==Status.CORROBORATION_REQUIRED else "rejected",
+                decision.reason.value,watermark,None,candidate_raw,quality)
+    reading=decision.accepted
+    if (not isinstance(reading,AcceptedReading) or last is None or len(decision.candidates)!=context.frame_count
+            or decision.reason!=Reason.COHERENT or decision.provisional is not None
+            or reading.meter_id!=context.meter_id or reading.calibration_revision!=context.layout.calibration_revision
+            or reading.acquisition_revision!=context.acquisition_revision
+            or (reading.raw_ml,reading.observed_at_ms,reading.capture_sequence,reading.capture_id)!=
+               (last.raw_ml,last.observed_at_ms,last.capture_sequence,last.capture_id)
+            or watermark!=Watermark(last.capture_sequence,last.observed_at_ms)
+            or not _integer(reading.total_ml)):
+        raise ValueError("Accepted measurement does not match final coherent capture")
+    prior=fence.snapshot.confirmed
+    total,raw,observed=prior.total_ml,prior.raw_ml,prior.observed_at_ms
+    wraps=0
+    for index,candidate in enumerate(decision.candidates):
+        delta=candidate.raw_ml-raw
+        if delta<0:
+            if index==0 or context.layout.capacity_ml is None or wraps:
+                raise ValueError("Unconfigured or ambiguous rollover")
+            delta+=context.layout.capacity_ml
+            wraps+=1
+        elapsed=candidate.observed_at_ms-observed
+        if elapsed<=0 or delta*3_600_000>context.max_ml_per_hour*elapsed:
+            raise ValueError("Accepted measurement violates elapsed maximum flow")
+        total+=delta
+        raw,observed=candidate.raw_ml,candidate.observed_at_ms
+    if total!=reading.total_ml:
+        raise ValueError("Accepted cumulative volume is inconsistent")
+    event=AcceptedEvent(fence.observation_id,context.meter_id,reading.raw_ml,reading.total_ml,
+                        reading.observed_at_ms,reading.calibration_revision,reading.acquisition_revision,
+                        reading.capture_sequence)
+    return "accepted",decision.reason.value,watermark,event,candidate_raw,quality
+
+
+class ReadingStore:
+    """SQLite-only persistence boundary; no automatic capture or publication."""
+
+    def __init__(self,store: Store,retention: Retention|None=None):
+        self.store=store
+        self.retention=retention or Retention()
+
+    def initialize(self):
+        # Migration is owned by Store.initialize(); the idempotent standalone
+        # helper remains useful for controlled storage tests.
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            create_reading_tables(db)
+
+    def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None)->AttemptFence:
+        """Reserve never-reused capture sequences and snapshot current eligibility.
+
+        A new reservation supersedes an unfinished earlier reservation. The
+        scheduler must separately hold its lifetime acquisition/transport lock.
+        Capacity is an internal explicit policy input, never inferred.
+        """
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            context=_context(db,meter_id,generation,capacity_ml)
+            if type(frame_count) is not int or frame_count!=context.frame_count:
+                raise ReadingConflict("Configured frame count changed")
+            row=_state(db,meter_id)
+            if row is None:
+                if _last(db,meter_id) is not None:
+                    raise ReadingConflict("Durable accepted state is incomplete; manual review required")
+                db.execute("""INSERT INTO reading_state(meter_id,calibration_revision,manual_event_id,raw_ml,total_ml,observed_at_ms)
+                              VALUES(?,?,?,?,?,?)""",
+                           (meter_id,context.layout.calibration_revision,context.manual_event_id,
+                            context.manual_raw_ml,context.manual_raw_ml,context.manual_at_ms))
+                row=_state(db,meter_id)
+            elif (row["manual_event_id"]!=context.manual_event_id
+                    or row["calibration_revision"]!=context.layout.calibration_revision):
+                if _last(db,meter_id) is not None:
+                    raise ReadingConflict("Explicit replacement or resume review is required")
+                db.execute("""UPDATE reading_state SET calibration_revision=?,manual_event_id=?,raw_ml=?,total_ml=?,
+                              observed_at_ms=?,active_attempt_id=NULL,active_acquisition=NULL WHERE meter_id=?""",
+                           (context.layout.calibration_revision,context.manual_event_id,context.manual_raw_ml,
+                            context.manual_raw_ml,context.manual_at_ms,meter_id))
+                row=_state(db,meter_id)
+            first=row["reserved_sequence"]+1
+            final=first+frame_count-1
+            if final>MAX_VOLUME_ML:
+                raise ReadingConflict("Capture sequence exhausted")
+            oid=str(uuid4())
+            db.execute("""UPDATE reading_state SET reserved_sequence=?,active_attempt_id=?,active_acquisition=?
+                          WHERE meter_id=?""",(final,oid,context.acquisition_revision,meter_id))
+            return AttemptFence(oid,generation,context.source_revision,context.reference_digest,
+                    context.geometry_revision,context.manual_event_id,first,final,_snapshot(context,row),context.layout)
+
+    def confirm_resume(self,meter_id,generation,reference_digest,manual_event_id,previous_observation_id):
+        """Explicit owner-reviewed physical replacement/resume, not a reading.
+
+        Future API must obtain a fresh manual confirmation and show cumulative
+        continuity before invoking this method. Replayed confirmation fails.
+        """
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            context=_context(db,meter_id,generation,require_enabled=False)
+            row=_state(db,meter_id)
+            previous=_last(db,meter_id)
+            if (row is None or previous is None or previous.observation_id!=previous_observation_id
+                    or context.reference_digest!=reference_digest or context.manual_event_id!=manual_event_id
+                    or row["manual_event_id"]==manual_event_id or context.manual_at_ms<=row["observed_at_ms"]
+                    or context.manual_at_ms<=row["watermark_at_ms"]):
+                raise ReadingConflict("Fresh explicit manual replacement baseline and previous observation required")
+            db.execute("""INSERT INTO reading_resumes(meter_id,manual_event_id,source_revision,calibration_revision,
+                          previous_observation_id,raw_ml,retained_total_ml,observed_at_ms) VALUES(?,?,?,?,?,?,?,?)""",
+                       (meter_id,manual_event_id,context.source_revision,context.layout.calibration_revision,
+                        previous_observation_id,context.manual_raw_ml,row["total_ml"],context.manual_at_ms))
+            db.execute("""UPDATE reading_state SET calibration_revision=?,manual_event_id=?,raw_ml=?,observed_at_ms=?,
+                          active_attempt_id=NULL,active_acquisition=NULL WHERE meter_id=?""",
+                       (context.layout.calibration_revision,manual_event_id,context.manual_raw_ml,context.manual_at_ms,meter_id))
+            db.execute("""DELETE FROM reading_resumes WHERE meter_id=? AND id NOT IN
+                       (SELECT id FROM reading_resumes WHERE meter_id=? ORDER BY id DESC LIMIT 1000)""",(meter_id,meter_id))
+
+    def record(self,fence:AttemptFence,decision:Decision|None,*,completed_at_ms:int,failed_reason=None,
+               lease_check:Callable[[],bool],diagnostic:DiagnosticPair|None=None)->bool:
+        """Atomically consume an outcome. False means stale/already committed.
+
+        Accepted history, durable last event, accepted baseline and watermark
+        share one transaction. Rejected/provisional results consume only valid
+        watermark evidence. A failed/replayed/stale attempt cannot publish.
+        """
+        if not _integer(completed_at_ms) or not isinstance(fence,AttemptFence):
+            raise ValueError("Invalid attempt completion")
+        pair=None
+        if diagnostic is not None:
+            if not isinstance(diagnostic,DiagnosticPair):
+                raise ValueError("Invalid diagnostic pair")
+            # Verify actual bounded pixels and bytes before SQLite transaction.
+            original,overlay=verify_jpeg(diagnostic.original.data),verify_jpeg(diagnostic.overlay.data)
+            if original!=diagnostic.original or overlay!=diagnostic.overlay:
+                raise ValueError("Diagnostic identity mismatch")
+            pair=(original.data,overlay.data,len(original.data)+len(overlay.data))
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                context=_context(db,fence.snapshot.meter_id,fence.generation,fence.layout.capacity_ml)
+            except ReadingConflict:
+                return False
+            row=_state(db,context.meter_id)
+            if not lease_check() or not _check_bound(fence,context,row):
+                return False
+            status,reason,watermark,event,candidate_raw,quality=_decision_fields(
+                fence,context,decision,completed_at_ms,failed_reason)
+            if completed_at_ms<row["observed_at_ms"] or completed_at_ms<row["watermark_at_ms"]:
+                raise ValueError("Completion timestamp predates prior verified observation")
+            failures=0 if event else min(MAX_VOLUME_ML,row["consecutive_failures"]+1)
+            db.execute("""INSERT INTO reading_attempts VALUES(?,?,?,?,?,?,?,?)""",
+                       (fence.observation_id,context.meter_id,completed_at_ms,status,reason,candidate_raw,quality,failures))
+            if event:
+                fields=(event.observation_id,event.meter_id,event.raw_ml,event.total_ml,event.observed_at_ms,
+                        event.calibration_revision,event.acquisition_revision,event.capture_sequence)
+                db.execute("""INSERT INTO accepted_history VALUES(?,?,?,?,?,?,?,?)""",fields)
+                db.execute("""INSERT INTO last_accepted(observation_id,meter_id,raw_ml,total_ml,observed_at_ms,
+                          calibration_revision,acquisition_revision,capture_sequence) VALUES(?,?,?,?,?,?,?,?)
+                          ON CONFLICT(meter_id) DO UPDATE SET observation_id=excluded.observation_id,
+                          raw_ml=excluded.raw_ml,total_ml=excluded.total_ml,observed_at_ms=excluded.observed_at_ms,
+                          calibration_revision=excluded.calibration_revision,acquisition_revision=excluded.acquisition_revision,
+                          capture_sequence=excluded.capture_sequence""",fields)
+            db.execute("""UPDATE reading_state SET raw_ml=?,total_ml=?,observed_at_ms=?,watermark_sequence=?,
+                          watermark_at_ms=?,active_attempt_id=NULL,active_acquisition=NULL,consecutive_failures=?
+                          WHERE meter_id=?""",
+                       (event.raw_ml if event else row["raw_ml"],event.total_ml if event else row["total_ml"],
+                        event.observed_at_ms if event else row["observed_at_ms"],watermark.sequence,
+                        watermark.observed_at_ms,failures,context.meter_id))
+            if pair and self.retention.diagnostic_count and pair[2]<=self.retention.diagnostic_total_bytes:
+                db.execute("INSERT INTO reading_diagnostics VALUES(?,?,?,?)",(fence.observation_id,*pair))
+            self._prune(db,context.meter_id)
+            if not lease_check():
+                db.rollback()
+                return False
+            return True
+
+    def _prune(self,db,meter_id):
+        limits=self.retention
+        db.execute("""DELETE FROM accepted_history WHERE meter_id=? AND observation_id NOT IN
+                    (SELECT observation_id FROM accepted_history WHERE meter_id=? ORDER BY capture_sequence DESC LIMIT ?)""",
+                   (meter_id,meter_id,limits.history_count))
+        db.execute("""DELETE FROM reading_attempts WHERE meter_id=? AND observation_id NOT IN
+                    (SELECT observation_id FROM reading_attempts WHERE meter_id=? ORDER BY rowid DESC LIMIT ?)""",
+                   (meter_id,meter_id,limits.attempt_count))
+        db.execute("""DELETE FROM reading_diagnostics WHERE observation_id IN
+                    (SELECT d.observation_id FROM reading_diagnostics d JOIN reading_attempts a USING(observation_id)
+                     WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT -1 OFFSET ?)""",
+                   (meter_id,limits.diagnostic_count))
+        total=db.execute("SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics").fetchone()[0]
+        if total>limits.diagnostic_total_bytes:
+            rows=db.execute("""SELECT d.observation_id,d.size_bytes FROM reading_diagnostics d
+                             JOIN reading_attempts a USING(observation_id) ORDER BY a.rowid""").fetchall()
+            for row in rows:
+                if total<=limits.diagnostic_total_bytes:
+                    break
+                db.execute("DELETE FROM reading_diagnostics WHERE observation_id=?",(row["observation_id"],))
+                total-=row["size_bytes"]
+
+    @staticmethod
+    def _event_dto(event):
+        if event is None:
+            return None
+        return {"observation_id":event.observation_id,"raw_m3":format_m3(event.raw_ml),
+                "total_m3":format_m3(event.total_ml),"observed_at_ms":event.observed_at_ms,
+                "calibration_revision":event.calibration_revision,"acquisition_revision":event.acquisition_revision}
+
+    @staticmethod
+    def _attempt_rows(db,meter_id,limit):
+        return db.execute("""SELECT a.*,EXISTS(SELECT 1 FROM reading_diagnostics d
+                    WHERE d.observation_id=a.observation_id) AS has_diagnostic FROM reading_attempts a
+                    WHERE meter_id=? ORDER BY a.rowid DESC LIMIT ?""",(meter_id,limit)).fetchall()
+
+    @staticmethod
+    def _attempt_dto(row):
+        return {"observation_id":row["observation_id"],"completed_at_ms":row["completed_at_ms"],
+                "status":row["status"],"reason":row["reason"],
+                "candidate_raw_m3":format_m3(row["candidate_raw_ml"]),"quality_ppm":row["quality_ppm"],
+                "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"])}
+
+    def overview(self,meter_id):
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
+            if meter is None:
+                return None
+            state=load_state(db,meter_id)
+            reference=reference_meta(db,meter_id)
+            config=configuration_record(db,meter,state,reference)
+            manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
+                              (meter_id,)).fetchone()
+            recent=self._attempt_rows(db,meter_id,1)
+            return {"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
+                    "latest_attempt":self._attempt_dto(recent[0]) if recent else None,
+                    "manual_baseline_m3":config["operation"]["baseline_m3"],
+                    "manual_baseline_confirmed":config["operation"]["baseline_confirmed"],
+                    "manual_event_id":manual["id"] if manual else None,
+                    "resume_required":requires_resume(db,meter_id,state,reference,meter["source_id"])}
+
+    def history_snapshot(self,meter_id,limit=100):
+        if not _integer(limit,1,100):
+            raise ValueError("Invalid history limit")
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            if db.execute("SELECT 1 FROM meters WHERE id=?",(meter_id,)).fetchone() is None:
+                return None
+            readings=[self._event_dto(_event(row)) for row in db.execute(
+                "SELECT * FROM accepted_history WHERE meter_id=? ORDER BY capture_sequence DESC LIMIT ?",
+                (meter_id,min(limit,self.retention.history_count)))]
+            attempts=[self._attempt_dto(row) for row in self._attempt_rows(db,meter_id,min(limit,self.retention.attempt_count))]
+            return {"meter_id":meter_id,"readings":readings,"attempts":attempts}
+
+    def diagnostic_image(self,meter_id,observation_id,kind):
+        # Only one bounded blob is materialized; caller holds image lease.
+        column={"original":"d.original","overlay":"d.overlay"}.get(kind)
+        if column is None:
+            return None
+        with self.store.connect() as db:
+            row=db.execute(f"""SELECT {column} AS image FROM reading_diagnostics d JOIN reading_attempts a
+                        USING(observation_id) WHERE a.meter_id=? AND d.observation_id=?""",(meter_id,observation_id)).fetchone()
+        return None if row is None else verify_jpeg(row["image"])
+
+    def last_accepted(self,meter_id)->AcceptedEvent|None:
+        """Durable accepted event, never a manual baseline or rejected attempt."""
+        with self.store.connect() as db:
+            return _last(db,meter_id)
+
+    def history(self,meter_id)->list[AcceptedEvent]:
+        with self.store.connect() as db:
+            return [_event(row) for row in db.execute("""SELECT * FROM accepted_history WHERE meter_id=?
+                       ORDER BY capture_sequence DESC LIMIT ?""",(meter_id,self.retention.history_count))]
+
+    def attempts(self,meter_id)->list[AttemptRecord]:
+        with self.store.connect() as db:
+            return [AttemptRecord(**{field:(bool(row[field]) if field=="has_diagnostic" else row[field])
+                                for field in AttemptRecord.__dataclass_fields__})
+                    for row in db.execute("""SELECT a.*,EXISTS(SELECT 1 FROM reading_diagnostics d
+                        WHERE d.observation_id=a.observation_id) AS has_diagnostic FROM reading_attempts a
+                        WHERE meter_id=? ORDER BY a.rowid DESC LIMIT ?""",
+                        (meter_id,self.retention.attempt_count))]
+
+    def diagnostic(self,meter_id,observation_id)->DiagnosticPair|None:
+        with self.store.connect() as db:
+            row=db.execute("""SELECT d.original,d.overlay FROM reading_diagnostics d JOIN reading_attempts a
+                       USING(observation_id) WHERE a.meter_id=? AND d.observation_id=?""",(meter_id,observation_id)).fetchone()
+        return None if row is None else DiagnosticPair(verify_jpeg(row["original"]),verify_jpeg(row["overlay"]))
