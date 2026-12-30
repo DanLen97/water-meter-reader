@@ -125,3 +125,28 @@ input,select {width:100%;min-width:0;padding:8px}
 
 .source-main .source-error {color:var(--bad);overflow-wrap:anywhere;}
 .source-preview>h2 {margin-bottom:10px;}
+
+/* Compact calibration workspace, local SVG with an actual image viewport. */
+.calibration-visual {min-width:0;margin:12px 0}
+.calibration-canvas {display:block;width:100%;height:auto;max-height:520px;aspect-ratio:auto;background:var(--rail);border:1px solid var(--line);overflow:hidden}
+.calibration-canvas[role="group"] {touch-action:none}
+.roi-box {fill:#53d9da25;stroke:#42bcbf;stroke-width:2;vector-effect:non-scaling-stroke}
+.roi-box[role="button"] {cursor:grab}
+.roi-box.selected {stroke:#eebd4c;fill:#ffcf542d}
+.roi-box:focus-visible {stroke:#fff;outline:none}
+.roi-tentative {fill:none;stroke:#eebd4c;stroke-dasharray:6 4;stroke-width:2;vector-effect:non-scaling-stroke;pointer-events:none}
+.roi-resize {fill:#eebd4c;stroke:#473a19;stroke-width:1;vector-effect:non-scaling-stroke;cursor:nwse-resize}
+.dial-zero {stroke:#f3c653;stroke-width:2;vector-effect:non-scaling-stroke;pointer-events:none}
+.dial-point {fill:#fff;stroke:#25353b;stroke-width:1;vector-effect:non-scaling-stroke;pointer-events:none}
+.dial-point.editable {cursor:move;pointer-events:auto}
+.calibration-fields {display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:0 12px}
+.calibration-check {display:flex;align-items:flex-start;gap:8px;margin:12px 0}
+.calibration-check input {width:auto;accent-color:var(--accent);margin-top:4px}
+.region-list {display:grid;margin:10px 0}
+.region-item {border:0;border-bottom:1px solid var(--line);border-radius:0;text-align:left;background:transparent}
+.region-item[aria-pressed="true"] {border-left:2px solid var(--accent);color:var(--accent);font-weight:650}
+.region-workspace .danger {color:var(--bad)}
+.geometry-review {max-width:620px}
+.configuration-navigation {display:flex;gap:6px;margin-top:12px}
+#rotation-warning:empty {display:none}
+@media(max-width:620px){.calibration-canvas{max-height:420px}.calibration-fields{gap:0 8px}}
