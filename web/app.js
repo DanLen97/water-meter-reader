@@ -1,6 +1,6 @@
 "use strict";
 import {orientationFrame,reprojectGeometry,pointFromClient,moveRegion,resizeRegion,
-  appendRegion,replaceRegion,removeRegion,reorderRegion,setDialPoint,dialCalibrationValid,regionInsideSource,coordinateUnit}
+  appendRegion,replaceRegion,removeRegion,reorderRegion,setDialPoint,dialCalibrationValid,regionInsideSource,jpegHeaderDimensions,coordinateUnit}
   from "/calibration-geometry.mjs";
 
 const API = "/api/v1/meters";
@@ -250,14 +250,14 @@ function sourceDraft(record){return state.page==="wizard"?state.wizard:calibrati
 function selectedSourceRevision(record){return sourceDraft(record).sourceRevision??null;}
 function sourceNeedsReview(record){
   const entry=sourceDraft(record),id=sourceChoice(record),source=cameraState.sources.find(s=>s.id===id);
-  return !!entry.sourceReviewRequired||(id!==null&&(!source||source.revision!==selectedSourceRevision(record)));
+  return !!entry.sourceReviewRequired||!!entry.sourceFieldConflict||(id!==null&&(!source||source.revision!==selectedSourceRevision(record)));
 }
 function pinSource(record,id){
   const entry=sourceDraft(record),source=cameraState.sources.find(s=>s.id===id);
-  const reviewRequired=!!entry.sourceConfigConflict;
+  const reviewRequired=!!entry.sourceConfigConflict;const oldId=sourceChoice(record),oldRevision=entry.sourceRevision??null;
   if(state.page==="wizard")entry.source_id=id;
-  else{cameraState.choices.set(record.id,id);entry.dirty.source=true;}
-  entry.sourceRevision=source?.revision??null;
+  else{cameraState.choices.set(record.id,id);entry.assignmentEdited=id!==entry.config.source_id;entry.dirty.source=!!(entry.assignmentEdited||entry.nameEdited);}
+  entry.sourceRevision=source?.revision??null;if(oldId!==id||oldRevision!==entry.sourceRevision)revokeCameraFrames(entry,id,entry.sourceRevision);
   entry.sourceReviewRequired=reviewRequired;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;
 }
 async function reviewSelectedCamera(record){
@@ -274,15 +274,39 @@ async function reviewSelectedCamera(record){
           (latest.geometry_revision!==old.geometry_revision||Object.entries(old.operation).some(([k,v])=>latest.operation[k]!==v))){
         state.uncertainSaves.add(record.id);state.formError="uncertain";return;
       }
-      entry.dirty.source=true;
+      const nameConflict=!!entry.nameEdited&&latest.name!==old.name&&latest.name!==entry.name.trim();
+      const assignmentConflict=!!entry.assignmentEdited&&latest.source_id!==old.source_id&&latest.source_id!==id;
       applyCalibration(entry,latest,"source-review");
       await loadBoundReference(entry,true);
       entry.sourceConfigConflict=false;
+      if(nameConflict||assignmentConflict){
+        entry.sourceFieldConflict={nameConflict,assignmentConflict};
+        entry.sourceReviewRequired=true;state.formError=null;return;
+      }
     }catch{state.formError="calibration_load";return;}
     finally{state.mutation=false;render();}
   }
-  pinSource(record,id);entry.sourceReviewRequired=false;
+  pinSource(record,entry.assignmentEdited||state.page==="wizard"?id:entry.config.source_id);entry.sourceReviewRequired=false;
   state.formError=null;render();
+}
+function resolveSourceFields(record,keepEdited){
+  const entry=sourceDraft(record),conflict=entry.sourceFieldConflict;
+  if(!conflict||state.mutation)return;
+  if(!keepEdited&&conflict.nameConflict){entry.name=entry.config.name;entry.nameEdited=false;}
+  const id=!keepEdited&&conflict.assignmentConflict?entry.config.source_id:sourceChoice(record);
+  const source=cameraState.sources.find(s=>s.id===id);
+  if(id!==null&&!source)return;
+  entry.sourceFieldConflict=null;pinSource(record,id);entry.sourceReviewRequired=false;state.formError=null;render();
+}
+function sourceConflictView(record){
+  const entry=sourceDraft(record),conflict=entry.sourceFieldConflict;
+  if(!conflict)return null;
+  const sourceName=id=>cameraState.sources.find(s=>s.id===id)?.name??(id||t("Keine Kamera","No camera"));
+  return element("div",{className:"notice"},paragraph(t("Dasselbe Feld wurde anderweitig geändert. Wähle, welchen Wert du behalten möchtest.","The same field was changed elsewhere. Choose which value to keep.")),
+    conflict.nameConflict?paragraph(t("Gespeicherter Name: ","Stored name: ")+entry.config.name+" · "+t("Dein Entwurf: ","Your edit: ")+entry.name):null,
+    conflict.assignmentConflict?paragraph(t("Gespeicherte Kamera: ","Stored camera: ")+sourceName(entry.config.source_id)+" · "+t("Dein Entwurf: ","Your edit: ")+sourceName(sourceChoice(record))):null,
+    element("div",{className:"source-actions"},button(t("Gespeicherte Werte verwenden","Use stored values"),()=>resolveSourceFields(record,false),{disabled:state.mutation}),
+      button(t("Eigene Änderungen behalten","Keep my edited values"),()=>resolveSourceFields(record,true),{disabled:state.mutation})));
 }
 function activeCameraView() {
   return (state.page==="wizard"&&state.wizard?.step===0)||(state.page==="meter"&&state.tab==="config"&&state.configStep===0&&!!state.record);
@@ -295,7 +319,7 @@ async function loadSources() {
     if(!result||!Array.isArray(result.sources))throw new Error("invalid camera collection");
     const sources=result.sources.map(sourceRecord);
     if(new Set(sources.map(s=>s.id)).size!==sources.length)throw new Error("duplicate camera");
-    cameraState.sources=sources;cameraState.loaded=true;
+    cameraState.sources=sources;cameraState.loaded=true;revokeStaleCameraFrames();
   }catch{cameraState.error=true;cameraState.loaded=false;}
   finally{cameraState.loading=false;if(activeCameraView())render();}
 }
@@ -369,7 +393,7 @@ async function saveSource(editor,form) {
     if((existing&&saved.id!==existing.id)||(!existing&&cameraState.sources.some(s=>s.id===saved.id))||saved.name!==name||saved.url!==url||
       (editor.credentialMode==="replace"&&!saved.has_credentials)||(editor.credentialMode==="clear"&&saved.has_credentials))throw new Error("unconfirmed source save");
     cameraState.sources=existing?cameraState.sources.map(s=>s.id===saved.id?saved:s):[...cameraState.sources,saved];
-    cameraState.capture=null;cameraState.editor=null;if(existing&&saved.revision!==existing.revision){for(const entry of calibrationEntries.values())if(entry.config?.source_id===saved.id)entry.loaded=false;if(state.page==="meter"&&state.record&&!calibrationEntry(state.record.id).loaded)loadCalibration(state.record,true);}showToast(t("Kameraquelle gespeichert.","Camera source saved."));
+    cameraState.capture=null;cameraState.editor=null;revokeStaleCameraFrames();if(existing&&saved.revision!==existing.revision){for(const entry of calibrationEntries.values())if(entry.config?.source_id===saved.id)entry.loaded=false;if(state.page==="meter"&&state.record&&!calibrationEntry(state.record.id).loaded)loadCalibration(state.record,true);}showToast(t("Kameraquelle gespeichert.","Camera source saved."));
   }catch(error){state.formError=error.status&&error.status<500?"camera_save":"camera_uncertain";if(state.formError==="camera_uncertain")editor.uncertain=true;}
   finally{delete desired.username;delete desired.password;state.mutation=false;render();}
 }
@@ -381,8 +405,10 @@ async function saveAssignment(record) {
   if(!name||Array.from(name).length>100||/[\p{Cc}\p{Cs}]/u.test(name)){state.formError="name";render();return;}
   if(sourceNeedsReview(record)){state.formError="source_conflict";render();return;}
   if(choice===entry.config.source_id&&name===entry.config.name){showToast(t("Keine Änderungen.","No changes."));return;}
-  const assignment=choice!==entry.config.source_id?{source_id:choice,source_revision:selectedSourceRevision(record)}:{};
-  await saveCalibrationStep(record,entry,{step:"source",name,...assignment},t("Kamerazuordnung gespeichert.","Camera assignment saved."));
+  const assignment=entry.assignmentEdited&&choice!==entry.config.source_id?{source_id:choice,source_revision:selectedSourceRevision(record)}:{};
+  const rename=entry.nameEdited&&name!==entry.config.name?{name}:{};
+  if(!Object.keys(assignment).length&&!Object.keys(rename).length){showToast(t("Keine Änderungen.","No changes."));return;}
+  await saveCalibrationStep(record,entry,{step:"source",...rename,...assignment},t("Kamerazuordnung gespeichert.","Camera assignment saved."));
 }
 const IMAGE_LIMIT=5*1024*1024;
 const cameraErrors=new Set(["camera_timeout","camera_busy","camera_connection","camera_auth","camera_http","camera_redirect","image_type","image_invalid","image_size","image_dimensions","image_orientation","invalid_source"]);
@@ -401,7 +427,7 @@ function cameraErrorText(code) {
     image_dimensions:t("Das Bild ist zu groß. Maximum: 4096 je Seite und 4 Megapixel.","The image dimensions are too large. Maximum: 4096 per side and 4 megapixels."),
     image_orientation:t("Die JPEG-Ausrichtung ist ungültig. Verwende ein korrekt ausgerichtetes JPEG.","The JPEG orientation is invalid. Use a correctly oriented JPEG."),
     reference_readback:t("Upload angenommen, aber das gespeicherte Bild konnte nicht bestätigt werden. Lade die Referenz erneut.","Upload accepted, but the stored image could not be verified. Reload the reference."),
-    invalid_source:t("Die Kameraquelle ist ungültig. Prüfe die lokale Snapshot-URL.","The camera source is invalid. Check the local snapshot URL.")
+    capture_source_changed:t("Die Kamera hat sich geändert. Prüfe die Quelle erneut und hole ein neues Bild.","The camera changed. Review the source again and capture a new image."),invalid_source:t("Die Kameraquelle ist ungültig. Prüfe die lokale Snapshot-URL.","The camera source is invalid. Check the local snapshot URL.")
   };
   return values[code]??t("Das Bild konnte nicht geladen werden. Versuche es erneut.","Unable to load the image. Try again.");
 }
@@ -430,8 +456,7 @@ async function imageExchange(path,{method="GET",body,headers={},expectNoContent=
     }finally{reader.releaseLock();}
     if(total<3)throw cameraError("image_invalid");
     const blob=new Blob(chunks,{type:"image/jpeg"});
-    const signature=new Uint8Array(await blob.slice(0,3).arrayBuffer());
-    if(signature[0]!==255||signature[1]!==216||signature[2]!==255)throw cameraError("image_invalid");
+    jpegHeaderDimensions(new Uint8Array(await blob.arrayBuffer()));
     const dataUrl=await new Promise((resolve,reject)=>{
       const fileReader=new FileReader();fileReader.onload=()=>resolve(fileReader.result);fileReader.onerror=()=>reject(cameraError("image_invalid"));fileReader.readAsDataURL(blob);
     });
@@ -445,22 +470,73 @@ async function imageExchange(path,{method="GET",body,headers={},expectNoContent=
   }catch(error){if(controller.signal.aborted)throw cameraError("camera_timeout");throw error;}
   finally{clearTimeout(timeout);}
 }
-function captureKey(record,source){return record.id+":"+source.id;}
+function sameCamera(binding,id,revision){return !!binding&&binding.id===id&&binding.revision===revision;}
+function revokeCameraFrames(entry,id,revision){
+  if(!entry)return;
+  if(cameraState.capture?.binding.entry===entry&&!sameCamera(cameraState.capture.binding,id,revision))cameraState.capture=null;
+  if(entry.referenceCapture&&!sameCamera(entry.referenceCapture.binding,id,revision)){
+    entry.referenceCapture=null;entry.referenceLoading=false;
+  }
+  if(entry.pendingImage?.cameraOrigin&&!sameCamera(entry.pendingImage.cameraOrigin,id,revision)){
+    entry.pendingImage=null;entry.rotationAnchor=null;entry.tentative=null;entry.rotationPreviewUnavailable=false;
+    entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.referenceError=null;
+    if(entry.config){entry.orientation=clone(entry.config.orientation);delete entry.dirty.reference;}
+    else{entry.orientation=defaultOrientation();entry.geometry=emptyGeometry();entry.selection={};}
+  }
+}
+function revokeStaleCameraFrames(){
+  const entries=[...calibrationEntries.values(),...(state.wizard?[state.wizard]:[])];
+  for(const entry of entries){
+    const binding=entry.referenceCapture?.binding||entry.pendingImage?.cameraOrigin||
+      (cameraState.capture?.binding.entry===entry?cameraState.capture.binding:null);
+    if(!binding)continue;
+    const source=cameraState.sources.find(s=>s.id===binding.id);
+    if(!source||source.revision!==binding.revision)revokeCameraFrames(entry,source?.id??null,source?.revision??null);
+  }
+}
+function bindingCurrent(binding){
+  const entry=binding.entry,wizard=!entry.config;
+  if(wizard?state.wizard!==entry:!activeConfiguration(entry.id))return false;
+  const id=wizard?entry.source_id:binding.saved?entry.config.source_id:cameraState.choices.get(entry.id);
+  const revision=wizard?entry.sourceRevision:binding.saved?entry.config.source_revision:entry.sourceRevision;
+  if(!sameCamera(binding,id,revision)||entry.sourceReviewRequired||entry.sourceFieldConflict||
+    (binding.saved&&entry.assignmentEdited))return false;
+  const known=cameraState.sources.find(s=>s.id===id);
+  return !known||known.revision===revision;
+}
+async function verifyCameraBinding(binding){
+  if(!bindingCurrent(binding))return false;
+  const latest=sourceRecord(await request(sourceUrl(binding.id)));
+  if(!sameCamera(binding,latest.id,latest.revision)){
+    cameraState.sources=cameraState.sources.map(s=>s.id===latest.id?latest:s);
+    revokeCameraFrames(binding.entry,latest.id,latest.revision);
+    binding.entry.sourceReviewRequired=true;binding.entry.referenceError="capture_source_changed";if(binding.entry.config)binding.entry.sourceConfigConflict=true;if(state.wizard===binding.entry||activeConfiguration(binding.entry.id))render();return false;
+  }
+  return bindingCurrent(binding);
+}
+function captureKey(record,source){return record.id+":"+source.id+":"+source.revision;}
+function currentTestFrame(entry,sourceId){
+  const capture=cameraState.capture;
+  return capture?.image&&capture.binding.entry===entry&&capture.binding.id===sourceId&&bindingCurrent(capture.binding)?capture:null;
+}
 async function testCamera(record,source) {
-  if(!activeCameraView()||!cameraState.loaded||state.mutation||cameraState.editor||sourceChoice(record)!==source.id)return;
-  const key=captureKey(record,source);
-  if(cameraState.capture?.key===key&&cameraState.capture.pending)return;
-  const capture={key,pending:true,image:null,error:null};
+  if(!source||!activeCameraView()||!cameraState.loaded||state.mutation||cameraState.editor||sourceNeedsReview(record)||sourceChoice(record)!==source.id)return;
+  const key=captureKey(record,source),binding={entry:sourceDraft(record),id:source.id,revision:selectedSourceRevision(record),saved:false};
+  if(!sameCamera(binding,source.id,source.revision)||cameraState.capture?.key===key&&cameraState.capture.pending)return;
+  const capture={key,binding,pending:true,image:null,error:null};
   cameraState.capture=capture;render();
-  try{capture.image=await imageExchange(sourceUrl(source.id)+"/capture",{method:"POST",body:"{}",headers:{"Content-Type":"application/json"}});}
-  catch(error){capture.error=error.code??"camera_connection";}
+  try{
+    if(!await verifyCameraBinding(binding)||cameraState.capture!==capture)return;
+    const image=await imageExchange(sourceUrl(source.id)+"/capture",{method:"POST",body:"{}",headers:{"Content-Type":"application/json"}});
+    if(cameraState.capture===capture&&await verifyCameraBinding(binding)&&cameraState.capture===capture)capture.image=image;
+  }catch(error){if(cameraState.capture===capture&&bindingCurrent(binding))capture.error=error.code??"camera_connection";}
   finally{capture.pending=false;if(cameraState.capture===capture&&activeCameraView())render();}
 }
 function captureView(record,source) {
   const capture=source&&cameraState.capture?.key===captureKey(record,source)?cameraState.capture:null;
   return element("div",{className:"source-preview"},
     element("div",{className:"source-preview-head"},element("h2",{},t("Kameratest","Camera test")),
-      button(t("Kamera testen","Test camera"),()=>testCamera(record,source),{disabled:!source||!cameraState.loaded||state.mutation||!!cameraState.editor||!!capture?.pending})),
+      button(t("Kamera testen","Test camera"),()=>testCamera(record,source),{disabled:!source||!cameraState.loaded||state.mutation||sourceNeedsReview(record)||!!cameraState.editor||!!capture?.pending})),
     element("div",{className:"image-panel"},
       capture?.image?element("img",{src:capture.image.dataUrl,alt:t("Kamera-Testbild","Camera test image")}):
       capture?.pending?paragraph(t("Aufnahme wird geladen…","Loading snapshot…"),"muted"):
@@ -485,7 +561,7 @@ function cameraConfiguration(record) {
       cameraState.error?element("div",{className:"notice"},paragraph(t("Kameraquellen konnten nicht geladen werden.","Unable to load camera sources.")),button(t("Erneut versuchen","Retry"),loadSources)):null,
       element("div",{className:"field"},element("label",{for:"camera-source"},t("Kameraquelle","Camera source")),picker),
       source?paragraph(source.url,"muted small"):null,source?paragraph(source.has_credentials?t("Anmeldedaten gespeichert.","Credentials stored."):t("Keine Anmeldedaten gespeichert.","No credentials stored."),"muted small"):null,
-      sourceNeedsReview(record)?element("div",{className:"notice"},paragraph(t("Die gewählte Kamera hat sich geändert. Prüfe sie erneut, bevor du fortfährst.","The selected camera changed. Review it again before continuing.")),button(t("Gewählte Kamera prüfen","Review selected camera"),()=>reviewSelectedCamera(record),{disabled:state.mutation||cameraState.loading||!cameraState.loaded||!!cameraState.editor||!!(choice&&!source)})):null,
+      sourceConflictView(record),sourceNeedsReview(record)&&!sourceDraft(record).sourceFieldConflict?element("div",{className:"notice"},paragraph(t("Die gewählte Kamera hat sich geändert. Prüfe sie erneut, bevor du fortfährst.","The selected camera changed. Review it again before continuing.")),button(t("Gewählte Kamera prüfen","Review selected camera"),()=>reviewSelectedCamera(record),{disabled:state.mutation||cameraState.loading||!cameraState.loaded||!!cameraState.editor||!!(choice&&!source)})):null,
       element("div",{className:"source-actions"},
         state.page==="wizard"?null:button(t("Zuordnung speichern","Save assignment"),()=>saveAssignment(record),{className:"primary",disabled:state.mutation||!cameraState.loaded||!calibrationEntry(record.id).loaded||sourceNeedsReview(record)||!!cameraState.editor||testing||state.uncertainSaves.has(record.id)}),
         button(t("Neue Kameraquelle","New camera source"),()=>editSource(),{disabled:state.mutation||!cameraState.loaded||!!cameraState.editor||testing}),
@@ -568,8 +644,9 @@ function operationFromConfig(config){
 }
 function applyCalibration(entry,config,changed=null){
   const old=entry.config;
+  if(old&&(old.source_id!==config.source_id||old.source_revision!==config.source_revision))revokeCameraFrames(entry,config.source_id,config.source_revision);
   const keep=(kind)=>changed!==null&&changed!==kind&&entry.dirty[kind];
-  if(!keep("source"))entry.name=config.name;
+  const keepName=keep("source")&&entry.nameEdited,keepAssignment=keep("source")&&entry.assignmentEdited;if(!keepName){entry.name=config.name;entry.nameEdited=false;}
   if(!keep("reference")){entry.orientation=clone(config.orientation);entry.pendingImage=null;entry.tentative=null;entry.rotationPreviewUnavailable=false;}
   if(changed==="reference"||!keep("digits"))entry.geometry.digits=clone(config.digits);
   if(changed==="reference"||!keep("dials"))entry.geometry.dials=clone(config.dials);
@@ -578,7 +655,7 @@ function applyCalibration(entry,config,changed=null){
   if(changed==="reference"){delete entry.dirty.digits;delete entry.dirty.dials;}
   if(!config.reference||old?.reference?.digest!==config.reference.digest)entry.image=null;
   entry.config=config;entry.referenceError=null;entry.loaded=true;
-  if(!keep("source")){cameraState.choices.set(config.id,config.source_id);entry.sourceRevision=config.source_revision;entry.sourceReviewRequired=false;}
+  if(!keepAssignment){cameraState.choices.set(config.id,config.source_id);entry.sourceRevision=config.source_revision;entry.sourceReviewRequired=false;entry.assignmentEdited=false;}if(changed==="source"||changed===null){entry.sourceFieldConflict=null;entry.sourceConfigConflict=false;}if(entry.nameEdited||entry.assignmentEdited)entry.dirty.source=true;else delete entry.dirty.source;
   if(state.selectedId===config.id)replaceRecord(configToMeter(config));
 }
 async function loadBoundReference(entry,force=false){
@@ -596,7 +673,7 @@ async function loadCalibration(record,preserveDrafts=false){
   entry.loading=true;entry.loaded=false;entry.error=null;if(activeConfiguration(record.id))render();
   try{
     const config=configurationRecord(await request(configurationUrl(record.id)),record.id);
-    if(preserveDrafts&&entry.config&&Object.values(entry.dirty).some(Boolean)){const old=entry.config;const operationChanged=Object.keys(defaultOperation()).filter(k=>k!=="confirmBaseline").some(k=>config.operation[k]!==old.operation[k]);if((entry.dirty.operation&&operationChanged)||(entry.dirty.source&&(config.source_id!==old.source_id||config.name!==old.name))||config.reference?.digest!==old.reference?.digest||!sameOrientation(config.orientation,old.orientation)||!sameRegions(config.digits,old.digits)||!sameRegions(config.dials,old.dials)){state.uncertainSaves.add(record.id);state.formError="uncertain";return;}applyCalibration(entry,config,"source-review");}else applyCalibration(entry,config);await loadBoundReference(entry,true);
+    if(preserveDrafts&&entry.config&&Object.values(entry.dirty).some(Boolean)){const old=entry.config;const operationChanged=Object.keys(defaultOperation()).filter(k=>k!=="confirmBaseline").some(k=>config.operation[k]!==old.operation[k]);if((entry.dirty.operation&&operationChanged)||((entry.assignmentEdited&&config.source_id!==old.source_id)||(entry.nameEdited&&config.name!==old.name))||config.reference?.digest!==old.reference?.digest||!sameOrientation(config.orientation,old.orientation)||!sameRegions(config.digits,old.digits)||!sameRegions(config.dials,old.dials)){state.uncertainSaves.add(record.id);state.formError="uncertain";return;}applyCalibration(entry,config,"source-review");}else applyCalibration(entry,config);await loadBoundReference(entry,true);
   }catch{entry.error="calibration_load";entry.loaded=false;}
   finally{entry.loading=false;if(activeConfiguration(record.id))render();}
 }
@@ -606,7 +683,7 @@ async function saveCalibrationStep(record,entry,body,message){
   try{
     const update=configurationRecord(await request(configurationUrl(record.id),"PATCH",{expected_revision:entry.config.revision,...body}),record.id);
     if(update.revision<entry.config.revision)throw new Error("configuration revision did not advance");
-    if(body.step==="source"&&(update.name!==body.name||("source_id" in body&&(update.source_id!==body.source_id||update.source_revision!==body.source_revision))))throw new Error("source not confirmed");
+    if(body.step==="source"&&(("name" in body&&update.name!==body.name)||("source_id" in body&&(update.source_id!==body.source_id||update.source_revision!==body.source_revision))))throw new Error("source not confirmed");
     if(body.step==="reference"&&!sameOrientation(update.orientation,body.orientation))throw new Error("orientation not confirmed");
     if(["digits","dials"].includes(body.step)&&!sameRegions(update[body.step],body[body.step]))throw new Error("regions not confirmed");
     if(body.step==="operation"&&(Object.entries(body.operation).some(([k,v])=>update.operation[k]!==v)||
@@ -630,7 +707,7 @@ function sameRegions(a,b){
 }
 function meterNameField(record){
   const e=state.page==="wizard"?state.wizard:calibrationEntry(record.id);
-  return field(t("Zählername","Meter name"),"meter-name",e.name,v=>{e.name=v;if(e.dirty)e.dirty.source=true;},{maxlength:400,autocomplete:"off"});
+  return field(t("Zählername","Meter name"),"meter-name",e.name,v=>{e.name=v;if(e.dirty){e.nameEdited=v.trim()!==e.config.name;e.dirty.source=!!(e.nameEdited||e.assignmentEdited);}},{maxlength:400,autocomplete:"off"});
 }
 function geometryChanged(entry,kind){
   if(entry.dirty)entry.dirty[kind]=true;
@@ -645,7 +722,7 @@ function hasDirtyRegions(entry){return !!(entry.config&&(entry.dirty.digits||ent
 function markReferenceDraft(entry,img){
   if(hasDirtyRegions(entry)){entry.referenceError="save_regions_first";return;}
   const same=currentImage(entry)?.dataUrl===img.dataUrl;
-  if(same){entry.referenceError=null;return;}
+  if(same){if(entry.pendingImage?.cameraOrigin&&!img.cameraOrigin){entry.pendingImage={...img};}entry.referenceError=null;return;}
   entry.pendingImage=img;entry.referenceError=null;entry.orientation=defaultOrientation();
   entry.rotationAnchor=null;entry.tentative=null;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;
   if(entry.dirty)entry.dirty.reference=true;
@@ -668,8 +745,7 @@ async function localReference(entry,file){
   if(!file.size||file.size>IMAGE_LIMIT){entry.referenceError=file.size?"image_size":"image_invalid";render();return;}
   entry.referenceLoading=true;render();
   try{
-    const bytes=new Uint8Array(await file.slice(0,3).arrayBuffer());
-    if(bytes[0]!==255||bytes[1]!==216||bytes[2]!==255)throw cameraError("image_invalid");
+    jpegHeaderDimensions(new Uint8Array(await file.arrayBuffer()));
     const dataUrl=await new Promise((resolve,reject)=>{const reader=new FileReader();reader.onload=()=>resolve(reader.result);reader.onerror=reject;reader.readAsDataURL(file);});
     const img=new Image();img.src=dataUrl;await img.decode();
     if(!img.naturalWidth||!img.naturalHeight||img.naturalWidth>4096||img.naturalHeight>4096||img.naturalWidth*img.naturalHeight>4000000)throw cameraError("image_dimensions");
@@ -677,13 +753,23 @@ async function localReference(entry,file){
   }catch(error){entry.referenceError=error.code||"image_invalid";}
   finally{entry.referenceLoading=false;if(state.wizard===entry||activeConfiguration(entry.id))render();}
 }
-async function captureReference(entry,record){
-  const sourceId=state.page==="wizard"?entry.source_id:entry.config?.source_id;
-  if(!sourceId||entry.referenceLoading||state.mutation||hasDirtyRegions(entry))return;
-  entry.referenceLoading=true;entry.referenceError=null;render();
-  try{const img=await imageExchange(sourceUrl(sourceId)+"/capture",{method:"POST",body:"{}",headers:{"Content-Type":"application/json"}});markReferenceDraft(entry,img);}
-  catch(error){entry.referenceError=error.code||"camera_connection";}
-  finally{entry.referenceLoading=false;if(state.wizard===entry||activeConfiguration(record.id))render();}
+async function captureReference(entry,record,fromTest=false){
+  const wizard=!entry.config,sourceId=wizard?entry.source_id:entry.config.source_id,
+    revision=wizard?entry.sourceRevision:entry.config.source_revision;
+  if(!sourceId||!Number.isSafeInteger(revision)||entry.referenceLoading||state.mutation||hasDirtyRegions(entry))return;
+  const binding={entry,id:sourceId,revision,saved:!wizard};
+  const frame=fromTest?currentTestFrame(entry,sourceId):null;
+  if(!bindingCurrent(binding)||fromTest&&!frame)return;
+  const token={binding};entry.referenceCapture=token;entry.referenceLoading=true;entry.referenceError=null;render();
+  try{
+    if(!await verifyCameraBinding(binding)||entry.referenceCapture!==token)return;
+    const image=frame?frame.image:await imageExchange(sourceUrl(sourceId)+"/capture",{method:"POST",body:"{}",headers:{"Content-Type":"application/json"}});
+    if(entry.referenceCapture!==token||!await verifyCameraBinding(binding)||entry.referenceCapture!==token||frame&&cameraState.capture!==frame)return;
+    markReferenceDraft(entry,{...image,cameraOrigin:{id:sourceId,revision}});
+  }catch(error){if(entry.referenceCapture===token&&bindingCurrent(binding))entry.referenceError=error.code||"camera_connection";}
+  finally{
+    if(entry.referenceCapture===token){entry.referenceCapture=null;entry.referenceLoading=false;if(state.wizard===entry||activeConfiguration(record.id))render();}
+  }
 }
 function rotateDraft(entry,quarter,fine){
   if(!Number.isInteger(fine)||Math.abs(fine)>45000||!currentImage(entry)||hasDirtyRegions(entry))return false;
@@ -814,8 +900,8 @@ function referenceView(record,entry){
         element("input",{id:"reference-file",type:"file",accept:"image/jpeg,.jpg,.jpeg",disabled:state.mutation||entry.referenceLoading||blocked,onChange:e=>localReference(entry,e.target.files?.[0])})),
       entry.pendingImage?.name?paragraph(t("Ausgewählt: ","Selected: ")+entry.pendingImage.name,"muted small"):null,entry.config?.reference&&entry.pendingImage&&entry.pendingImage.dataUrl!==entry.image?.dataUrl?paragraph(t("Beim Speichern einer anderen Referenz werden die bisherigen Bereiche entfernt.","Storing a different reference removes the previous regions."),"notice"):null,
       paragraph(t("Maximal 5 MiB, 4096 Pixel je Seite und 4 Megapixel.","Maximum 5 MiB, 4096 pixels per side and 4 megapixels."),"muted small"),
-      button(t("Kamerabild als Referenz laden","Capture reference image"),()=>captureReference(entry,record),{disabled:!sourceId||state.mutation||entry.referenceLoading||blocked}),
-      wizard&&cameraState.capture?.image&&cameraState.capture.key.endsWith(":"+sourceId)?button(t("Kamera-Testbild verwenden","Use camera test image"),()=>{markReferenceDraft(entry,cameraState.capture.image);render();}):null,
+      button(t("Kamerabild als Referenz laden","Capture reference image"),()=>captureReference(entry,record),{disabled:!sourceId||state.mutation||entry.referenceLoading||blocked||!!entry.assignmentEdited||!!entry.sourceReviewRequired}),
+      wizard&&currentTestFrame(entry,sourceId)?button(t("Kamera-Testbild verwenden","Use camera test image"),()=>captureReference(entry,record,true),{disabled:entry.referenceLoading||state.mutation}):null,
       element("div",{className:"source-actions"},
         button("↶ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns-1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad gegen den Uhrzeigersinn","Rotate 90 degrees counterclockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked}),
         button("↷ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns+1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad im Uhrzeigersinn","Rotate 90 degrees clockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked}),
