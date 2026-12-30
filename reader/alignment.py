@@ -1,0 +1,191 @@
+"""Conservative bounded similarity-free Euclidean registration, CPU only.
+
+The reference and observation must be identically oriented expanded canvases.
+Only static texture, away from confirmed variable digit/dial rects, is used.
+Result is provisional registration evidence; never overwrites reference,
+calibration or reading. Ambiguous, unsupported or out-of-bound => reject.
+
+Synthetic-only evidence. Repeated patterns outside the searched motion range,
+partial occlusion of unsampled texture, static-looking impostors and
+perspective/scale changes may invalidate the estimate. Never treat a strong
+score as physical proof of a camera position or reading, and do not widen
+the bounds to recover uncertain layouts.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+import math
+from PIL import Image,ImageFilter
+
+_NORMAL=1_000_000
+
+@dataclass(frozen=True)
+class AlignmentResult:
+    accepted: bool
+    reason: str
+    dx: float | None = None  # full-resolution pixel displacement reference -> observation
+    dy: float | None = None
+    clockwise_degrees: float | None = None   # rotate about common canvas center then translate
+    correlation: float | None = None
+    runner_up: float | None = None
+    overlap_lower_bound: float | None = None
+    static_samples: int = 0
+
+def _reject(reason: str, samples: int=0) -> AlignmentResult:
+    return AlignmentResult(False,reason,static_samples=samples)
+
+def align_reference(reference: Image.Image, observation: Image.Image, *,
+                    variable_rects: tuple[tuple[int,int,int,int],...]) -> AlignmentResult:
+    """Bounded Euclidean matching against known static areas.
+
+    Reference/observation have same upright canvas. Variable rects are exact
+    normalized millionths in reference frame, including every roller/dial and
+    other known changing areas. No affine/scale correction. Rejects no-mask
+    input; caller must use confirmed geometry, not proposed geometry.
+    """
+    if any(not isinstance(im,Image.Image) or im.mode!="RGB" for im in (reference,observation)):
+        return _reject("unsupported_image")
+    if reference.size!=observation.size or min(reference.size)<100 or max(reference.size)>5800 or reference.width*reference.height>8_000_000:
+        return _reject("unsupported_canvas")
+    if not variable_rects or len(variable_rects)>32:
+        return _reject("static_mask_required")
+    for box in variable_rects:
+        if len(box)!=4 or any(type(v) is not int for v in box):
+            return _reject("invalid_mask")
+        x,y,w,h=box
+        if not (0<=x<x+w<=_NORMAL and 0<=y<y+h<=_NORMAL):
+            return _reject("invalid_mask")
+    w0,h0=reference.size
+    ratio=min(1.,320/max(w0,h0))
+    w,h=round(w0*ratio),round(h0*ratio)
+    if min(w,h)<72:
+        return _reject("unsupported_canvas")
+    sx,sy=w0/w,h0/h
+    ref=reference.resize((w,h),Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.GaussianBlur(.35))
+    obs=observation.resize((w,h),Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.GaussianBlur(.35))
+    a=ref.tobytes();b=obs.tobytes()
+    # Broad sentinel search has greater bounds than the actual accepted motion.
+    # Margin excludes variable patches even for every search candidate.
+    span=max(4,math.ceil(min(w,h)*.04/2)*2)
+    max_rot=4
+    margin=math.ceil(span+math.hypot(w,h)/2*math.radians(max_rot)+3)
+    boxes=[(x*w/_NORMAL-margin,y*h/_NORMAL-margin,
+            (x+ww)*w/_NORMAL+margin,(y+hh)*h/_NORMAL+margin)
+           for x,y,ww,hh in variable_rects]
+    # Spread static samples across 4 quadrants, with a sufficient spatial
+    # footprint. High-gradient sample bias alone cannot establish identity.
+    quadrant=[[] for _ in range(4)]
+    for y in range(margin,h-margin,3):
+        for x in range(margin,w-margin,3):
+            if any(l<=x<=r and t<=y<=z for l,t,r,z in boxes):
+                continue
+            j=y*w+x
+            gradient=abs(a[j+1]-a[j-1])+abs(a[j+w]-a[j-w])
+            if gradient<14:
+                continue
+            q=int(x>=w/2)+2*int(y>=h/2)
+            quadrant[q].append((gradient,x,y,a[j]))
+    if sum(len(items)>=24 for items in quadrant)<3:
+        return _reject("insufficient_static_texture")
+    # Deterministic rank, capped per quadrant; coverage check further below.
+    samples=[]
+    for q,items in enumerate(quadrant):
+        # Uniformly sample spatially distributed eligible pixels rather than
+        # letting a single logo dominate by contrast.
+        count=min(112,len(items))
+        if count:
+            samples.extend((x,y,v,q) for _,x,y,v in (items[i*len(items)//count] for i in range(count)))
+    n=len(samples)
+    if n<96:
+        return _reject("insufficient_static_texture",n)
+    mean=sum(v for _,_,v,_ in samples)/n
+    values=[v-mean for _,_,v,_ in samples]
+    energy=sum(v*v for v in values)
+    if energy/n<64:
+        return _reject("insufficient_static_texture",n)
+    # Pixel-edge center, equivalent pixel-center index coordinates.
+    cx,cy=(w-1)/2,(h-1)/2
+    cache={}
+    rotated={}
+    def coords(angle: float):
+        if angle not in rotated:
+            c,s=math.cos(math.radians(angle)),math.sin(math.radians(angle))
+            # Euclidean in full-resolution pixel axes despite rounded resize.
+            rotated[angle]=[(cx+c*(x-cx)-s*(y-cy)*sy/sx,
+                             cy+s*(x-cx)*sx/sy+c*(y-cy)) for x,y,_,_ in samples]
+        return rotated[angle]
+    def score(dx: float,dy: float,angle: float):
+        key=(dx,dy,angle)
+        if key in cache:
+            return cache[key]
+        readings=[]
+        for x,y in coords(angle):
+            x+=dx; y+=dy
+            if not (0<=x<w-1 and 0<=y<h-1):
+                cache[key]=(-1.,0.);return cache[key]
+            xx,yy=int(x),int(y);fx,fy=x-xx,y-yy;j=yy*w+xx
+            readings.append((1-fy)*((1-fx)*b[j]+fx*b[j+1])+fy*((1-fx)*b[j+w]+fx*b[j+w+1]))
+        av=sum(readings)/n
+        denom=sum((v-av)**2 for v in readings)
+        ncc=sum(v*(r-av) for v,r in zip(values,readings))/math.sqrt(energy*denom) if denom/n>=64 else -1.
+        glare=sum(r>=248 and v<225 for r,(_,_,v,_) in zip(readings,samples))/n
+        cache[key]=(ncc,glare)
+        return cache[key]
+    # Coarse broad search, then refine distinct basins using a bounded budget.
+    for angle in range(-max_rot,max_rot+1,2):
+        for dx in range(-span,span+1,2):
+            for dy in range(-span,span+1,2):
+                score(dx,dy,angle)
+    basins=[]
+    for key in sorted(cache,key=lambda k:cache[k][0],reverse=True):
+        if all(math.hypot(key[0]-p[0],key[1]-p[1])>=3 or abs(key[2]-p[2])>=3 for p in basins):
+            basins.append(key)
+        if len(basins)>=5:
+            break
+    for dx,dy,angle in basins:
+        for xx in (dx-1,dx,dx+1):
+            for yy in (dy-1,dy,dy+1):
+                for aa in (angle-1,angle,angle+1):
+                    if abs(xx)<=span and abs(yy)<=span and abs(aa)<=max_rot:
+                        score(xx,yy,aa)
+    best=max(cache,key=lambda k:cache[k][0])
+    dx,dy,angle=best
+    # Half-pixel and half-degree local refinement.
+    for xx in (dx-.5,dx,dx+.5):
+        for yy in (dy-.5,dy,dy+.5):
+            for aa in (angle-.5,angle,angle+.5):
+                if abs(xx)<=span and abs(yy)<=span and abs(aa)<=max_rot:
+                    score(xx,yy,aa)
+    best=max(cache,key=lambda k:cache[k][0])
+    dx,dy,angle=best
+    ncc,glare=cache[best]
+    alternatives=[v[0] for k,v in cache.items() if math.hypot(k[0]-dx,k[1]-dy)>=3 or abs(k[2]-angle)>=2.5]
+    second=max(alternatives,default=-1.)
+    full_dx,full_dy=dx*sx,dy*sy
+    # Conservative common overlap: inner rectangle eroded by maximum corner motion.
+    displacement=math.hypot(full_dx,full_dy)+math.hypot(w0,h0)*math.sin(abs(math.radians(angle))/2)
+    overlap=max(0.,w0-2*displacement)*max(0.,h0-2*displacement)/(w0*h0)
+    reason="aligned"
+    if ncc<.90:
+        reason="weak_static_match"
+    elif glare>.025:
+        reason="possible_glare"
+    elif second>=.84 and ncc-second<.055:
+        reason="ambiguous_static_match"
+    elif math.hypot(full_dx,full_dy)>.025*min(w0,h0) or abs(angle)>2.0:
+        reason="excessive_motion"
+    elif overlap<.80:
+        reason="insufficient_overlap"
+    else:
+        # All configured variable patches must remain on canvas with room for
+        # resampling (no clipping / silently missing region).
+        c,s=math.cos(math.radians(angle)),math.sin(math.radians(angle))
+        for x,y,ww,hh in variable_rects:
+            for xx in (x*w0/_NORMAL,(x+ww)*w0/_NORMAL):
+                for yy in (y*h0/_NORMAL,(y+hh)*h0/_NORMAL):
+                    rx=xx-w0/2;ry=yy-h0/2
+                    xx2=w0/2+c*rx-s*ry+full_dx
+                    yy2=h0/2+s*rx+c*ry+full_dy
+                    if not (1<=xx2<=w0-1 and 1<=yy2<=h0-1):
+                        reason="region_outside_overlap"
+    return AlignmentResult(reason=="aligned",reason,full_dx,full_dy,angle,ncc,second,overlap,n)
