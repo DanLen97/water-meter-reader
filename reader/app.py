@@ -23,6 +23,8 @@ from .vision import build_proposal
 from .recognition_diagnostic import build_recognition_diagnostic
 from .roller import DigitEngine
 from .tesseract_roller import TesseractDigitEngine
+from .wheel_phase import WheelPhaseEngine
+from .onnx_wheel_phase import OnnxWheelPhaseEngine
 from .configuration import ConfigurationConflict
 
 
@@ -135,8 +137,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                camera_timeout_seconds: float = 8,
                image_send_timeout_seconds: float = 15,
                calibration_parse_timeout_seconds: float = 2,
+               calibration_read_timeout_seconds: float = 10,
                proposal_timeout_seconds: float = 8,
                digit_engine: DigitEngine | None = None,
+               phase_engine: WheelPhaseEngine | None = None,
                recognition_timeout_seconds: float = 10) -> FastAPI:
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
@@ -153,6 +157,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     proposal_slots = asyncio.Semaphore(1)
     recognition_engine = digit_engine if digit_engine is not None else TesseractDigitEngine(
         Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata"))
+    wheel_engine = phase_engine if phase_engine is not None else OnnxWheelPhaseEngine(
+        Path("/opt/wmr-models/wheels-v2.onnx"))
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
@@ -422,7 +428,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                 await claim_image_slot(request)
 
         try:
-            async with asyncio.timeout(10):
+            async with asyncio.timeout(calibration_read_timeout_seconds):
                 body = await json_bytes(request, MAX_CALIBRATION_JSON_BYTES, on_size=reserve_large_body)
         except TimeoutError:
             raise HTTPException(408, "Configuration upload timed out") from None
@@ -492,7 +498,11 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @app.post("/api/v1/meters/{meter_id}/proposals")
     async def propose_stored(meter_id: str, request: Request):
         check_meter_id(meter_id)
-        data = await json_body(request)
+        try:
+            async with asyncio.timeout(calibration_read_timeout_seconds):
+                data = await json_body(request, 1024)
+        except TimeoutError:
+            raise HTTPException(408,"Stored proposal request timed out") from None
         if (not isinstance(data,dict) or data.keys() != {"expected_revision","reference_digest","orientation"}
                 or not isinstance(data["reference_digest"],str)
                 or not re.fullmatch(r"[a-f0-9]{64}",data["reference_digest"])):
@@ -590,7 +600,9 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                 data = await json_body(request, 512)
         except TimeoutError:
             raise HTTPException(408,"Diagnostic request timed out") from None
-        if (not isinstance(data,dict) or data.keys() != {"expected_revision","reference_digest"}
+        if (not isinstance(data,dict) or not {"expected_revision","reference_digest"} <= data.keys()
+                or data.keys() - {"expected_revision","reference_digest","engine"}
+                or data.get("engine","phase") not in ("phase","stock")
                 or type(data["expected_revision"]) is not int or data["expected_revision"] < 0
                 or not isinstance(data["reference_digest"],str)
                 or not re.fullmatch(r"[a-f0-9]{64}",data["reference_digest"])):
@@ -618,7 +630,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                 raise ConfigurationConflict("Geometry changed; reload before testing")
             worker = asyncio.create_task(asyncio.to_thread(
                 build_recognition_diagnostic,reference,config,recognition_engine,
-                max(0,recognition_timeout_seconds-2)))
+                max(0,recognition_timeout_seconds-2),wheel_engine,data.get("engine","phase")))
             def release(completed):
                 proposal_slots.release()
                 if not completed.cancelled():

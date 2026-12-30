@@ -6,9 +6,9 @@ const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const web=path.resolve(__dirname,'../../web');
 const id='11111111-1111-4111-8111-111111111111',digest='a'.repeat(64);
 const config={id,revision:7,geometry_revision:3,confirmed_geometry_revision:3,calibration_status:'confirmed',reference:{digest,width:500,height:400},digits:[{id:'d1',exponent:1},{id:'d2',exponent:0}],dials:[]};
-const reply={meter_id:id,revision:7,reference_digest:digest,regions:[
-  {id:'d1',kind:'digit',status:'candidate',reason:'settled_candidate',candidate:0,raw_candidate:0,confidence:0.91,crop_jpeg_base64:null,polarity:'dark_on_light'},
-  {id:'d2',kind:'digit',status:'uncertain',reason:'partial_or_clipped',candidate:null,raw_candidate:null,confidence:null,crop_jpeg_base64:null,polarity:'dark_on_light'}
+const reply={meter_id:id,revision:7,reference_digest:digest,engine:'stock',regions:[
+  {id:'d1',kind:'digit',status:'candidate',reason:'settled_candidate',candidate:0,raw_candidate:0,confidence:0.91,crop_jpeg_base64:null,polarity:'dark_on_light',phase:null},
+  {id:'d2',kind:'digit',status:'uncertain',reason:'partial_or_clipped',candidate:null,raw_candidate:null,confidence:null,crop_jpeg_base64:null,polarity:'dark_on_light',phase:null}
 ]};
 async function fixture(fn,width=320,options={}){
   const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_EXECUTABLE}:{})});
@@ -36,6 +36,10 @@ async function fixture(fn,width=320,options={}){
       const request=async(url,method,body)=>{const response=await fetch(url,{method,headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});if(!response.ok){const e=new Error('request failed');e.status=response.status;throw e;}return response.json();};
       document.querySelector('#test').append(recognitionDiagnostic({config,language,eligible,request,isCurrent:()=>document.querySelector('#test')!==null}));
     },{config:options.config||config,language:options.language||'en',eligible:options.eligible??true});
+    const engine=page.locator('#recognition-engine');
+    assert.equal(await engine.inputValue(),'phase');
+    if(await engine.isEnabled())await engine.selectOption('stock');
+    assert.deepEqual(calls,[],'selection never runs recognition');
     await fn(page,calls);
     assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
@@ -48,7 +52,7 @@ test('explicit diagnostic test shows leading zero candidate and uncertain roller
     await page.getByText('Candidate: 0',{exact:true}).waitFor();
     await page.getByText('Partial or clipped digit',{exact:true}).waitFor();
     assert.equal(await page.getByRole('button',{name:/save|accept|publish/i}).count(),0);
-    assert.deepEqual(calls,[{method:'POST',body:{expected_revision:7,reference_digest:digest}}]);
+    assert.deepEqual(calls,[{method:'POST',body:{expected_revision:7,reference_digest:digest,engine:'stock'}}]);
   });
 });
 
