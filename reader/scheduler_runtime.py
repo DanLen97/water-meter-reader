@@ -262,7 +262,13 @@ class AcquisitionRuntime:
 
     async def capture(self,context,index):
         prepared=self._prepared(context)
-        if index:await self.clock.sleep(prepared.policy.min_spacing_ms/1000)
+        if index:
+            # OS timers can return early (notably coarse Windows timers).
+            # Wait through the monotonic deadline plus a small resolution
+            # margin; consensus still checks actual unmodified UTC samples.
+            deadline=self.clock.now()+prepared.policy.min_spacing_ms/1000+.02
+            while (remaining:=deadline-self.clock.now())>0:
+                await self.clock.sleep(max(.01,remaining))
         # Never retain private credentials in the persisted or prepared snapshot.
         try:
             async with self.image_slots if self.image_slots is not None else nullcontext():
