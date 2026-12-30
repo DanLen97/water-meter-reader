@@ -1,6 +1,7 @@
 """Registry capacity counts runnable meters, not total stored records."""
 import unittest
 from reader.scheduler_runtime import AcquisitionRuntime
+from reader.scheduler import SchedulerLimits
 
 class StoreFixture:
     def __init__(self,total,enabled):self.total=total;self.enabled=set(enabled)
@@ -22,7 +23,7 @@ class RegistryCapacityTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(set(runtime.scheduler.status()),{"meter-0999"})
         finally:await runtime.scheduler.close()
     async def test_exact_capacity_and_legacy_overcapacity_are_deterministic(self):
-        fixture=StoreFixture(1000,range(256));runtime=AcquisitionRuntime(fixture,fixture,capture=None,recognize=None)
+        fixture=StoreFixture(1000,range(256));runtime=AcquisitionRuntime(fixture,fixture,capture=None,recognize=None,limits=SchedulerLimits(max_meters=1024))
         try:
             await runtime.refresh();self.assertEqual(len(runtime.scheduler.status()),256)
             fixture.enabled.add(256);await runtime.refresh()

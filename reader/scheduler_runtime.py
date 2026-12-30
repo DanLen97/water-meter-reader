@@ -30,6 +30,7 @@ from .roller import EngineUnavailable, RollerPolicy
 from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, GuardedLease, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
 from .vision import align_observation
 from .phase_runtime import PhaseVision
+from .store import MAX_ENABLED_METERS
 from .volume import parse_m3, MAX_VOLUME_ML
 
 
@@ -258,7 +259,7 @@ class AcquisitionRuntime:
                 if config is None or config["operation"].get("enabled") is not True:continue
                 plan=self._plan(config)
                 if not plan.eligible:continue
-                if len(plans)>=self.limits.max_meters:
+                if len(plans)>=min(self.limits.max_meters,MAX_ENABLED_METERS):
                     logging.getLogger(__name__).warning("Scheduled acquisition capacity reached; excess meters not admitted")
                     break
                 plans.append(plan)
