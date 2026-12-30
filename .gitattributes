@@ -1,0 +1,2 @@
+# The upstream model license is byte-checked in container builds.
+licenses/VisionState-wheel-reader-LICENSE -text whitespace=-blank-at-eof
