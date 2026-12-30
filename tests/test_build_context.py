@@ -39,14 +39,10 @@ PUBLIC_BUILD_FILES = {
     "reader/dials.py",
     "reader/dial_calibration.py",
     "web/recognition-diagnostic.mjs",
-    "requirements-phase.txt",
     "reader/wheel_phase.py",
     "reader/phase_carry.py",
     "reader/phase_runtime.py",
-    "reader/onnx_wheel_phase.py",
     "reader/wheel_phase_calibration.py",
-    "licenses/VisionState-wheel-reader-LICENSE",
-    "docs/wheel-phase-model.md",
 }
 
 

@@ -115,7 +115,7 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
   const outcome=node('div',undefined,'recognition-results');outcome.setAttribute('aria-live','polite');
   if(!ready)outcome.append(node('p',t('Speichere und bestätige zuerst die Geometrie.','Store and confirm geometry first.'),'muted'));
   const select=node('select');select.id='recognition-engine';
-  const phase=node('option',t('Walzenphasenmodell','Wheel phase model'));phase.value='phase';
+  const phase=node('option',t('Kein KI-Modell ausgewählt','No AI model selected'));phase.value='phase';
   const stock=node('option',t('Tesseract (Vergleich)','Tesseract (comparison)'));stock.value='stock';
   select.append(phase,stock);select.value='phase';select.disabled=!ready;
   const label=node('label',t('Erkennungsmodell','Recognition engine'));label.htmlFor=select.id;

@@ -17,6 +17,13 @@ class WheelPhaseEngine(Protocol):
         """100 observed log masses for fractional wheel positions 0.0..9.9."""
 
 
+class UnavailableWheelPhaseEngine:
+    """Default until an optical provider has been independently selected."""
+
+    def infer(self, cell: Image.Image, context: Image.Image) -> tuple[float, ...]:
+        raise PhaseEngineUnavailable("No wheel phase model selected")
+
+
 @dataclass(frozen=True)
 class PhasePolicy:
     # Candidate-only experimental threshold. Not real-meter validated.

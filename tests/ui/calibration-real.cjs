@@ -157,6 +157,7 @@ test("interrupted five-step setup keeps the demo collection unchanged and does n
   await withService(320,async({page,get,overflow,writes})=>{
     const before=(await get("/api/v1/meters")).meters;
     await action(page,"New meter").click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     await activeStep(page,"1 Image source");
     await field(page,"Meter name","Interrupted synthetic setup");
     await next(page,"2 Reference");
@@ -179,6 +180,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     const image=syntheticReference(),digest=createHash("sha256").update(image).digest("hex");
     const before=(await get("/api/v1/meters")).meters.length;
     await action(page,"New meter").click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     await field(page,"Meter name",meterName);
     await next(page,"2 Reference");
     await chooseImage(page,image);
@@ -386,6 +388,7 @@ test("stale camera source revision rejects setup atomically until explicit revie
     const sourcePath="/api/v1/sources/"+encodeURIComponent(source.id);
     assert.equal(source.revision,0);
     await action(page,"New meter").click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     const name="Synthetic source revision review";
     await field(page,"Meter name",name);
     await field(page,"Camera source",source.id);

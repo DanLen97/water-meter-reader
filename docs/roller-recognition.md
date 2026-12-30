@@ -60,8 +60,7 @@ quality+grayscale threshold90 gives 1072 correct crop candidates, 608 rejects,
 panels accepted as candidates (207 withheld). Raw gray false-resolved partials,
 dual preprocessing agreement misrecognized settled digits; agreement isn't
 independent image evidence. These small synthetic sets do not establish an
-actual meter error rate or qualification for automatic consumption. Generic
-Seeed detector and calibrated template experiments showed worse generalization.
+actual meter error rate or qualification for automatic consumption. Additional optical recognition approaches remain under independent comparison.
 
 Exact CLI core smoke with 21 fresh synthetic panels (seed531421, same
 generator as stock benchmark, not used to select threshold), fixed policy90:
@@ -133,13 +132,7 @@ before, zero after) but increased deliberately uncertain crops passing quality
 9/84→25/84. Stock OCR fixed90 had a false unknown crop after robust correction,
 and threshold95 selected with zero calibration false had zero complete
 held-out frames. This is diagnostic improvement, not safety qualification.
-Alternative official Apache-2.0 PaddlePaddle English PP-OCRv5 mobile ONNX,
-pinned revision3fafbc3b5dcf93dd72add9f48368be8a3a2cd33b, SHA256
-b5f833dfc5d0eb71da397b4efa06ebeee9b431b690a47d6af40d77d8eabc557f, 7.85MB,
-showed better synthetic candidate coverage, 1326/1680 correct crops/zero wrong
-at calibrated99.9 vs stock1048/1wrong on same heldout, 20/210 complete vs5/210;
-both low complete coverage. Not bundled or deployed. Further evidence held
-in ignored local synthetic prep. No automatic publication enabled.
+Other AI-model comparisons remain separate from this deployment. No model selection or qualification is implied.
 
 Explicit stock diagnostic uses fixed trusted installation paths for Tesseract
 (/usr/bin/tesseract, /usr/share/tesseract-ocr/5/tessdata); when absent, diagnostic
@@ -152,10 +145,9 @@ CI verifies the installed local adapter on a synthetic seven, with the
 test font outside the runtime image. No runtime model download or external
 OCR service. Target-device performance and accuracy remain unverified.
 
-The bundled phase provider is now the default explicit saved-reference
-diagnostic engine; stock Tesseract remains independently selected with
-request engine:"stock". Read the [separate pinned wheel phase model
-attribution, phase evidence and deployment contract](wheel-phase-model.md).
-No automatic stock fallback for a rejected or unavailable phase estimate:
-choose the stock diagnostic explicitly. The existing text OCR candidate
-thresholds and publication restrictions have not changed.
+The phase optical interface is retained for isolated synthetic tests and future
+model comparisons. No AI model is currently selected, shipped, downloaded or
+used in the deployed app. The default saved-reference diagnostic returns an
+explicit phase-engine-unavailable result with no candidate. Classical local
+stock OCR is only requested explicitly through `engine: "stock"` for a diagnostic;
+there is no automatic stock fallback. See the [generic wheel phase contract](wheel-phase-contract.md).

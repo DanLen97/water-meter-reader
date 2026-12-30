@@ -533,6 +533,7 @@ test("guided calibration requires a reviewed reference, exact regions and explic
   await withPage(320,"en-US",async({page,calls})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
     await page.getByRole("button",{name:"1 Image source",exact:true}).waitFor();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByLabel("Meter name").fill("Synthetic calibrated meter");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
@@ -952,6 +953,7 @@ test('configuration operation step explicitly tests saved recognition without ac
     assert.equal(await page.getByRole('button',{name:'Test recognition',exact:true}).isEnabled(),false);
     assert.deepEqual(diagnosticCalls,[]);
     await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByLabel('Meter name',{exact:true}).fill('Diagnostic test meter');
     await page.getByRole('button',{name:'Continue',exact:true}).click();
     await completeWizardGeometry(page);
@@ -1031,6 +1033,7 @@ test('manual resume confirms continuity independently, rollover is explicitly co
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
   await withPage(320,'en-US',async({page,calls,resumeCalls})=>{
     await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByRole('option',{name:'Kitchen camera',exact:true}).waitFor({state:'attached'});
     await page.getByLabel('Camera source',{exact:true}).selectOption('44444444-4444-4444-8444-444444444444');
     await page.getByText('http://192.168.10.7/snapshot.jpg',{exact:true}).waitFor();
