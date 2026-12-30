@@ -16,7 +16,7 @@ author's published license/provenance statement, not an independent audit of
 each training item. No dataset, external source/test image, model weights,
 or third-party code copied into this repository. Independent adapter and
 synthetic tests only. If distributing models, retain their separate
-Apache-2.0 license/attribution, separate from this project's MIT code.
+Apache-2.0 license/attribution, separate from this project's code.
 
 Pinned upstream revision:
 3790010fabe91a100deb6a31b2aa34fb22fa6457.
@@ -119,8 +119,8 @@ occlusion, malformed distributions, missing/modified local model, calibrated
 reference actual-context extraction. Optional exact native inference smoke
 only if explicit local model fixture directory provided:
 ```
-python -m pytest -q tests/test_wheel_phase.py tests/test_onnx_wheel_phase.py tests/test_wheel_phase_calibration.py
-WMR_WHEEL_TEST_MODEL_DIR=/local/pinned-models python -m pytest -q tests/test_onnx_wheel_phase.py
+python -m unittest discover -s tests -p '*wheel_phase*.py' -v
+WMR_WHEEL_TEST_MODEL_DIR=/local/pinned-models python -m unittest discover -s tests -p test_onnx_wheel_phase.py -v
 ```
 No unit test downloads artifacts automatically; container CI provisions verified
 model at build time. No model file checked in.
