@@ -1,0 +1,225 @@
+"""Public persistence seam tests, synthetic configuration and captures only."""
+from dataclasses import replace
+from pathlib import Path
+import tempfile
+import unittest
+
+from reader.consensus import (
+    Attempt, Frame, Policy, RegionEvidence, Status, evaluate_burst,
+)
+from reader.images import verify_jpeg
+from reader.store import Store
+from test_calibration_api import DIGITS, DIALS, OPERATION, BASE_ORIENTATION, reference
+
+METER="12345678-0000-4000-8000-000000000001"
+SOURCE="12345678-0000-4000-8000-000000000002"
+POLICY=Policy(360_000_000,3,900_000,900_000,1000,20_000,5_000,
+              24*3600*1000,1_000_000,30_000,200_000)
+JPEG=verify_jpeg(reference(240,180))
+
+class ReadingStoreTests(unittest.TestCase):
+    def setUp(self):
+        from reader.reading_store import ReadingStore,Retention
+        temp=tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.store=Store(Path(temp.name)/"db.sqlite3")
+        self.store.initialize()
+        self.store.create_source(SOURCE,"Synthetic", "http://192.168.10.2/image",None,None)
+        self.config=self.store.create_setup(METER,"Synthetic",SOURCE,0,JPEG,BASE_ORIENTATION,
+                                          DIGITS,DIALS,{**OPERATION,"max_rate_m3_per_hour":"360"})
+        # Deterministic independent baseline clock, not a real observation.
+        with self.store.connect() as db:
+            db.execute("UPDATE manual_baseline_events SET recorded_at=? WHERE meter_id=?",
+                       ("2025-01-01T00:00:00+00:00",METER))
+        self.readings=ReadingStore(self.store,Retention(history_count=2,attempt_count=3,
+                                    diagnostic_count=1,diagnostic_total_bytes=2*len(JPEG.data)+100))
+        self.readings.initialize()
+
+    def prepare(self,capacity=None):
+        config=self.store.get_configuration(METER)
+        return self.readings.prepare(METER,config["revision"],3,capacity_ml=capacity)
+
+    def evaluate(self,fence,raws,*,wrap_sides=(None,None,None),reject=False):
+        prior=fence.snapshot.confirmed
+        start=max(prior.observed_at_ms,fence.snapshot.watermark.observed_at_ms)+1000
+        frames=[]
+        for i,raw in enumerate(raws):
+            seq=fence.first_sequence+i
+            frames.append(Frame(METER,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
+                fence.capture_id(seq),seq,start+i*1000,
+                (RegionEvidence("digit-one",raw//1_000_000*1_000_000,990_000,"resolved"),
+                 RegionEvidence("dial-tenth",raw%1_000_000,990_000,"unknown" if reject else "resolved")),
+                990_000,True,wrap_sides[i]))
+        attempt=Attempt(tuple(frames),start,start+2500,True)
+        return evaluate_burst(fence.snapshot,fence.layout,attempt,POLICY),attempt.completed_at_ms
+
+    def commit(self,fence,decision,done,**kwargs):
+        return self.readings.record(fence,decision,completed_at_ms=done,lease_check=kwargs.pop("lease_check",lambda:True),**kwargs)
+
+    def test_initial_manual_baseline_not_accepted_restart_rejection_and_progression(self):
+        from reader.reading_store import ReadingStore
+        fence=self.prepare()
+        self.assertEqual(fence.snapshot.confirmed.raw_ml,2_300_000)
+        self.assertIsNone(self.readings.last_accepted(METER))
+        decision,done=self.evaluate(fence,[2_400_000,2_400_000,2_500_000])
+        self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertTrue(self.commit(fence,decision,done))
+        event=self.readings.last_accepted(METER)
+        self.assertEqual((event.raw_ml,event.total_ml),(2_500_000,2_500_000))
+        self.assertEqual(self.store.get_configuration(METER)["operation"]["baseline_m3"],"2.3")
+        self.assertFalse(self.commit(fence,decision,done)) # duplicate cannot republish
+        self.readings=ReadingStore(self.store)
+        self.readings.initialize()
+        nxt=self.prepare()
+        self.assertGreater(nxt.first_sequence,fence.last_sequence)
+        self.assertEqual(nxt.snapshot.confirmed.raw_ml,2_500_000)
+        bad,done=self.evaluate(nxt,[2_500_000]*3,reject=True)
+        self.assertEqual(bad.status,Status.REJECTED)
+        self.assertTrue(self.commit(nxt,bad,done))
+        self.assertEqual(self.readings.last_accepted(METER),event)
+        retry=self.prepare()
+        self.assertEqual(retry.snapshot.watermark,bad.watermark)
+        good,done=self.evaluate(retry,[2_500_000,2_600_000,2_600_000])
+        self.assertTrue(self.commit(retry,good,done))
+        self.assertEqual(self.readings.last_accepted(METER).total_ml,2_600_000)
+
+    def test_generation_source_aba_and_superseded_attempt_cas(self):
+        first=self.prepare()
+        decision,done=self.evaluate(first,[2_300_000]*3)
+        second=self.prepare()
+        self.assertFalse(self.commit(first,decision,done))
+        self.assertGreater(second.first_sequence,first.last_sequence)
+        new,done=self.evaluate(second,[2_300_000]*3)
+        self.store.update_source(SOURCE,{"name":"Renamed"})
+        self.assertFalse(self.commit(second,new,done))
+        self.assertIsNone(self.readings.last_accepted(METER))
+        third=self.prepare()
+        d,done=self.evaluate(third,[2_300_000]*3)
+        self.assertFalse(self.commit(third,d,done,lease_check=lambda:False))
+        self.assertIsNone(self.readings.last_accepted(METER))
+
+    def test_atomic_rollback_and_unique_attempt_consumption(self):
+        fence=self.prepare()
+        decision,done=self.evaluate(fence,[2_400_000]*3)
+        with self.store.connect() as db:
+            db.execute("""CREATE TRIGGER broken_history BEFORE INSERT ON accepted_history
+                         BEGIN SELECT RAISE(ABORT,'synthetic failure'); END""")
+        import sqlite3
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.commit(fence,decision,done)
+        self.assertIsNone(self.readings.last_accepted(METER))
+        self.assertEqual(self.readings.history(METER),[])
+        with self.store.connect() as db:
+            db.execute("DROP TRIGGER broken_history")
+        self.assertTrue(self.commit(fence,decision,done))
+        self.assertEqual(len(self.readings.history(METER)),1)
+        self.assertFalse(self.commit(fence,decision,done))
+
+    def test_explicit_replacement_preserves_cumulative_and_old_accepted(self):
+        from reader.reading_store import ReadingConflict
+        first=self.prepare()
+        d,done=self.evaluate(first,[2_400_000]*3)
+        self.assertTrue(self.commit(first,d,done))
+        accepted=self.readings.last_accepted(METER)
+        conf=self.store.get_configuration(METER)
+        updated=self.store.patch_configuration(METER,conf["revision"],"operation",
+              {"operation":{**OPERATION,"max_rate_m3_per_hour":"360","baseline_m3":"0.1"},"confirm_baseline":True},None)
+        with self.assertRaises(ReadingConflict):
+            self.prepare()
+        with self.store.connect() as db:
+            manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",(METER,)).fetchone()[0]
+        self.readings.confirm_resume(METER,updated["revision"],JPEG.digest,manual,accepted.observation_id)
+        self.assertEqual(self.readings.last_accepted(METER),accepted)
+        nxt=self.prepare()
+        self.assertEqual((nxt.snapshot.confirmed.raw_ml,nxt.snapshot.confirmed.total_ml),(100_000,2_400_000))
+        d,done=self.evaluate(nxt,[200_000]*3)
+        self.assertTrue(self.commit(nxt,d,done))
+        self.assertEqual(self.readings.last_accepted(METER).total_ml,2_500_000)
+        self.assertEqual(len(self.readings.history(METER)),2)
+
+    def test_rollover_requires_explicit_layout_capacity(self):
+        conf=self.store.get_configuration(METER)
+        self.store.patch_configuration(METER,conf["revision"],"operation",
+          {"operation":{**OPERATION,"max_rate_m3_per_hour":"360","baseline_m3":"9.8"},"confirm_baseline":True},None)
+        with self.store.connect() as db:
+            db.execute("UPDATE manual_baseline_events SET recorded_at=? WHERE meter_id=?",
+                       ("2025-01-01T00:00:00+00:00",METER))
+        fence=self.prepare()
+        bad,done=self.evaluate(fence,[9_900_000,0,100_000],wrap_sides=("before","after",None))
+        self.assertEqual(bad.status,Status.REJECTED)
+        self.assertTrue(self.commit(fence,bad,done))
+        self.assertIsNone(self.readings.last_accepted(METER))
+        fence=self.prepare(capacity=10_000_000)
+        good,done=self.evaluate(fence,[9_900_000,0,100_000],wrap_sides=("before","after",None))
+        self.assertEqual(good.status,Status.ACCEPTED,good)
+        self.assertTrue(self.commit(fence,good,done))
+        event=self.readings.last_accepted(METER)
+        self.assertEqual((event.raw_ml,event.total_ml),(100_000,10_100_000))
+
+    def test_forged_decision_fields_are_never_committed(self):
+        fence=self.prepare()
+        d,done=self.evaluate(fence,[2_400_000]*3)
+        from reader.consensus import Watermark
+        for bad in (replace(d,accepted=replace(d.accepted,total_ml=9_000_000)),
+                    replace(d,accepted=replace(d.accepted,capture_id="other")),
+                    replace(d,watermark=Watermark(fence.last_sequence+1,d.watermark.observed_at_ms)),
+                    replace(d,status=Status.REJECTED)):
+            with self.assertRaises(ValueError):
+                self.commit(fence,bad,done)
+            self.assertEqual(self.readings.history(METER),[])
+            self.assertEqual(self.readings.attempts(METER),[])
+        # Cancellation occurring after database writes but before commit rolls
+        # back history, state and watermark as one unit.
+        checks=iter((True,False))
+        self.assertFalse(self.commit(fence,d,done,lease_check=lambda:next(checks)))
+        self.assertIsNone(self.readings.last_accepted(METER))
+        self.assertEqual(self.readings.attempts(METER),[])
+        self.assertTrue(self.commit(fence,d,done))
+
+    def test_provisional_consumes_watermark_without_accepted_history(self):
+        fence=self.prepare()
+        prior=fence.snapshot.confirmed
+        start=prior.observed_at_ms+24*3600*1000
+        frames=tuple(Frame(METER,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
+              fence.capture_id(fence.first_sequence+i),fence.first_sequence+i,start+i*1000,
+              (RegionEvidence("digit-one",3_000_000,990_000,"resolved"),
+               RegionEvidence("dial-tenth",300_000,990_000,"resolved")),990_000,True) for i in range(3))
+        attempt=Attempt(frames,start,start+2500,True)
+        d=evaluate_burst(fence.snapshot,fence.layout,attempt,POLICY)
+        self.assertEqual(d.status,Status.CORROBORATION_REQUIRED)
+        self.assertTrue(self.commit(fence,d,attempt.completed_at_ms))
+        self.assertIsNone(self.readings.last_accepted(METER))
+        self.assertEqual(self.readings.attempts(METER)[0].status,"provisional")
+        nxt=self.prepare()
+        self.assertEqual(nxt.snapshot.confirmed,prior)
+        self.assertEqual(nxt.snapshot.watermark,d.watermark)
+        self.assertGreater(nxt.first_sequence,fence.last_sequence)
+
+    def test_failed_attempt_does_not_consume_unobserved_capture_reservation(self):
+        fence=self.prepare()
+        done=fence.snapshot.confirmed.observed_at_ms+10000
+        self.assertTrue(self.commit(fence,None,done,failed_reason="camera_timeout"))
+        latest=self.readings.attempts(METER)[0]
+        self.assertEqual((latest.status,latest.reason,latest.consecutive_failures),("failed","camera_timeout",1))
+        nxt=self.prepare()
+        self.assertEqual(nxt.snapshot.watermark,fence.snapshot.watermark)
+        self.assertGreater(nxt.first_sequence,fence.last_sequence)
+        self.assertIsNone(self.readings.last_accepted(METER))
+
+    def test_retention_diagnostics_never_evict_last_accepted(self):
+        from reader.reading_store import DiagnosticPair
+        for i in range(5):
+            fence=self.prepare()
+            d,done=self.evaluate(fence,[2_300_000]*3)
+            self.assertTrue(self.commit(fence,d,done,diagnostic=DiagnosticPair(JPEG,JPEG)))
+        self.assertEqual(len(self.readings.history(METER)),2)
+        attempts=self.readings.attempts(METER)
+        self.assertEqual(len(attempts),3)
+        self.assertEqual(sum(a.has_diagnostic for a in attempts),1)
+        event=self.readings.last_accepted(METER)
+        self.assertEqual(event.observation_id,attempts[0].observation_id)
+        self.assertIsNotNone(self.readings.diagnostic(METER,event.observation_id))
+        self.assertIsNone(self.readings.diagnostic(METER,attempts[-1].observation_id))
+
+if __name__=="__main__":
+    unittest.main()
