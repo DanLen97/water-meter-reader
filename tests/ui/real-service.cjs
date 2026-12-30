@@ -44,6 +44,15 @@ test("real app serves the private demo workspace and persists browser-created co
   let service,browser;
   try{
     service=await startService(database);
+    // Direct API clients must not be able to persist a name that breaks the
+    // browser's canonical record validation for the entire meter list.
+    const unicodeResponse=await fetch(service.origin+"/api/v1/meters",{
+      method:"POST",headers:{"Content-Type":"application/json"},
+      body:JSON.stringify({name:"\ufeff\u2003Kitchen\u00a0\ufeff",baseline_m3:null})
+    });
+    assert.equal(unicodeResponse.status,201);
+    const unicodeMeter=await unicodeResponse.json();
+    assert.equal(unicodeMeter.name,"Kitchen");
     browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_EXECUTABLE}:{})});
     const page=await browser.newPage({viewport:{width:320,height:900},locale:"en-US",colorScheme:"dark"});
     page.setDefaultTimeout(5000);
@@ -62,6 +71,9 @@ test("real app serves the private demo workspace and persists browser-created co
     await page.getByText("12.345678 m³",{exact:true}).waitFor();
     await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
     assert.equal(await page.locator("html").getAttribute("data-theme"),"dark");
+    await page.getByLabel("Select water meter").selectOption(unicodeMeter.id);
+    await page.getByRole("heading",{name:"Kitchen",exact:true}).waitFor();
+    await page.getByText("Not set",{exact:true}).waitFor();
     await page.getByRole("button",{name:"New meter",exact:true}).click();
     await page.getByLabel("Meter name").fill("Synthetic browser meter");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
