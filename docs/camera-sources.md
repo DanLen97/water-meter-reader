@@ -36,8 +36,10 @@ Two concurrent image operations per single service process are allowed,
 including image response transmission to slow clients; additional image
 requests receive a busy response rather than queueing indefinitely. Slots
 are released when ASGI transmission completes, is cancelled, or exceeds
-a fifteen-second response-send deadline. An interrupted transmission does
-not become a valid reference or reading.
+a fifteen-second response-send deadline. An interrupted input is not a
+valid reference or reading. If a valid reference upload committed before
+its response was interrupted, the client must reload the stored reference
+before another upload; a missing response does not imply rollback.
 JPEGs are limited to 5 MiB, 4096 pixels per dimension, and 4,000,000 pixels
 total. Structure and complete decode are validated before serving/storing;
 malformed, incomplete, oversized, unexpected MIME or unsuccessful camera
