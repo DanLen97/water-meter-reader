@@ -18,7 +18,7 @@ class ReadingApiTests(unittest.TestCase):
         self.db=Path(temp.name)/"test.sqlite3"
 
     def test_v5_migration_disabled_by_default_and_no_accepted_measurement(self):
-        with TestClient(create_app(self.db),base_url="http://localhost") as client:
+        with TestClient(create_app(self.db,start_scheduler=False),base_url="http://localhost") as client:
             meter=client.get("/api/v1/meters").json()["meters"][0]
             path="/api/v1/meters/"+meter["id"]
             self.assertEqual(client.get(path+"/reading").json(),{
@@ -43,11 +43,11 @@ class ReadingApiTests(unittest.TestCase):
                 del state["operation"]["rollover_capacity_m3"]
                 db.execute("UPDATE meter_configuration SET document=? WHERE meter_id=?",(json.dumps(state),key))
             db.execute("PRAGMA user_version=4")
-        with TestClient(create_app(self.db),base_url="http://localhost") as client:
+        with TestClient(create_app(self.db,start_scheduler=False),base_url="http://localhost") as client:
             self.assertEqual(client.get(path+"/reading").json()["last_accepted"],None)
 
     def test_enable_and_rollover_require_explicit_valid_persisted_configuration(self):
-        with TestClient(create_app(self.db),base_url="http://localhost") as client:
+        with TestClient(create_app(self.db,start_scheduler=False),base_url="http://localhost") as client:
             source=client.post("/api/v1/sources",json={"name":"Synthetic","url":"http://192.168.10.2/image"}).json()
             setup=setup_body(source_id=source["id"],source_revision=source["revision"])
             response=client.post("/api/v1/meters/setup",json=setup)
@@ -88,7 +88,7 @@ class ReadingApiTests(unittest.TestCase):
         self.assertTrue(fixture.commit(fence,d,done))
         from test_reading_store import METER,SOURCE
         path="/api/v1/meters/"+METER
-        with TestClient(create_app(fixture.store.path),base_url="http://localhost") as client:
+        with TestClient(create_app(fixture.store.path,start_scheduler=False),base_url="http://localhost") as client:
             conf=client.get(path+"/configuration").json()
             old=client.get(path+"/reading").json()
             ordinary=client.patch(path+"/configuration",json={"expected_revision":conf["revision"],"step":"operation",
@@ -131,7 +131,7 @@ class ReadingApiTests(unittest.TestCase):
         from test_reading_store import JPEG,METER
         self.assertTrue(fixture.commit(fence,d,done,diagnostic=DiagnosticPair(JPEG,JPEG)))
         path="/api/v1/meters/"+METER
-        with TestClient(create_app(fixture.store.path),base_url="http://localhost") as client:
+        with TestClient(create_app(fixture.store.path,start_scheduler=False),base_url="http://localhost") as client:
             overview=client.get(path+"/reading").json()
             self.assertEqual(overview["last_accepted"]["raw_m3"],"2.4")
             self.assertEqual(overview["last_accepted"]["total_m3"],"2.4")

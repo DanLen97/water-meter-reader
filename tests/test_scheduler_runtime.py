@@ -35,7 +35,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.store.create_source(SOURCE,"Synthetic source","http://192.168.10.2/image",None,None)
         self.config=self.store.create_setup(METER,"Synthetic meter",SOURCE,0,JPEG,BASE_ORIENTATION,DIGITS,DIALS,{**OPERATION,"max_rate_m3_per_hour":"360"})
         self.readings=ReadingStore(self.store);self.readings.initialize()
-        self.clock=VirtualUtcClock();self.enabled=False;self.calls=0
+        self.clock=VirtualUtcClock();self.calls=0
         self.reject=False;self.fail=False;self.duplicate=False;self.allowed_sources={SOURCE}
     def runtime(self):
         async def capture(source):
@@ -53,12 +53,17 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             return FrameEvidence((RegionEvidence("digit-one",2_000_000,confidence,"resolved"),
               RegionEvidence("dial-tenth",400_000,confidence,"unknown" if self.reject else "resolved")),990_000,True)
         return AcquisitionRuntime(self.store,self.readings,capture=capture,recognize=recognize,
-            clock=self.clock,sample=self.clock.sample,enabled=lambda config:self.enabled)
+            clock=self.clock,sample=self.clock.sample)
+    def enable(self,meter_id=METER):
+        config=self.store.get_configuration(meter_id)
+        op={**OPERATION,"max_rate_m3_per_hour":"360","enabled":True}
+        return self.store.patch_configuration(meter_id,config["revision"],"operation",{"operation":op,"confirm_baseline":False})
+
     async def once(self,runtime):
         await runtime.refresh();runtime.scheduler.dispatch_due();await runtime.scheduler.wait_idle()
     async def test_disabled_then_enabled_acceptance_restart_and_no_measurement_on_reject(self):
         runtime=self.runtime();await self.once(runtime);self.assertEqual(self.calls,0);self.assertIsNone(self.readings.last_accepted(METER))
-        self.enabled=True;await self.once(runtime)
+        self.enable();await self.once(runtime)
         event=self.readings.last_accepted(METER);self.assertIsNotNone(event);self.assertEqual(event.total_ml,2_400_000)
         self.assertEqual(self.calls,3);self.assertEqual(len(self.readings.history(METER)),1)
         await runtime.scheduler.close();runtime=self.runtime();self.reject=True;self.clock.advance(300)
@@ -68,7 +73,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await runtime.scheduler.close()
 
     async def test_duplicate_jpeg_and_unverified_utc_never_accept_and_recover(self):
-        self.enabled=True; self.duplicate=True; runtime=self.runtime()
+        self.enable(); self.duplicate=True; runtime=self.runtime()
         await self.once(runtime)
         self.assertIsNone(self.readings.last_accepted(METER))
         self.assertEqual(self.readings.attempts(METER)[0].reason,"replayed_capture")
@@ -83,7 +88,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await runtime.scheduler.close()
 
     async def test_failed_transport_bounded_retry_and_resume_normal_cadence(self):
-        self.enabled=True; self.fail=True; runtime=self.runtime()
+        self.enable(); self.fail=True; runtime=self.runtime()
         await self.once(runtime)
         self.assertEqual(self.calls,1)
         self.assertEqual(self.readings.attempts(METER)[0].reason,"capture_error")
@@ -97,7 +102,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await runtime.scheduler.close()
 
     async def test_source_revision_changes_midburst_fence_prevents_later_capture_and_acceptance(self):
-        self.enabled=True; runtime=self.runtime(); original=runtime.capture_adapter
+        self.enable(); runtime=self.runtime(); original=runtime.capture_adapter
         async def change(source):
             value=await original(source)
             if self.calls==1:self.store.update_source(SOURCE,{"name":"Edited synthetic source"})
@@ -114,7 +119,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         other_source="12345678-1000-4000-8000-000000000004"
         self.store.create_source(other_source,"Other synthetic source","http://192.168.10.3/image",None,None)
         self.store.create_setup(other_meter,"Other synthetic meter",other_source,0,JPEG,BASE_ORIENTATION,DIGITS,DIALS,{**OPERATION,"max_rate_m3_per_hour":"360"})
-        self.allowed_sources.add(other_source); self.enabled=True; runtime=self.runtime(); original=runtime.capture_adapter
+        self.allowed_sources.add(other_source); self.enable(); self.enable(other_meter); runtime=self.runtime(); original=runtime.capture_adapter
         async def broken_first(source):
             if source["id"]==SOURCE:raise RuntimeError("isolated synthetic camera failure")
             return await original(source)
@@ -129,7 +134,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         from reader.roller import DigitReading
         class Engine:
             def recognize(self,image):return DigitReading("4",99)
-        self.enabled=True;runtime=self.runtime();runtime.recognize=LocalVision(Engine())
+        self.enable();runtime=self.runtime();runtime.recognize=LocalVision(Engine())
         await self.once(runtime)
         self.assertIsNone(self.readings.last_accepted(METER))
         attempts=self.readings.attempts(METER)
@@ -144,7 +149,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         await runtime.scheduler.close()
 
     async def test_partial_capture_failure_keeps_bounded_local_diagnostic_pair(self):
-        self.enabled=True;runtime=self.runtime();original=runtime.capture_adapter
+        self.enable();runtime=self.runtime();original=runtime.capture_adapter
         async def fail_second(source):
             if self.calls==1:raise RuntimeError("synthetic unavailable second snapshot")
             return await original(source)

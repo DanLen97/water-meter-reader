@@ -13,7 +13,7 @@ import json
 import math
 import time
 from dataclasses import dataclass
-from typing import Callable
+from contextlib import nullcontext
 
 from PIL import Image, ImageDraw, ImageOps
 
@@ -185,23 +185,25 @@ def _clock_continuous(samples):
 
 class AcquisitionRuntime:
     def __init__(self,store,readings:ReadingStore,*,capture,recognize,clock:Clock|None=None,sample=system_sample,
-                 enabled:Callable[[dict],bool]|None=None,limits:SchedulerLimits|None=None):
+                 image_slots:asyncio.Semaphore|None=None,vision_slots:asyncio.Semaphore|None=None,
+                 limits:SchedulerLimits|None=None):
         self.store,self.readings,self.capture_adapter,self.recognize=store,readings,capture,recognize
         self.clock=clock or MonotonicClock();self.sample=sample
-        # Optional injected test policy does not bypass the ReadingStore CAS.
-        self.enabled=enabled or (lambda config:config["operation"].get("enabled") is True)
+        self.image_slots=image_slots;self.vision_slots=vision_slots
+        self.refresh_lock=asyncio.Lock()
         self.limits=limits or SchedulerLimits()
         self.scheduler=Scheduler(prepare=self.prepare,capture=self.capture,evaluate=self.evaluate,record=self.record,
                                  clock=self.clock,limits=self.limits)
 
     def _plan(self,config):
+        overview=self.readings.overview(config["id"])
         op=config["operation"]
         return MeterPlan(config["id"],config["revision"],op["interval_seconds"],op["frames_per_attempt"],op["retry_count"],
-                         enabled=self.enabled(config) is True,calibrated=config["calibration_status"]=="confirmed" and
+                         enabled=op.get("enabled") is True,calibrated=config["calibration_status"]=="confirmed" and
                          config["confirmed_geometry_revision"]==config["geometry_revision"] and config["reference"] is not None,
                          baseline_confirmed=op["baseline_confirmed"] is True,
                          capture_allowed=config["source_id"] is not None and type(config["source_revision"]) is int and
-                         op["max_rate_m3_per_hour"] is not None and not config.get("resume_required",False))
+                         op["max_rate_m3_per_hour"] is not None and overview is not None and overview.get("resume_required") is False)
 
     async def refresh(self):
         """Re-read persisted plans, replace the bounded scheduler registry."""
@@ -213,20 +215,22 @@ class AcquisitionRuntime:
                 config=self.store.get_configuration(meter["id"])
                 if config is not None:plans.append(self._plan(config))
             return plans
-        try:
-            self.scheduler.configure(await _blocking(load))
-        except Exception:
-            # Never keep a stale eligible registry when refreshing fails.
-            self.scheduler.configure(())
-            raise
+        async with self.refresh_lock:
+            try:
+                self.scheduler.configure(await _blocking(load))
+            except Exception:
+                # Never keep a stale eligible registry when refreshing fails.
+                self.scheduler.configure(())
+                raise
 
-    def _check(self,prepared):
+    def _check(self,prepared,*,read_source=True):
         fence=prepared.fence;config=self.store.get_configuration(fence.snapshot.meter_id)
         if (config is None or not self._plan(config).eligible or config["revision"]!=fence.generation
                 or config["source_revision"]!=fence.source_revision or config["geometry_revision"]!=fence.geometry_revision
                 or config["reference"]["digest"]!=fence.reference_digest or
                 config["source_id"]!=prepared.config["source_id"]):
             raise AttemptFailure("snapshot_stale",retryable=False)
+        if not read_source:return None
         source=self.store.private_source(config["source_id"])
         if source is None or source["revision"]!=fence.source_revision:
             raise AttemptFailure("snapshot_stale",retryable=False)
@@ -260,13 +264,15 @@ class AcquisitionRuntime:
         prepared=self._prepared(context)
         if index:await self.clock.sleep(prepared.policy.min_spacing_ms/1000)
         # Never retain private credentials in the persisted or prepared snapshot.
-        source=await _blocking(self._check,prepared)
         try:
-            received=await self.capture_adapter(source)
-            sample=self.sample()
-            if not isinstance(received,VerifiedJpeg):raise AttemptFailure("image_invalid")
-            verified=await _blocking(verify_jpeg,received.data)
-            if verified!=received:raise AttemptFailure("image_invalid")
+            async with self.image_slots if self.image_slots is not None else nullcontext():
+                # Revalidate after waiting for a shared transport slot.
+                source=await _blocking(self._check,prepared)
+                received=await self.capture_adapter(source)
+                sample=self.sample()
+                if not isinstance(received,VerifiedJpeg):raise AttemptFailure("image_invalid")
+                verified=await _blocking(verify_jpeg,received.data)
+                if verified!=received:raise AttemptFailure("image_invalid")
         except (CameraError,ImageError) as error:
             code=error.code if isinstance(error.code,str) and error.code.isascii() and error.code.replace('_','').isalnum() and len(error.code)<=64 else "capture_error"
             raise AttemptFailure(code) from None
@@ -277,7 +283,7 @@ class AcquisitionRuntime:
         prepared=self._prepared(context);fence=prepared.fence;config=prepared.config
         observations=tuple(f.payload for f in frames)
         def process():
-            self._check(prepared)
+            self._check(prepared,read_source=False)
             deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
             snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
             if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
@@ -293,7 +299,9 @@ class AcquisitionRuntime:
                 if evidence.overlay is not None:diagnostic=DiagnosticPair(observation.image,evidence.overlay)
             if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
             return tuple(converted),diagnostic
-        converted,diagnostic=await _blocking(process)
+        async with self.vision_slots if self.vision_slots is not None else nullcontext():
+            async with self.image_slots if self.image_slots is not None else nullcontext():
+                converted,diagnostic=await _blocking(process)
         completed=self.sample()
         if len({o.image.digest for o in observations})!=len(observations):
             # Identical bytes might be a camera cache. Do not count as separate
@@ -319,10 +327,12 @@ class AcquisitionRuntime:
             if outcome.frames:
                 latest=outcome.frames[-1].payload
                 if isinstance(latest,_Observation):
-                    overlay=await _blocking(_diagnostic_overlay,latest.image,None,prepared.config,failed)
+                    async with self.image_slots if self.image_slots is not None else nullcontext():
+                        overlay=await _blocking(_diagnostic_overlay,latest.image,None,prepared.config,failed)
                     diagnostic=DiagnosticPair(latest.image,overlay)
         # A backwards wall clock cannot be stored as a new verified timestamp.
         prior=prepared.fence.snapshot
         if completed.utc_ms<max(prior.confirmed.observed_at_ms,prior.watermark.observed_at_ms):return False
-        return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
-                               failed_reason=failed,lease_check=lease_check,diagnostic=diagnostic)
+        async with self.image_slots if diagnostic is not None and self.image_slots is not None else nullcontext():
+            return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
+                                   failed_reason=failed,lease_check=lease_check,diagnostic=diagnostic)
