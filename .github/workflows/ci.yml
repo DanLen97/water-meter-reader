@@ -18,6 +18,27 @@ jobs:
           cache-dependency-path: requirements-dev.txt
       - run: python -m pip install -r requirements-dev.txt
       - run: python -m unittest discover -s tests -v
+      - name: Verify the Docker context excludes private files
+        run: |
+          context_dir=$(mktemp -d)
+          output_dir=$(mktemp -d)
+          cp .dockerignore "$context_dir/"
+          sed -n 's/^!//p' .dockerignore | LC_ALL=C sort > "$context_dir.expected"
+          while IFS= read -r path; do
+            mkdir -p "$context_dir/$(dirname "$path")"
+            printf 'synthetic public build file\n' > "$context_dir/$path"
+          done < "$context_dir.expected"
+          for path in AGENTS.md .env .git/config prototype/index.html secrets/mqtt.txt \
+            uploads/image.jpg captures/image.jpg cache/image.png data/reader.sqlite3 \
+            reader/.env reader/__pycache__/store.pyc reader/private.py reader/nested/app.py \
+            web/camera.jpg web/private/index.html web/.secret web/app.js.bak; do
+            mkdir -p "$context_dir/$(dirname "$path")"
+            printf 'synthetic private canary\n' > "$context_dir/$path"
+          done
+          printf 'FROM scratch\nCOPY . /\n' | docker buildx build --file - \
+            --output "type=local,dest=$output_dir" "$context_dir"
+          find "$output_dir" -type f -printf '%P\n' | LC_ALL=C sort > "$context_dir.actual"
+          diff -u "$context_dir.expected" "$context_dir.actual"
       - name: Build and start the container
         run: docker compose up --build --wait --wait-timeout 120
       - name: Verify the served workspace and demo API
