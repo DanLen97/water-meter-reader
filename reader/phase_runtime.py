@@ -11,6 +11,7 @@ from dataclasses import dataclass, field, replace
 import io
 import math
 import re
+from threading import RLock
 import time
 from typing import Callable
 
@@ -209,6 +210,18 @@ def _quality(value):
     return value if type(value) is int and 0<=value<=1_000_000 else None
 
 
+class _PhaseLease:
+    """Callable qualification lease with a synchronous durable-commit guard."""
+    def __init__(self,lock,check):
+        self._lock,self._check=lock,check
+
+    def __call__(self):
+        with self._lock:
+            return self._check()
+
+    def guard(self):
+        return self._lock
+
 class PhaseVision:
     """Two-stage per-frame optical evidence then complete-burst carry resolver.
 
@@ -216,27 +229,40 @@ class PhaseVision:
     a matching PhaseQualification; no HTTP/config field turns this on.
     """
     def __init__(self,engine:WheelPhaseEngine,qualification:PhaseQualification|None=None):
+        self._commit_lock=RLock()
         self._engine,self._qualification=engine,qualification
         self._epoch=0
         self._owner=object()
 
     @property
     def engine(self):
-        return self._engine
+        with self._commit_lock:
+            return self._engine
 
     @engine.setter
     def engine(self,value):
-        self._engine=value
-        self._epoch+=1
+        with self._commit_lock:
+            self._engine=value
+            self._epoch+=1
 
     @property
     def qualification(self):
-        return self._qualification
+        with self._commit_lock:
+            return self._qualification
 
     @qualification.setter
     def qualification(self,value):
-        self._qualification=value
-        self._epoch+=1
+        with self._commit_lock:
+            self._qualification=value
+            self._epoch+=1
+
+    def _qualification_snapshot(self):
+        with self._commit_lock:
+            return self._qualification,self._engine,self._epoch
+
+    def _qualification_matches(self,qualification,engine,epoch):
+        with self._commit_lock:
+            return self._qualification is qualification and self._engine is engine and self._epoch==epoch
 
     @staticmethod
     def _qualified(fence,q,engine):
@@ -275,7 +301,7 @@ class PhaseVision:
             raise PhaseAdapterConflict("Observation identity changed")
         alignment,aligned,plan=align_phase_observation(reference,observation,config)
         _deadline(deadline)
-        qualification,phase_engine,epoch=self.qualification,self.engine,self._epoch
+        qualification,phase_engine,epoch=self._qualification_snapshot()
         qualified=self._qualified(fence,qualification,phase_engine)
         score=_quality(qualification.alignment_score(alignment)) if qualified and alignment.accepted else None
         wheels=[]
@@ -302,7 +328,7 @@ class PhaseVision:
                                           "resolved" if known and quality is not None else "unknown"))
         # Never combine evidence scored under two qualification objects or
         # two engine instances during the same expensive observation.
-        qualified=qualified and self.qualification is qualification and self.engine is phase_engine and self._epoch==epoch
+        qualified=qualified and self._qualification_matches(qualification,phase_engine,epoch)
         if not qualified:
             score=None
             settled=[replace(item,confidence_ppm=None,status="unknown") for item in settled]
@@ -321,7 +347,7 @@ class PhaseVision:
         existing durable record transaction. The closure holds no images or
         observed frames. Rejected diagnostics need only the ordinary lease.
         """
-        qualification,engine,epoch=self.qualification,self.engine,self._epoch
+        qualification,engine,epoch=self._qualification_snapshot()
         valid=(self._qualified(fence,qualification,engine)
                and isinstance(observed,tuple)
                and len(observed)==fence.last_sequence-fence.first_sequence+1
@@ -333,8 +359,7 @@ class PhaseVision:
                        and o.frame.capture_sequence==fence.first_sequence+i
                        and o.frame.capture_id==fence.capture_id(fence.first_sequence+i)
                        for i,o in enumerate(observed)))
-        return lambda: (valid and self.qualification is qualification and self.engine is engine
-                        and self._epoch==epoch)
+        return _PhaseLease(self._commit_lock,lambda: valid and self._qualification_matches(qualification,engine,epoch))
 
     def resolve(self,fence:AttemptFence,observed:tuple[PhaseObservedFrame,...],policy:Policy,
                 *,started_at_ms:int,completed_at_ms:int,clock_verified:bool,
@@ -359,7 +384,7 @@ class PhaseVision:
         # Re-evaluate the exact qualification at the burst boundary. Even
         # a frame produced under an earlier qualification is not acceptable
         # if that qualification has since changed or disappeared.
-        qualification,phase_engine,epoch=self.qualification,self.engine,self._epoch
+        qualification,phase_engine,epoch=self._qualification_snapshot()
         qualified=self._qualified(fence,qualification,phase_engine) and all(o._qualification is qualification and o._epoch==epoch for o in observed)
         if not qualified:
             frames=tuple(replace(o.frame,alignment_ppm=None) for o in observed)
@@ -367,7 +392,7 @@ class PhaseVision:
             frames=tuple(o.frame for o in observed)
         result=resolve_phase_burst(fence.snapshot,fence.layout,
                    PhaseAttempt(frames,started_at_ms,completed_at_ms,clock_verified),policy,provisional)
-        if qualified and (self.qualification is not qualification or self.engine is not phase_engine or self._epoch!=epoch):
+        if qualified and not self._qualification_matches(qualification,phase_engine,epoch):
             # A revocation racing burst resolution also fails closed; the
             # caller must re-evaluate under an entirely fresh qualification.
             return reject(Reason.CARRY)

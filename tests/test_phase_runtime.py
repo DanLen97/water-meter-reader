@@ -209,6 +209,49 @@ class PhaseRuntimeTests(unittest.TestCase):
                                              lease_check=lease))
         self.assertIsNone(self.readings.last_accepted(METER))
 
+    def test_phase_revocation_serializes_with_actual_sqlite_commit(self):
+        import threading
+        from contextlib import contextmanager
+        vision=self.vision()
+        result,observed,done=self.evaluate(vision)
+        self.assertEqual(result.decision.status,Status.ACCEPTED)
+        lease=vision.qualification_lease(self.fence,observed)
+        self.assertTrue(lease())
+        entered=threading.Event()
+        attempted=threading.Event()
+        revoked=threading.Event()
+        ordering=[]
+        def revoke():
+            if not entered.wait(3):
+                return
+            attempted.set()
+            vision.qualification=None
+            revoked.set()
+        worker=threading.Thread(target=revoke,daemon=True)
+        worker.start()
+        connection=self.store.connect
+        @contextmanager
+        def traced():
+            with connection() as db:
+                def trace(statement):
+                    if statement.strip().upper()=="COMMIT":
+                        entered.set()
+                        ordering.append(attempted.wait(2))
+                        ordering.append(revoked.wait(.10))
+                db.set_trace_callback(trace)
+                yield db
+        try:
+            with patch.object(self.store,"connect",traced):
+                self.assertTrue(self.readings.record(self.fence,result.decision,completed_at_ms=done,
+                                                    lease_check=lease))
+        finally:
+            entered.set()
+            worker.join(3)
+        self.assertEqual(ordering,[True,False])
+        self.assertTrue(revoked.is_set())
+        self.assertFalse(lease())
+        self.assertEqual(self.readings.last_accepted(METER).total_ml,1_100_000)
+
     def test_unconfirmed_or_stale_fence_and_expired_deadline_fail_closed(self):
         from reader.phase_runtime import PhaseAdapterConflict
         import time

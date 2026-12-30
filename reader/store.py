@@ -14,6 +14,7 @@ from .configuration import (default_state, encode_state, load_state, insert_stat
                             require_revision, ConfigurationConflict, baseline_issue, invalidate_baseline, source_revision)
 
 SEED_ID = "00000000-0000-4000-8000-000000000001"
+MAX_ENABLED_METERS = 256
 
 
 def record(row: sqlite3.Row) -> dict:
@@ -328,6 +329,15 @@ class Store:
                 digest=excluded.digest,width=excluded.width,height=excluded.height
         """, (meter_id, image.data, image.digest, image.width, image.height))
 
+    @staticmethod
+    def _check_enable_capacity(db):
+        # Called inside the same BEGIN IMMEDIATE as the enable mutation.
+        # Disabled/demo meters do not consume a scheduler slot; preserve
+        # any pre-existing enabled state if legacy data exceeds the limit.
+        count=db.execute("SELECT COUNT(*) FROM meter_configuration WHERE json_type(document,'$.operation.enabled')='true'").fetchone()[0]
+        if count>=MAX_ENABLED_METERS:
+            raise ConfigurationConflict("Maximum 256 enabled meters; disable one before enabling another")
+
     def create_setup(self, meter_id, name, source_id, selected_revision, image, orientation, digits, dials, operation):
         orientation = validate_orientation(orientation)
         frame = orientation_frame({"width":image.width,"height":image.height}, orientation)
@@ -354,6 +364,8 @@ class Store:
             if db.execute("SELECT COUNT(*) FROM meters").fetchone()[0] >= 1000:
                 raise OverflowError("Demo meter limit reached")
             self.check_source_revision(db, source_id, selected_revision)
+            if operation["enabled"]:
+                self._check_enable_capacity(db)
             db.execute("INSERT INTO meters (id,name,baseline_ml,source_id) VALUES (?,?,?,?)",
                        (meter_id, name, baseline, source_id))
             self._write_reference(db, meter_id, image)
@@ -372,6 +384,7 @@ class Store:
             require_revision(state, expected_revision)
             reference = reference_meta(db, meter_id)
             before = encode_state(state)
+            was_enabled=state["operation"].get("enabled") is True
             name, source_id, baseline = meter["name"], meter["source_id"], meter["baseline_ml"]
             old_issue = baseline_issue(state, reference, baseline)
             if old_issue is not None:
@@ -445,6 +458,8 @@ class Store:
                     frame = orientation_frame(reference_dimensions(reference),state["orientation"])
                     validate_rollover_capacity(state,frame,operation["rollover_capacity_m3"])
                 if operation["enabled"]:
+                    if not was_enabled:
+                        self._check_enable_capacity(db)
                     if (source_id is None or reference is None or not state["baseline_confirmed"]
                             or issue is not None or operation["max_rate_m3_per_hour"] is None
                             or state["confirmed_geometry_revision"]!=state["geometry_revision"]

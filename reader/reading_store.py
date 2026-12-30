@@ -7,6 +7,7 @@ fenced again inside BEGIN IMMEDIATE immediately before mutation.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
@@ -507,10 +508,17 @@ class ReadingStore:
             if pair and self.retention.diagnostic_count and pair[2]<=self.retention.diagnostic_total_bytes:
                 db.execute("INSERT INTO reading_diagnostics VALUES(?,?,?,?)",(fence.observation_id,*pair))
             self._prune(db,context.meter_id)
-            if not lease_check():
-                db.rollback()
-                return False
-            return True
+            # The scheduler/qualification lease may be revoked in memory
+            # while this transaction is active. Serialize the final check
+            # with the actual SQLite commit, not only the preceding writes.
+            # Plain trusted test callables remain compatible.
+            guard=getattr(lease_check,"guard",None)
+            with guard() if callable(guard) else nullcontext():
+                if not lease_check():
+                    db.rollback()
+                    return False
+                db.commit()
+                return True
 
     def apply_retention(self):
         """Apply configured bounds to existing retained rows at startup."""
