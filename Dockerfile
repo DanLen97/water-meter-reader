@@ -25,14 +25,24 @@ COPY reader/ reader/
 COPY web/ web/
 
 # Official VisionState v2, immutable revision and checksum. Build-time only;
-# no runtime download or model service. Readable by the non-root runtime.
+# no runtime download or model service. Create a traversable model directory
+# before remote ADD; its 0444 file mode must not apply to a parent directory.
+RUN install -d -m 0755 /opt/wmr-models
 ADD --checksum=sha256:5644705e1f0e684b30bf3c7a6cb23e7eb1ddda616cd16b5321423f45bf7fd8b6 --chmod=0444 https://huggingface.co/oleost/visionstate-wheel-reader/resolve/3790010fabe91a100deb6a31b2aa34fb22fa6457/wheels-v2.onnx /opt/wmr-models/wheels-v2.onnx
 COPY licenses/VisionState-wheel-reader-LICENSE /opt/wmr-models/LICENSE
 COPY docs/wheel-phase-model.md /opt/wmr-models/ATTRIBUTION.md
-RUN printf '%s  %s\n' 5644705e1f0e684b30bf3c7a6cb23e7eb1ddda616cd16b5321423f45bf7fd8b6 /opt/wmr-models/wheels-v2.onnx | sha256sum -c - \
+RUN chmod 0755 /opt/wmr-models \
+    && chmod 0444 /opt/wmr-models/wheels-v2.onnx /opt/wmr-models/LICENSE /opt/wmr-models/ATTRIBUTION.md \
+    && printf '%s  %s\n' 5644705e1f0e684b30bf3c7a6cb23e7eb1ddda616cd16b5321423f45bf7fd8b6 /opt/wmr-models/wheels-v2.onnx | sha256sum -c - \
     && printf '%s  %s\n' b6f83845b79f9d4ae1b40311f0475a9544115061d25ec9baa69a102b01a16de1 /opt/wmr-models/LICENSE | sha256sum -c -
 
 USER reader
+# Validate the actual unprivileged user can traverse and read, but not
+# modify or replace any of the pinned model artifacts.
+RUN test -x /opt/wmr-models && test ! -w /opt/wmr-models \
+    && test -r /opt/wmr-models/wheels-v2.onnx && test ! -w /opt/wmr-models/wheels-v2.onnx \
+    && test -r /opt/wmr-models/LICENSE && test ! -w /opt/wmr-models/LICENSE \
+    && test -r /opt/wmr-models/ATTRIBUTION.md && test ! -w /opt/wmr-models/ATTRIBUTION.md
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
     CMD ["python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2).close()"]

@@ -204,6 +204,7 @@ test("new demo meter is created only after all required wizard steps, with no HT
   await withPage(320,"en-US",async({page,calls,setFailCreate})=>{
     const malicious="<img src=x onerror=alert(1)>";
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByText("Enter a meter name of 1–100 characters.",{exact:true}).waitFor();
     assert.equal(calls.length,0);
@@ -211,6 +212,7 @@ test("new demo meter is created only after all required wizard steps, with no HT
     await page.getByRole("button",{name:"Cancel",exact:true}).click();
     assert.equal(calls.length,0);
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByLabel("Meter name").fill(malicious);
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByRole("button",{name:"Back",exact:true}).click();
