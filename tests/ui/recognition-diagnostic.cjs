@@ -85,3 +85,19 @@ test('a saved-reference conflict requests explicit reload, not another automatic
     assert.equal(await page.getByText('Kandidat: 0',{exact:true}).count(),0);
   },320,{language:'de',status:409});
 });
+
+test('dial diagnostic shows calibrated zero, detected angle and boundary uncertainty without an invented digit or score',async()=>{
+  const dialConfig={...config,dials:[{id:'p1',exponent:-1}]};
+  const dialReply={...reply,regions:[...reply.regions,{id:'p1',kind:'dial',status:'uncertain',reason:'boundary_ambiguous',candidate:null,confidence:null,crop_jpeg_base64:null,angle_deg:359.4,zero_angle_deg:0,uncertainty_deg:2.1,phase_deg:359.4,clockwise:true}]};
+  await fixture(async(page,calls)=>{
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    const dial=page.getByRole('article').filter({has:page.getByRole('heading',{name:'Dial 1',exact:true})});
+    await dial.getByText('Near digit boundary (including 9 to 0)',{exact:true}).waitFor();
+    await dial.getByText('Detected angle: 359.4°',{exact:true}).waitFor();
+    await dial.getByText('Calibrated zero: 0°',{exact:true}).waitFor();
+    await dial.getByText('Angle uncertainty: 2.1°',{exact:true}).waitFor();
+    assert.equal(await dial.getByText(/Candidate: [0-9]/).count(),0);
+    assert.equal(await dial.getByText(/Recognition score/).count(),0);
+    assert.equal(calls.length,1);
+  },400,{config:dialConfig,reply:dialReply});
+});
