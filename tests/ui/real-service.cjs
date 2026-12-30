@@ -245,3 +245,60 @@ test("real local camera API and browser persist source and independent reference
     await fs.rm(directory,{recursive:true,force:true});
   }
 });
+
+// Keep this actual browser/API test globally disabled throughout. The
+// dedicated MQTT protocol tests cover explicitly qualified synthetic output.
+test("real local Home Assistant settings persist masked credentials while disabled",{timeout:60000},async()=>{
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),"wmr-mqtt-ui-test-"));
+  const database=path.join(directory,"demo.sqlite3");
+  let service,browser;
+  try{
+    service=await startService(database);
+    browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_EXECUTABLE}:{})});
+    const page=await browser.newPage({viewport:{width:320,height:900},locale:"en-US",colorScheme:"dark"});
+    page.setDefaultTimeout(5000);
+    const errors=[],external=[];
+    page.on("pageerror",error=>errors.push(String(error)));
+    await page.route("**/*",route=>{
+      const url=route.request().url();if(url.startsWith(service.origin+"/"))return route.continue();
+      if(!(process.platform==="win32"&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==="1"&&new URL(url).hostname==="me.kis.v2.scr.kaspersky-labs.com"))external.push(url);
+      return route.abort();
+    });
+    const read=async()=>{
+      const response=await fetch(service.origin+"/api/v1/home-assistant");
+      assert(response.ok);
+      const text=await response.text();
+      assert(!text.includes("synthetic-user")&&!text.includes("synthetic-secret"));
+      return JSON.parse(text);
+    };
+    const open=async()=>{
+      await page.goto(service.origin+"/");
+      await page.getByRole("heading",{name:"Demo meter",exact:true}).waitFor();
+      await page.getByRole("button",{name:"Home Assistant Integration"}).click();
+      await page.getByLabel("Enable Home Assistant MQTT").waitFor();
+      assert.equal(await page.getByLabel("Enable Home Assistant MQTT").isChecked(),false);
+    };
+    await open();
+    assert.deepEqual(await read(),{revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled"});
+    await page.getByLabel("MQTT broker URL").fill("mqtt://192.168.10.8:1883");
+    await page.getByLabel("Credentials").selectOption("replace");
+    await page.getByLabel("MQTT username").fill("synthetic-user");
+    await page.getByLabel("MQTT password").fill("synthetic-secret");
+    await page.getByRole("button",{name:"Save MQTT settings"}).click();
+    await page.getByText("MQTT settings saved.",{exact:true}).waitFor();
+    assert.deepEqual(await read(),{revision:1,enabled:false,url:"mqtt://192.168.10.8",has_credentials:true,cleanup_pending:0,status:"disabled"});
+    assert.equal(await page.getByLabel("MQTT password").count(),0);
+    await service.stop();service=await startService(database);await open();
+    assert.equal(await page.getByLabel("MQTT broker URL").inputValue(),"mqtt://192.168.10.8");
+    assert.equal(await page.getByLabel("MQTT password").count(),0);
+    await page.getByLabel("Credentials").selectOption("clear");
+    await page.getByRole("button",{name:"Save MQTT settings"}).click();
+    await page.getByText("MQTT settings saved.",{exact:true}).waitFor();
+    assert.deepEqual(await read(),{revision:2,enabled:false,url:"mqtt://192.168.10.8",has_credentials:false,cleanup_pending:0,status:"disabled"});
+    assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
+  }finally{
+    if(browser)await browser.close();
+    if(service)await service.stop();
+    await fs.rm(directory,{recursive:true,force:true});
+  }
+});
