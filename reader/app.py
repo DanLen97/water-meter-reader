@@ -13,7 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .store import Store
-from .reading_store import ReadingStore, ReadingConflict
+from .reading_store import ReadingStore, ReadingConflict, Retention
 from .volume import parse_m3
 from .security import check_request, configured_hosts, json_body, json_bytes, parse_calibration_json, read_bounded_body
 from .camera import CameraError, CameraPolicy, credentials_from, fetch_jpeg, invalid_source
@@ -148,7 +148,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
-    readings = ReadingStore(store)
+    readings = ReadingStore(store,Retention.from_environment(os.environ))
     web = web_dir if web_dir is not None else Path(__file__).resolve().parents[1] / 'web'
     camera_policy = camera_policy if camera_policy is not None else CameraPolicy()
     # Never include configured camera endpoints in normal client logs.
@@ -198,6 +198,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     async def lifespan(_app):
         nonlocal runtime
         await run_in_threadpool(store.initialize)
+        await run_in_threadpool(readings.apply_retention)
         task=None;reconcile_task=None
         if start_scheduler:
             runtime=AcquisitionRuntime(store,readings,

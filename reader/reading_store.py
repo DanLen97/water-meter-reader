@@ -12,7 +12,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
-from typing import Callable
+from typing import Callable, Mapping
 from uuid import uuid4
 
 from .configuration import configuration_record, load_state, reference_meta
@@ -68,6 +68,26 @@ class Retention:
                 and _integer(self.diagnostic_count,0,50)
                 and _integer(self.diagnostic_total_bytes,0,128*1024*1024)):
             raise ValueError("Invalid retention limits")
+
+    @classmethod
+    def from_environment(cls, environment: Mapping[str,str]) -> Retention:
+        """Trusted deployment limits; invalid settings fail startup closed."""
+        defaults=cls()
+        values={}
+        for key,field in (
+            ("WMR_HISTORY_COUNT","history_count"),
+            ("WMR_ATTEMPT_COUNT","attempt_count"),
+            ("WMR_DIAGNOSTIC_COUNT","diagnostic_count"),
+            ("WMR_DIAGNOSTIC_TOTAL_BYTES","diagnostic_total_bytes"),
+        ):
+            value=environment.get(key)
+            if value is None:
+                values[field]=getattr(defaults,field)
+            elif not re.fullmatch(r"[0-9]{1,9}",value):
+                raise ValueError(f"Invalid retention setting: {key}")
+            else:
+                values[field]=int(value)
+        return cls(**values)
 
 
 @dataclass(frozen=True)
@@ -492,7 +512,20 @@ class ReadingStore:
                 return False
             return True
 
+    def apply_retention(self):
+        """Apply configured bounds to existing retained rows at startup."""
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            meters=db.execute("SELECT meter_id FROM accepted_history UNION SELECT meter_id FROM reading_attempts").fetchall()
+            for row in meters:
+                self._prune_meter(db,row["meter_id"])
+            self._prune_global(db)
+
     def _prune(self,db,meter_id):
+        self._prune_meter(db,meter_id)
+        self._prune_global(db)
+
+    def _prune_meter(self,db,meter_id):
         limits=self.retention
         db.execute("""DELETE FROM accepted_history WHERE meter_id=? AND observation_id NOT IN
                     (SELECT observation_id FROM accepted_history WHERE meter_id=? ORDER BY capture_sequence DESC LIMIT ?)""",
@@ -504,6 +537,9 @@ class ReadingStore:
                     (SELECT d.observation_id FROM reading_diagnostics d JOIN reading_attempts a USING(observation_id)
                      WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT -1 OFFSET ?)""",
                    (meter_id,limits.diagnostic_count))
+
+    def _prune_global(self,db):
+        limits=self.retention
         total=db.execute("SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics").fetchone()[0]
         if total>limits.diagnostic_total_bytes:
             rows=db.execute("""SELECT d.observation_id,d.size_bytes FROM reading_diagnostics d

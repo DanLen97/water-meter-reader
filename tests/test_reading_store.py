@@ -241,5 +241,37 @@ class ReadingStoreTests(unittest.TestCase):
         self.assertIsNotNone(self.readings.diagnostic(METER,event.observation_id))
         self.assertIsNone(self.readings.diagnostic(METER,attempts[-1].observation_id))
 
+    def test_operator_retention_applies_on_startup_without_erasing_last_accepted(self):
+        import os
+        from unittest.mock import patch
+        from fastapi.testclient import TestClient
+        from reader.app import create_app
+        from reader.reading_store import DiagnosticPair,Retention
+        self.assertEqual(Retention.from_environment({}),Retention())
+        for field,value in (("WMR_HISTORY_COUNT","0"),("WMR_ATTEMPT_COUNT","1001"),
+                            ("WMR_DIAGNOSTIC_COUNT","-1"),("WMR_DIAGNOSTIC_TOTAL_BYTES","999999999"),
+                            ("WMR_HISTORY_COUNT","NaN")):
+            with self.subTest(field=field,value=value),self.assertRaises(ValueError):
+                Retention.from_environment({field:value})
+        for i in range(3):
+            fence=self.prepare()
+            decision,done=self.evaluate(fence,[2_300_000]*3)
+            self.assertTrue(self.commit(fence,decision,done,diagnostic=DiagnosticPair(JPEG,JPEG)))
+        last=self.readings.last_accepted(METER)
+        settings={"WMR_HISTORY_COUNT":"1","WMR_ATTEMPT_COUNT":"1",
+                  "WMR_DIAGNOSTIC_COUNT":"0","WMR_DIAGNOSTIC_TOTAL_BYTES":"0"}
+        with patch.dict(os.environ,settings),TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            response=client.get(f"/api/v1/meters/{METER}/history")
+            self.assertEqual(response.status_code,200)
+            result=response.json()
+            self.assertEqual([x["observation_id"] for x in result["readings"]],[last.observation_id])
+            self.assertEqual(len(result["attempts"]),1)
+            self.assertFalse(result["attempts"][0]["has_diagnostic"])
+        with self.store.connect() as db:
+            for table,count in (("accepted_history",1),("reading_attempts",1),("reading_diagnostics",0)):
+                self.assertEqual(db.execute("SELECT COUNT(*) FROM "+table).fetchone()[0],count)
+        self.assertEqual(self.readings.last_accepted(METER),last)
+
+
 if __name__=="__main__":
     unittest.main()
