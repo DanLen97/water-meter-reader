@@ -860,6 +860,7 @@ test("stored reference suggestions use revision and digest, never replace confir
     assert.equal(proposalCalls.at(-1).path,"/api/v1/meters/22222222-2222-4222-8222-222222222222/proposals");
     assert.deepEqual(proposalCalls.at(-1).body,{expected_revision:1,reference_digest:createHash("sha256").update(testJpeg).digest("hex"),orientation:{quarter_turns:0,fine_millidegrees:0}});
     await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    await page.locator("svg .roi-box").first().waitFor();
     assert.equal(await page.locator("svg .roi-box").count(),1);
     assert.equal(await page.locator("svg .roi-box").getAttribute("data-region-id"),original.id);
     await page.getByRole("button",{name:"Add digit suggestion 1",exact:true}).click();
@@ -872,6 +873,7 @@ test("stored reference suggestions use revision and digest, never replace confir
     await page.reload();await page.getByLabel("Select water meter").count().then(async n=>{if(n&&await page.getByLabel("Select water meter").isVisible())await page.getByLabel("Select water meter").selectOption("22222222-2222-4222-8222-222222222222");else await page.getByRole("button",{name:/Confirmed proposal fixture/}).click();});
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    await page.locator("svg .roi-box").first().waitFor();
     assert.equal(await page.locator("svg .roi-box").count(),1);
     assert.equal(calls.length,1);
   });
