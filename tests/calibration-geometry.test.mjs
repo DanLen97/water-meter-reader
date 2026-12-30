@@ -113,3 +113,14 @@ test("final confirmation rejects an ROI in blank rotation padding while acceptin
   const quarter=orientationFrame({width:801,height:499},{quarter_turns:1,fine_millidegrees:0});
   assert.equal(regionInsideSource({rect:{x:0,y:0,width:1000000,height:1000000}},quarter),true);
 });
+
+import {jpegHeaderDimensions} from "../web/calibration-geometry.mjs";
+test("JPEG predecode scanner rejects oversized, truncated and missing-SOF inputs without decoding",()=>{
+  // Compact synthetic SOF0/SOS marker stream; not a decodable photograph.
+  const header=(w,h)=>new Uint8Array([0xff,0xd8,0xff,0xc0,0,11,8,h>>8,h&255,w>>8,w&255,1,1,0x11,0,0xff,0xda,0,8,1,1,0,0,63,0,0xff,0xd9]);
+  assert.deepEqual(jpegHeaderDimensions(header(800,500)),{width:800,height:500});
+  assert.throws(()=>jpegHeaderDimensions(header(5000,5000)),e=>e.code==="image_dimensions");
+  assert.throws(()=>jpegHeaderDimensions(header(4000,2000)),e=>e.code==="image_dimensions");
+  assert.throws(()=>jpegHeaderDimensions(new Uint8Array([0xff,0xd8,0xff,0xe0,0,20,1,0xff,0xd9])),e=>e.code==="image_invalid");
+  assert.throws(()=>jpegHeaderDimensions(new Uint8Array([0xff,0xd8,0xff,0xd9])),e=>e.code==="image_invalid");
+});
