@@ -15,6 +15,16 @@ from .volume import parse_m3
 from .security import check_request, configured_hosts, json_body
 
 
+# Match ECMAScript String.prototype.trim() exactly, not Python str.strip()
+# (notably U+FEFF is trimmed by the browser). Raw control characters and
+# lone surrogate code points are still rejected.
+_BROWSER_TRIM = (
+    "\u0009\u000a\u000b\u000c\u000d\u0020\u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
 def check_meter_id(meter_id: str) -> None:
     if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", meter_id):
         raise HTTPException(404, "Meter not found")
@@ -28,10 +38,13 @@ def validate_changes(data: object, *, create: bool) -> dict:
     changes = {}
     if "name" in data:
         name = data["name"]
-        if (not isinstance(name, str) or len(name) > 100 or not name.strip()
+        if (not isinstance(name, str)
                 or any(unicodedata.category(char) in {"Cc", "Cs"} for char in name)):
             raise HTTPException(422, "Name must contain 1–100 characters without control characters")
-        changes["name"] = name.strip()
+        name = name.strip(_BROWSER_TRIM)
+        if not 1 <= len(name) <= 100:
+            raise HTTPException(422, "Name must contain 1–100 characters without control characters")
+        changes["name"] = name
     if "baseline_m3" in data:
         try:
             changes["baseline_ml"] = parse_m3(data["baseline_m3"])
