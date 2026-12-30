@@ -1,5 +1,19 @@
 // A diagnostic presentation only. Never derives a complete reading or mutates a meter.
 const reasonLabels={
+  phase_engine_unavailable:['Lokales Phasenmodell nicht verfügbar','Local phase model unavailable'],
+  insufficient_contrast:['Zu wenig Kontrast','Insufficient contrast'],
+  occlusion_or_unreadable:['Verdeckt oder nicht lesbar','Occluded or unreadable'],
+  glare_or_occlusion:['Spiegelung oder Verdeckung','Glare or occlusion'],
+  blur_or_low_detail:['Unscharf oder zu wenig Details','Blur or low detail'],
+  invalid_phase_distribution:['Ungültige Phasenverteilung','Invalid phase distribution'],
+  low_phase_mass:['Phasenscore zu gering','Phase score too low'],
+  near_transition_boundary:['Nahe Ziffernübergang','Near digit transition'],
+  phase_peak_disagrees:['Phasenspitze widersprüchlich','Phase peak disagrees'],
+  observed_settled:['Ruhende Ziffer erkannt','Settled digit observed'],
+  observed_adjacent_transition:['Ziffernübergang erkannt','Adjacent digit transition observed'],
+  context_mismatch:['Bildkontext stimmt nicht überein','Image context mismatch'],
+  context_outside_reference:['Benachbarter Bildkontext fehlt','Adjacent image context unavailable'],
+  reference_unavailable:['Referenz nicht verfügbar','Reference unavailable'],
   settled_candidate:['Lokaler Kandidat','Local candidate'],
   partial_or_clipped:['Teilweise sichtbare oder abgeschnittene Ziffer','Partial or clipped digit'],
   geometry_invalid:['Ungültiger Ausschnitt','Invalid crop geometry'],
@@ -29,6 +43,9 @@ const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value)
 const finite=(value,min,max)=>typeof value==='number'&&Number.isFinite(value)&&value>=min&&value<=max;
 const nullable=(value,test)=>value===null||test(value);
 const angle=value=>finite(value,0,360);
+const digit=value=>Number.isInteger(value)&&value>=0&&value<=9;
+const phaseIndex=value=>Number.isInteger(value)&&value>=0&&value<=99;
+const adjacent=value=>Array.isArray(value)&&value.length===2&&digit(value[0])&&value[1]===(value[0]+1)%10;
 // Inspect bounded SOF dimensions before handing untrusted bytes to an image decoder.
 function safeCrop(value){
   if(value===null)return true;
@@ -53,8 +70,8 @@ function safeCrop(value){
   }catch{return false;}
   return false;
 }
-function parseResponse(value,config){
-  if(!object(value)||value.meter_id!==config.id||value.revision!==config.revision||value.reference_digest!==config.reference.digest||!Array.isArray(value.regions))throw new Error('invalid diagnostic result');
+function parseResponse(value,config,engine){
+  if(!object(value)||value.engine!==engine||value.meter_id!==config.id||value.revision!==config.revision||value.reference_digest!==config.reference.digest||!Array.isArray(value.regions))throw new Error('invalid diagnostic result');
   const expected=[...config.digits.map(x=>({...x,kind:'digit'})),...config.dials.map(x=>({...x,kind:'dial'}))];
   if(value.regions.length!==expected.length||expected.length>23)throw new Error('invalid diagnostic regions');
   return expected.map(region=>{
@@ -67,7 +84,13 @@ function parseResponse(value,config){
     if(r.status==='candidate'&&r.candidate===null)throw new Error('missing digit candidate');
     if(r.kind==='dial'&&['angle_deg','zero_angle_deg','uncertainty_deg','phase_deg'].some(k=>r[k]!==undefined&&!nullable(r[k],angle)))throw new Error('invalid dial evidence');
     if(r.kind==='dial'&&r.clockwise!==undefined&&typeof r.clockwise!=='boolean')throw new Error('invalid dial direction');
-    if(r.kind==='digit'&&(!nullable(r.raw_candidate,n=>Number.isInteger(n)&&n>=0&&n<=9)))throw new Error('invalid raw OCR evidence');
+    if(r.kind==='digit'&&engine==='stock'&&!nullable(r.raw_candidate,digit))throw new Error('invalid raw OCR evidence');
+    if(r.kind==='digit'&&engine==='phase'){
+      if(!nullable(r.raw_phase_tenth,phaseIndex)||!nullable(r.phase_tenth,phaseIndex)||!nullable(r.adjacent,adjacent)||
+         !nullable(r.group_mass,n=>finite(n,0,1.001))||!nullable(r.missing_mass,n=>finite(n,0,1))||
+         (r.adjacent!==null&&(r.candidate!==null||r.phase_tenth===null||r.phase_tenth<r.adjacent[0]*10+2||r.phase_tenth>r.adjacent[0]*10+8))||
+         (r.status==='candidate'&&(r.phase_tenth!==r.candidate*10||r.adjacent!==null)))throw new Error('invalid phase evidence');
+    }
     if(r.kind==='digit'&&r.polarity!==undefined&&![null,'dark_on_light','light_on_dark'].includes(r.polarity))throw new Error('invalid polarity');
     return r;
   });
@@ -83,25 +106,38 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
   button.disabled=!ready;
   const outcome=node('div',undefined,'recognition-results');outcome.setAttribute('aria-live','polite');
   if(!ready)outcome.append(node('p',t('Speichere und bestätige zuerst die Geometrie.','Store and confirm geometry first.'),'muted'));
-  panel.append(button,outcome);
+  const select=node('select');select.id='recognition-engine';
+  const phase=node('option',t('Walzenphasenmodell','Wheel phase model'));phase.value='phase';
+  const stock=node('option',t('Tesseract (Vergleich)','Tesseract (comparison)'));stock.value='stock';
+  select.append(phase,stock);select.value='phase';select.disabled=!ready;
+  const label=node('label',t('Erkennungsmodell','Recognition engine'));label.htmlFor=select.id;
+  const field=node('div',undefined,'field');field.append(label,select);
+  panel.append(field,button,outcome);
   let pending=false,blocked=false;
+  select.addEventListener('change',()=>{if(!pending&&!blocked)outcome.replaceChildren();});
   const current=()=>panel.isConnected&&isCurrent();
   button.addEventListener('click',async()=>{
     if(!ready||pending||blocked||!current())return;
-    pending=true;button.disabled=true;outcome.replaceChildren(node('p',t('Erkennung läuft…','Testing recognition…'),'muted'));
+    const engine=select.value;pending=true;button.disabled=true;select.disabled=true;outcome.replaceChildren(node('p',t('Erkennung läuft…','Testing recognition…'),'muted'));
     try{
-      const response=await request(`/api/v1/meters/${encodeURIComponent(config.id)}/configuration/test-recognition`,'POST',{expected_revision:config.revision,reference_digest:config.reference.digest});
+      const response=await request(`/api/v1/meters/${encodeURIComponent(config.id)}/configuration/test-recognition`,'POST',{expected_revision:config.revision,reference_digest:config.reference.digest,engine});
       if(!current())return;
-      const regions=parseResponse(response,config);
+      const regions=parseResponse(response,config,engine);
       outcome.replaceChildren();let digits=0,dials=0;
       for(const r of regions){
         const title=r.kind==='digit'?`${t('Ziffer','Digit')} ${++digits}`:`${t('Zeiger','Dial')} ${++dials}`;
         const row=node('article',undefined,'recognition-region');row.append(node('h3',title));
         if(r.status==='candidate'&&r.candidate!==null)row.append(node('p',`${t('Kandidat','Candidate')}: ${r.candidate}`));
         else row.append(node('p',t('Kein eindeutiger Kandidat','No definite candidate'),'muted'));
-        if(r.kind==='digit'&&r.status!=='candidate'&&r.raw_candidate!==null)row.append(node('p',t('OCR-Rohwert (kein Kandidat)','Raw OCR (not a candidate)')+': '+r.raw_candidate,'muted small'));
-        const reason=reasonLabels[r.reason];row.append(node('p',reason?reason[de?0:1]:t('Keine verlässliche Detailauswertung','No reliable detailed evidence'),'muted small'));
-        if(r.confidence!==null)row.append(node('p',`${t('OCR-Rohscore (keine Wahrscheinlichkeit)','Raw OCR score (not a probability)')}: ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:2}).format(r.confidence)} / 1`,'small'));
+        if(r.kind==='digit'&&engine==='stock'&&r.status!=='candidate'&&r.raw_candidate!==null)row.append(node('p',t('OCR-Rohwert (kein Kandidat)','Raw OCR (not a candidate)')+': '+r.raw_candidate,'muted small'));
+        if(r.kind==='digit'&&engine==='phase'){
+          const fmt=value=>new Intl.NumberFormat(de?'de':'en',{minimumFractionDigits:1,maximumFractionDigits:1}).format(value/10);
+          if(r.raw_phase_tenth!==null)row.append(node('p',t('Walzenphase roh (keine Ziffer)','Raw wheel phase (not a digit)')+': '+fmt(r.raw_phase_tenth),'muted small'));
+          if(r.adjacent!==null)row.append(node('p',`${t('Benachbarte Ziffern','Adjacent digits')}: ${r.adjacent.join(' → ')} (${t('nicht aufgelöst','unresolved')})`));
+          for(const [key,label] of [['group_mass',t('Phasengruppen-Score','Phase group score')],['missing_mass',t('Fehlende Masse','Missing mass')]])if(r[key]!==null)row.append(node('p',`${label} (${t('keine Wahrscheinlichkeit','not a probability')}): ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:3}).format(r[key])} / 1`,'small'));
+        }
+        const reason=Object.hasOwn(reasonLabels,r.reason)?reasonLabels[r.reason]:null;row.append(node('p',reason?reason[de?0:1]:t('Keine verlässliche Detailauswertung','No reliable detailed evidence'),'muted small'));
+        if(r.confidence!==null&&!(r.kind==='digit'&&engine==='phase'))row.append(node('p',`${t('OCR-Rohscore (keine Wahrscheinlichkeit)','Raw OCR score (not a probability)')}: ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:2}).format(r.confidence)} / 1`,'small'));
         if(r.kind==='dial')for(const [key,label] of [['angle_deg',t('Erkannter Winkel','Detected angle')],['zero_angle_deg',t('Kalibrierter Nullpunkt','Calibrated zero')],['uncertainty_deg',t('Winkelunsicherheit','Angle uncertainty')],['phase_deg',t('Relativer Winkel','Relative angle')]]){
           if(typeof r[key]==='number')row.append(node('p',`${label}: ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:2}).format(r[key])}°`,'small'));
         }
@@ -119,7 +155,7 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
         t('Erkennungstest nicht verfügbar.','Recognition test unavailable.');
       outcome.replaceChildren(node('p',message,'notice'));
     }}
-    finally{pending=false;if(current())button.disabled=blocked;}
+    finally{pending=false;if(current()){button.disabled=blocked;select.disabled=blocked;}}
   });
   return panel;
 }
