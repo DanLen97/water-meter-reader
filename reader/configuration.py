@@ -30,6 +30,7 @@ def default_state():
         "anchors": {},
         "operation": {key:value for key,value in DEFAULT_OPERATION.items() if key != "baseline_m3"},
         "baseline_confirmed": False,
+        "baseline_invalidation_reason": None,
     }
 
 
@@ -95,18 +96,32 @@ def record_manual_baseline(db, meter_id, baseline_ml, confirmed, reason=None):
 
 
 def baseline_issue(state, reference, baseline_ml):
-    # Incomplete draft geometry is not proof of incompatibility. Once its
-    # exact places are complete, expose any mismatch and never confirm it.
+    # A historical manual value is not a currently compatible baseline
+    # when the reference or complete validated geometry is missing.
     if reference is None or not state["digits"]:
-        return None
+        return "baseline_geometry_incomplete"
     try:
         frame = orientation_frame(reference_dimensions(reference), state["orientation"])
         return baseline_problem(state, frame, baseline_ml)
     except CalibrationError:
+        return "baseline_geometry_incomplete"
+
+
+def invalidate_baseline(db, meter_id, state, baseline_ml, reason):
+    if state["baseline_confirmed"]:
+        state["baseline_confirmed"] = False
+        state["baseline_invalidation_reason"] = reason
+        record_manual_baseline(db, meter_id, baseline_ml, False, reason)
+
+
+def source_revision(db, source_id):
+    if source_id is None:
         return None
+    row = db.execute("SELECT revision FROM sources WHERE id=?", (source_id,)).fetchone()
+    return None if row is None else row["revision"]
 
 
-def configuration_record(meter, state, reference):
+def configuration_record(db, meter, state, reference):
     resolution_ml = None
     status = "unconfigured"
     if reference is not None and state["digits"]:
@@ -121,14 +136,18 @@ def configuration_record(meter, state, reference):
                 and state["confirmed_reference_digest"] == reference["digest"]
                 and state["confirmed_source_id"] == meter["source_id"]):
             status = "confirmed"
+    issue = baseline_issue(state, reference, meter["baseline_ml"])
+    reason = issue or (state.get("baseline_invalidation_reason")
+                       if state.get("baseline_invalidation_reason") == "baseline_source_changed" else None)
     return {
         "id":meter["id"], "name":meter["name"], "source_id":meter["source_id"],
+        "source_revision":source_revision(db, meter["source_id"]),
         "revision":state["revision"], "geometry_revision":state["geometry_revision"],
         "confirmed_geometry_revision":state["confirmed_geometry_revision"] if status == "confirmed" else None,
         "calibration_status":status, "reference":reference,
         "orientation":state["orientation"], "digits":state["digits"], "dials":state["dials"],
         "operation":{**state["operation"], "baseline_m3":format_m3(meter["baseline_ml"]),
-                     "baseline_confirmed":state["baseline_confirmed"],
-                     "baseline_confirmation_error":baseline_issue(state, reference, meter["baseline_ml"])},
+                     "baseline_confirmed":state["baseline_confirmed"] and issue is None,
+                     "baseline_confirmation_error":reason},
         "resolution_ml":resolution_ml,
     }

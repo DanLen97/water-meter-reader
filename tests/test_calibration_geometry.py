@@ -138,3 +138,15 @@ class GeometryTests(unittest.TestCase):
                 with self.assertRaises(CalibrationError):
                     validate_operation({**desired,key:bad})
         self.assertEqual(validate_operation({**desired,"baseline_m3":"0"},complete=True)["baseline_m3"],"0")
+
+    def test_confirmed_regions_cannot_be_in_rotated_blank_padding(self):
+        frame=orientation_frame(DIMENSIONS,{"quarter_turns":0,"fine_millidegrees":45000})
+        blank={"id":"blank-corner","rect":{"x":0,"y":0,"width":100000,"height":100000},"exponent":0}
+        self.assertEqual(validate_geometry([blank],[],frame)["digits"],[blank])
+        with self.assertRaisesRegex(CalibrationError,"rotated source image"):
+            validate_geometry([blank],[],frame,complete=True)
+        center={"id":"center-digit","rect":{"x":440000,"y":450000,"width":120000,"height":100000},"exponent":0}
+        self.assertEqual(validate_geometry([center],[],frame,complete=True)["digits"],[center])
+        # Exact left/top image edges on 90-degree orientation remain valid.
+        quarter=orientation_frame(DIMENSIONS,{"quarter_turns":1,"fine_millidegrees":0})
+        self.assertEqual(validate_geometry([blank],[],quarter,complete=True)["digits"],[blank])

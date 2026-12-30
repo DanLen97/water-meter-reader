@@ -14,7 +14,7 @@ from starlette.concurrency import run_in_threadpool
 
 from .store import Store
 from .volume import parse_m3
-from .security import check_request, configured_hosts, json_body, read_bounded_body
+from .security import check_request, configured_hosts, json_body, json_bytes, parse_calibration_json, read_bounded_body
 from .camera import CameraError, CameraPolicy, credentials_from, fetch_jpeg, invalid_source
 from .images import ImageError, MAX_IMAGE_BYTES, MAX_BASE64_JPEG_CHARS, decode_reference_base64, verify_jpeg
 from .calibration import CalibrationError
@@ -128,7 +128,8 @@ class HoldImageResponseSlots:
 def create_app(database: Path | str | None = None, *, web_dir: Path | None = None,
                camera_policy: CameraPolicy | None = None,
                camera_timeout_seconds: float = 8,
-               image_send_timeout_seconds: float = 15) -> FastAPI:
+               image_send_timeout_seconds: float = 15,
+               calibration_parse_timeout_seconds: float = 2) -> FastAPI:
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
@@ -138,6 +139,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     logging.getLogger("httpx").setLevel(logging.WARNING)
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     image_slots = asyncio.Semaphore(2)
+    configuration_parse_slots = asyncio.Semaphore(2)
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
@@ -322,8 +324,6 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             raise HTTPException(404, "Meter not found")
         return Response(status_code=204, headers=image.headers)
 
-    # Add this after the HTTP middleware so it observes the actual outer send.
-    app.add_middleware(HoldImageResponseSlots, send_timeout_seconds=image_send_timeout_seconds)
     @app.get("/api/v1/meters/{meter_id}/configuration")
     async def get_configuration(meter_id: str):
         check_meter_id(meter_id)
@@ -345,9 +345,31 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
 
         try:
             async with asyncio.timeout(10):
-                data = await json_body(request, MAX_CALIBRATION_JSON_BYTES, on_size=reserve_large_body)
+                body = await json_bytes(request, MAX_CALIBRATION_JSON_BYTES, on_size=reserve_large_body)
         except TimeoutError:
             raise HTTPException(408, "Configuration upload timed out") from None
+        if configuration_parse_slots.locked():
+            raise HTTPException(429, "Configuration parsing is busy; try again")
+        await configuration_parse_slots.acquire()
+        try:
+            worker = asyncio.create_task(asyncio.to_thread(parse_calibration_json, body))
+        except BaseException:
+            configuration_parse_slots.release()
+            raise
+
+        def release_parser(completed):
+            # A request timeout or cancellation cannot release capacity
+            # while the bounded, off-loop parser is still running.
+            configuration_parse_slots.release()
+            if not completed.cancelled():
+                completed.exception()
+
+        worker.add_done_callback(release_parser)
+        try:
+            async with asyncio.timeout(calibration_parse_timeout_seconds):
+                data = await asyncio.shield(worker)
+        except TimeoutError:
+            raise HTTPException(408, "Configuration parsing timed out") from None
         if not isinstance(data, dict):
             raise CalibrationError("Expected configuration JSON object")
         return data
@@ -355,7 +377,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @app.post("/api/v1/meters/setup", status_code=201)
     async def setup_meter(request: Request):
         data = await calibration_body(request, reserve_image=True)
-        keys = {"name","source_id","reference_jpeg_base64","orientation","digits","dials","operation",
+        keys = {"name","source_id","source_revision","reference_jpeg_base64","orientation","digits","dials","operation",
                 "confirm_calibration","confirm_baseline"}
         if data.keys() != keys:
             raise CalibrationError("Complete setup requires all configuration fields")
@@ -366,7 +388,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             raise CalibrationError("Invalid camera source ID")
         image=await run_in_threadpool(decode_reference_base64, data["reference_jpeg_base64"])
         try:
-            return await run_in_threadpool(store.create_setup, str(uuid4()), name, data["source_id"],
+            return await run_in_threadpool(store.create_setup, str(uuid4()), name, data["source_id"], data["source_revision"],
                                            image, data["orientation"], data["digits"], data["dials"], data["operation"])
         except OverflowError as exc:
             raise HTTPException(409, str(exc)) from exc
@@ -382,8 +404,9 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         changes = {key:value for key,value in data.items() if key not in {"expected_revision","step"}}
         image = None
         if step == "source":
-            if not changes or changes.keys() - {"name","source_id"}:
-                raise CalibrationError("Invalid source step fields")
+            if (not changes or changes.keys() - {"name","source_id","source_revision"}
+                    or ("source_id" in changes) != ("source_revision" in changes)):
+                raise CalibrationError("Source selection requires the paired source revision")
             if "name" in changes:
                 changes["name"] = normalize_name(changes["name"])
             if "source_id" in changes and changes["source_id"] is not None and not valid_id(changes["source_id"]):

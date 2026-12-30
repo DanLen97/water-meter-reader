@@ -31,7 +31,7 @@ def reference(width=801,height=499,orientation=None):
 
 
 def setup_body(image=None,**changes):
-    return {"name":"Calibrated demo","source_id":None,
+    return {"name":"Calibrated demo","source_id":None,"source_revision":None,
             "reference_jpeg_base64":base64.b64encode(image if image is not None else reference()).decode(),
             "orientation":BASE_ORIENTATION,"digits":DIGITS,"dials":DIALS,"operation":OPERATION,
             "confirm_calibration":True,"confirm_baseline":True,**changes}
@@ -55,6 +55,7 @@ class CalibrationApiTests(unittest.TestCase):
             self.assertEqual(result["id"],meter["id"])
             self.assertEqual(result["name"],meter["name"])
             self.assertIsNone(result["source_id"])
+            self.assertIsNone(result["source_revision"])
             self.assertEqual(result["revision"],0)
             self.assertEqual(result["geometry_revision"],0)
             self.assertIsNone(result["confirmed_geometry_revision"])
@@ -65,7 +66,7 @@ class CalibrationApiTests(unittest.TestCase):
             self.assertEqual(result["dials"],[])
             self.assertEqual(result["operation"],{**OPERATION,"max_rate_m3_per_hour":None,
                                                  "ha_included":False,"baseline_m3":"12.345678",
-                                                 "baseline_confirmed":False,"baseline_confirmation_error":None})
+                                                 "baseline_confirmed":False,"baseline_confirmation_error":"baseline_geometry_incomplete"})
             self.assertIsNone(result["resolution_ml"])
 
     def test_setup_is_atomic_complete_and_reference_bytes_persist_after_restart(self):
@@ -169,13 +170,22 @@ class CalibrationApiTests(unittest.TestCase):
             self.assertEqual(response.json()["digits"],[])
             self.assertEqual(response.json()["dials"],[])
             self.assertEqual(response.json()["calibration_status"],"unconfigured")
-            self.assertTrue(response.json()["operation"]["baseline_confirmed"])
+            self.assertFalse(response.json()["operation"]["baseline_confirmed"])
+            self.assertEqual(response.json()["operation"]["baseline_confirmation_error"],"baseline_geometry_incomplete")
+            state=response.json()
+            state=client.patch(path,json={"expected_revision":state["revision"],"step":"digits","digits":DIGITS}).json()
+            state=client.patch(path,json={"expected_revision":state["revision"],"step":"dials","dials":DIALS}).json()
+            self.assertFalse(state["operation"]["baseline_confirmed"])
+            self.assertIsNone(state["operation"]["baseline_confirmation_error"])
+            state=client.patch(path,json={"expected_revision":state["revision"],"step":"operation",
+                                        "operation":OPERATION,"confirm_baseline":True}).json()
+            self.assertTrue(state["operation"]["baseline_confirmed"])
 
     def test_legacy_mutations_cannot_bypass_calibration_confirmation_or_revision(self):
         image=reference()
         with self.client() as client:
             source=client.post("/api/v1/sources",json={"name":"Synthetic camera","url":"http://192.168.10.5/frame"}).json()
-            state=client.post("/api/v1/meters/setup",json=setup_body(image,source_id=source["id"])).json()
+            state=client.post("/api/v1/meters/setup",json=setup_body(image,source_id=source["id"],source_revision=source["revision"])).json()
             path=f"/api/v1/meters/{state['id']}"
             config_path=path+"/configuration"
             self.assertEqual(state["calibration_status"],"confirmed")
@@ -313,6 +323,8 @@ class CalibrationApiTests(unittest.TestCase):
             config=client.get(path+"/configuration").json()
             self.assertEqual(config["reference"],{"digest":digest,"width":64,"height":48})
             self.assertEqual(config["source_id"],source_id)
+            self.assertEqual(config["source_revision"],0)
+            self.assertEqual(client.get("/api/v1/sources").json()["sources"][0]["revision"],0)
             self.assertEqual(config["operation"]["baseline_m3"],"1.234567")
             self.assertFalse(config["operation"]["baseline_confirmed"])
             self.assertEqual(config["calibration_status"],"unconfigured")
@@ -320,3 +332,204 @@ class CalibrationApiTests(unittest.TestCase):
             self.assertNotIn("fixture-password",client.get("/api/v1/sources").text)
         with self.client() as client:
             self.assertEqual(client.get(path+"/configuration").json(),config)
+
+    def test_selected_source_revision_is_checked_atomically_at_setup_and_source_step(self):
+        image=reference()
+        with self.client() as client:
+            source=client.post("/api/v1/sources",json={"name":"Synthetic camera","url":"http://192.168.10.5/frame"}).json()
+            self.assertEqual(source["revision"],0)
+            source_path=f"/api/v1/sources/{source['id']}"
+            selected=setup_body(image,source_id=source["id"],source_revision=source["revision"])
+            renamed=client.patch(source_path,json={"name":"Renamed source"}).json()
+            self.assertEqual(renamed["revision"],1)
+            self.assertEqual(client.patch(source_path,json={"name":"Renamed source"}).json()["revision"],1)
+            rejected=client.post("/api/v1/meters/setup",json=selected)
+            self.assertEqual((rejected.status_code,rejected.json()["code"]),(409,"configuration_conflict"))
+            self.assertEqual(len(client.get("/api/v1/meters").json()["meters"]),1)
+            response=client.post("/api/v1/meters/setup",json={**selected,"source_revision":renamed["revision"]})
+            self.assertEqual(response.status_code,201,response.text)
+            config=response.json()
+            self.assertEqual(config["source_revision"],1)
+            path=f"/api/v1/meters/{config['id']}/configuration"
+            self.assertTrue(config["operation"]["baseline_confirmed"])
+            self.assertEqual(config["calibration_status"],"confirmed")
+            newer=client.patch(source_path,json={"name":"Renamed again"}).json()
+            state=client.get(path).json()
+            self.assertEqual(state["source_revision"],newer["revision"])
+            self.assertEqual(state["calibration_status"],"confirmed")
+            self.assertTrue(state["operation"]["baseline_confirmed"])
+            stale=client.patch(path,json={"expected_revision":state["revision"],"step":"source",
+                                         "source_id":source["id"],"source_revision":1})
+            self.assertEqual((stale.status_code,stale.json()["code"]),(409,"configuration_conflict"))
+            self.assertEqual(client.get(path).json(),state)
+            changed=client.patch(source_path,json={"username":"new-user","password":"new-password"}).json()
+            self.assertEqual(changed["revision"],3)
+            state=client.get(path).json()
+            self.assertEqual(state["source_revision"],3)
+            self.assertEqual(state["calibration_status"],"needs_confirmation")
+            self.assertFalse(state["operation"]["baseline_confirmed"])
+            self.assertEqual(state["operation"]["baseline_m3"],"2.3")
+            self.assertEqual(state["operation"]["baseline_confirmation_error"],"baseline_source_changed")
+            self.assertNotIn("new-password",client.get(source_path).text)
+            another=client.post("/api/v1/sources",json={"name":"Another","url":"http://192.168.10.6/frame"}).json()
+            response=client.patch(path,json={"expected_revision":state["revision"],"step":"source",
+                                           "source_id":another["id"],"source_revision":another["revision"]})
+            self.assertEqual(response.status_code,200)
+            state=response.json()
+            self.assertEqual(state["source_id"],another["id"])
+            self.assertEqual(state["source_revision"],0)
+            self.assertFalse(state["operation"]["baseline_confirmed"])
+        with self.client() as client:
+            self.assertEqual(client.get(path).json(),state)
+
+    def test_large_json_metadata_structures_rejected_before_full_parse(self):
+        import json
+        with self.client() as client:
+            url="/api/v1/meters/setup"
+            malicious=(
+                b'{"junk":['+b','.join([b'0']*10000)+b']}',
+                b'{"junk":'+b'['*300+b'0'+b']'*300+b'}',
+                json.dumps({"junk":"A"*200000}).encode(),
+                json.dumps({"junk":{"reference_jpeg_base64":"A"*200000}}).encode(),
+                b'{"reference_jpeg_base64":"AAAA","junk":'+b' '*70000+b'0}',
+                b'{"junk":'+b'1'*1000+b'}',
+            )
+            for body in malicious:
+                with self.subTest(length=len(body)):
+                    response=client.post(url,content=body,headers={"Content-Type":"application/json"})
+                    self.assertEqual(response.status_code,413,response.text)
+                    self.assertIn("Configuration JSON",response.json()["detail"])
+            self.assertEqual(len(client.get("/api/v1/meters").json()["meters"]),1)
+            self.assertEqual(client.get("/healthz").status_code,200)
+            self.assertEqual(client.post(url,json=setup_body()).status_code,201)
+
+    def test_slow_configuration_parser_is_bounded_and_does_not_block_health(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Lock
+        from unittest.mock import patch
+        from reader.security import parse_calibration_json
+        ready,release=Event(),Event()
+        count=0
+        guard=Lock()
+
+        def held_parser(data):
+            nonlocal count
+            with guard:
+                count+=1
+                if count==2:
+                    ready.set()
+            release.wait(4)
+            return parse_calibration_json(data)
+
+        with patch("reader.app.parse_calibration_json",side_effect=held_parser):
+            with self.client() as client, ThreadPoolExecutor(max_workers=3) as executor:
+                path="/api/v1/meters/setup"
+                first=executor.submit(client.post,path,json=setup_body(name="One"))
+                second=executor.submit(client.post,path,json=setup_body(name="Two"))
+                try:
+                    self.assertTrue(ready.wait(2))
+                    health=executor.submit(client.get,"/healthz").result(timeout=1)
+                    self.assertEqual(health.status_code,200)
+                    # Small malformed PATCH needs a parser but not an image slot.
+                    meter=client.get("/api/v1/meters").json()["meters"][0]
+                    busy=client.patch(f"/api/v1/meters/{meter['id']}/configuration",
+                                      json={"expected_revision":0,"step":"source","name":"Busy"})
+                    self.assertEqual(busy.status_code,429)
+                finally:
+                    release.set()
+                self.assertEqual(first.result(timeout=3).status_code,201)
+                self.assertEqual(second.result(timeout=3).status_code,201)
+                self.assertEqual(client.get("/healthz").status_code,200)
+
+    def test_parser_timeout_does_not_release_capacity_until_workers_actually_finish(self):
+        from concurrent.futures import ThreadPoolExecutor
+        from threading import Event, Lock
+        from unittest.mock import patch
+        import time
+        from reader.security import parse_calibration_json
+        ready,release,finished=Event(),Event(),Event()
+        count=completed=0
+        guard=Lock()
+
+        def held_parser(data):
+            nonlocal count,completed
+            with guard:
+                count+=1
+                if count==2:
+                    ready.set()
+            try:
+                release.wait(4)
+                return parse_calibration_json(data)
+            finally:
+                with guard:
+                    completed+=1
+                    if completed==2:
+                        finished.set()
+
+        app=create_app(self.database,calibration_parse_timeout_seconds=.2)
+        with patch("reader.app.parse_calibration_json",side_effect=held_parser):
+            with TestClient(app,base_url="http://localhost") as client, ThreadPoolExecutor(max_workers=2) as executor:
+                path="/api/v1/meters/setup"
+                first=executor.submit(client.post,path,json=setup_body(name="One"))
+                second=executor.submit(client.post,path,json=setup_body(name="Two"))
+                try:
+                    self.assertTrue(ready.wait(1))
+                    self.assertEqual(first.result(timeout=2).status_code,408)
+                    self.assertEqual(second.result(timeout=2).status_code,408)
+                    self.assertEqual(client.get("/healthz").status_code,200)
+                    self.assertEqual(client.post(path,json=setup_body()).status_code,429)
+                    self.assertEqual(len(client.get("/api/v1/meters").json()["meters"]),1)
+                finally:
+                    release.set()
+                    self.assertTrue(finished.wait(2))
+                deadline=time.monotonic()+1
+                while True:
+                    response=client.post(path,json=setup_body())
+                    if response.status_code!=429 or time.monotonic()>deadline:
+                        break
+                    time.sleep(.02)
+                self.assertEqual(response.status_code,201,response.text)
+
+    def test_source_url_aba_change_stales_wizard_even_if_original_url_returns(self):
+        with self.client() as client:
+            source=client.post("/api/v1/sources",json={"name":"Synthetic camera","url":"http://192.168.10.5/frame"}).json()
+            path=f"/api/v1/sources/{source['id']}"
+            draft=setup_body(source_id=source["id"],source_revision=source["revision"])
+            self.assertEqual(client.patch(path,json={"url":"http://192.168.10.5/other"}).json()["revision"],1)
+            restored=client.patch(path,json={"url":source["url"]}).json()
+            self.assertEqual(restored["revision"],2)
+            self.assertEqual(restored["url"],source["url"])
+            stale=client.post("/api/v1/meters/setup",json=draft)
+            self.assertEqual((stale.status_code,stale.json()["code"]),(409,"configuration_conflict"))
+            self.assertEqual(len(client.get("/api/v1/meters").json()["meters"]),1)
+            self.assertEqual(client.post("/api/v1/meters/setup",json={**draft,"source_revision":2}).status_code,201)
+
+    def test_prerelease_v3_incomplete_historical_confirmation_migrates_fail_closed(self):
+        import json
+        import sqlite3
+        with self.client() as client:
+            state=client.post("/api/v1/meters/setup",json=setup_body()).json()
+            meter_id=state["id"]
+        # Construct an exact synthetic earlier-v3 draft that had retained
+        # its historical confirmation after removing all configured regions.
+        db=sqlite3.connect(self.database)
+        try:
+            row=db.execute("SELECT document FROM meter_configuration WHERE meter_id=?",(meter_id,)).fetchone()
+            saved=json.loads(row[0])
+            saved.update(digits=[],dials=[],anchors={})
+            saved.pop("baseline_invalidation_reason",None)
+            db.execute("UPDATE meter_configuration SET document=? WHERE meter_id=?",(json.dumps(saved),meter_id))
+            db.execute("ALTER TABLE sources DROP COLUMN revision")
+            db.execute("PRAGMA user_version=3")
+            db.commit()
+        finally:
+            db.close()
+        with self.client() as client:
+            path=f"/api/v1/meters/{meter_id}/configuration"
+            migrated=client.get(path).json()
+            self.assertEqual(migrated["operation"]["baseline_m3"],"2.3")
+            self.assertFalse(migrated["operation"]["baseline_confirmed"])
+            self.assertIsNone(migrated["confirmed_geometry_revision"])
+            migrated=client.patch(path,json={"expected_revision":migrated["revision"],"step":"digits","digits":DIGITS}).json()
+            migrated=client.patch(path,json={"expected_revision":migrated["revision"],"step":"dials","dials":DIALS}).json()
+            self.assertFalse(migrated["operation"]["baseline_confirmed"])

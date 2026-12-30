@@ -35,10 +35,10 @@ silently clipping the region: adjust/remove the region and retry.
 Non-right-angle rebox results must be manually reviewed before confirmation.
 
 A different reference digest clears the old digit/dial regions and anchors,
-because the old geometry is not known to belong to the replacement. Source
-selection/URL changes invalidate confirmation but preserve the independent
-reference. Names, unchanged values, and credential-only or operation edits
-do not by themselves change the geometry revision. Every legacy camera,
+because the old geometry is not known to belong to the replacement. Source selection, URL or credential changes invalidate calibration and
+baseline confirmation but preserve the independent image and manual value.
+Names, unchanged values and unrelated operation edits do not by themselves
+change the geometry revision. Every legacy camera,
 reference, and meter mutation route shares these invalidations.
 
 ## Configured regions and exact volume
@@ -57,8 +57,11 @@ exponent 0 means 1 m³ per displayed digit; exponent −1 means 0.1 m³ per
 pointer digit. A full pointer revolution spans ten of its place units.
 For final confirmation the ordered digit places followed by dial places
 must be descending and contiguous, with at least one digit, distinct IDs
-and significance, no positive-area ROI overlaps, and maximum displayed
-volume fitting signed 64-bit integer millilitres. A draft can have gaps
+and significance, no positive-area ROI overlaps, and maximum displayed volume fitting signed 64-bit integer millilitres.
+Final confirmation also requires all region corners and dial points to
+inverse-project inside the actual EXIF-upright source footprint (not merely
+the expanded canvas); only integer-millionth edge quantization tolerance
+is allowed. Drafts in blank padding may be adjusted but cannot be confirmed. A draft can have gaps
 or missing regions; it cannot be confirmed until corrected.
 
 Resolution is the least configured place, exact integer millilitres
@@ -78,7 +81,9 @@ is inferred. OCR/template proposals are a later, unconfirmed step.
   it must lie on the configured resolution lattice and not exceed the
   configured raw display maximum. Changing geometry to incompatible places
   preserves that value but invalidates baseline confirmation with a
-  specific missing/resolution/range reason. A compatible change back
+  specific missing/resolution/range reason. Replacement/incomplete geometry
+  and changed camera source/authentication likewise invalidate the previously
+  confirmed manual value without erasing it. A compatible change back
   does not silently reconfirm it.
 - Per-meter HA inclusion: explicit boolean intent, default false. Demo
   status still forbids MQTT publication.
@@ -96,12 +101,12 @@ and replacement/rollover continuity are separate later tickets.
 All JSON mutations use same-origin guards. Existing legacy meter/source and
 raw reference endpoints remain supported for demo use; they cannot bypass
 geometry invalidation or explicit confirmation. Existing SQLite v1/v2
-databases migrate additively to v3 without changing meter/source identity,
+databases migrate additively to v4 without changing meter/source identity,
 existing reference bytes or baseline value (old demo baselines remain
 unconfirmed).
 
 `GET /api/v1/meters/{id}/configuration` returns the complete current
-configuration: identity/name/source ID, `revision`, `geometry_revision`,
+configuration: identity/name/source ID and nullable `source_revision`, `revision`, `geometry_revision`,
 `confirmed_geometry_revision` (null if not currently confirmed),
 `calibration_status` (`unconfigured`, `needs_confirmation`, or
 `confirmed`), `reference` (null or digest/width/height), orientation,
@@ -114,7 +119,7 @@ string when complete, or null). Internal raw anchors are not API fields.
 
 | Step | Fields |
 |---|---|
-| `source` | `name` and/or nullable `source_id` |
+| `source` | `name` and/or nullable `source_id` paired with nullable `source_revision` |
 | `reference` | `orientation`, optional `reference_jpeg_base64` raw JPEG without data-URL prefix |
 | `digits` | `digits` array |
 | `dials` | `dials` array (empty allowed) |
@@ -134,10 +139,13 @@ to the raw reference digest and current source identity; no measurement is
 created. Confirmation becomes stale on subsequent geometry mutations.
 
 For a new meter, `POST /api/v1/meters/setup` accepts
-`name,source_id,reference_jpeg_base64,orientation,digits,dials,operation,
+`name,source_id,source_revision,reference_jpeg_base64,orientation,digits,dials,operation,
 confirm_calibration,confirm_baseline`; both confirmation flags must
 be true. It validates all required settings, verified raw JPEG, geometry
-and exact initial baseline, then creates the meter, reference, confirmed
+and exact initial baseline. The selected source revision is required
+(`null` iff no source), and checked inside the same transaction before
+creating any record. A stale selection yields 409; explicitly review and
+reselect the current source, not a silent retry. Then it creates the meter, reference, confirmed
 configuration and manual baseline action in a single transaction. Returns
 complete configuration with stable meter ID (201). Cancelling client-side
 or rejected setup does not create an orphan meter or reference.
@@ -145,7 +153,12 @@ or rejected setup does not create an orphan meter or reference.
 The setup and reference-update JSON body is bounded independently of
 the base64 image (5 MiB decoded JPEG; encoded limit four times the
 rounded-up decoded byte length / three; plus at most 64 KiB JSON overhead).
-Oversized bodies return 413. Large bodies claim a bounded image slot before
-accumulation; small non-image settings updates stay responsive during camera
-captures. All verification uses generated images and controlled fixtures,
+Oversized bodies return 413. The lexical preflight bounds metadata to
+64 KiB, structural depth to 12, token count to 4096, non-image strings to
+4096 bytes, and primitive tokens to 64 bytes before materializing JSON.
+Only one literal root `reference_jpeg_base64` field may be large.
+Two off-loop parser leases have a two-second request deadline; a timed-out
+worker retains its lease until it actually finishes. Large bodies also
+claim a bounded image slot before accumulation; small non-image settings
+updates stay responsive during camera captures. All verification uses generated images and controlled fixtures,
 not real cameras or Home Assistant.
