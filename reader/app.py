@@ -13,6 +13,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .store import Store
+from .reading_store import ReadingStore, ReadingConflict
 from .volume import parse_m3
 from .security import check_request, configured_hosts, json_body, json_bytes, parse_calibration_json, read_bounded_body
 from .camera import CameraError, CameraPolicy, credentials_from, fetch_jpeg, invalid_source
@@ -140,6 +141,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
+    readings = ReadingStore(store)
     web = web_dir if web_dir is not None else Path(__file__).resolve().parents[1] / 'web'
     camera_policy = camera_policy if camera_policy is not None else CameraPolicy()
     # Never include configured camera endpoints in normal client logs.
@@ -174,6 +176,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         conflict = isinstance(exc, ConfigurationConflict)
         return JSONResponse({"detail":str(exc), "code":"configuration_conflict" if conflict else "invalid_calibration"},
                             status_code=409 if conflict else 422)
+
+    @app.exception_handler(ReadingConflict)
+    async def reading_conflict(_request,exc):
+        return JSONResponse({"detail":str(exc),"code":"configuration_conflict"},status_code=409)
 
     @app.exception_handler(CameraError)
     @app.exception_handler(ImageError)
@@ -224,6 +230,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @app.get("/recognition-diagnostic.mjs")
     def diagnostic_javascript():
         return asset("recognition-diagnostic.mjs", "application/javascript")
+
+    @app.get("/reading-history.mjs")
+    def reading_history_javascript():
+        return asset("reading-history.mjs","application/javascript")
 
     @app.get("/healthz")
     def health():
@@ -346,6 +356,59 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if result is None:
             raise HTTPException(404, "Meter not found")
         return result
+
+    @app.get("/api/v1/meters/{meter_id}/reading")
+    async def get_reading(meter_id: str):
+        check_meter_id(meter_id)
+        result=await run_in_threadpool(readings.overview,meter_id)
+        if result is None:
+            raise HTTPException(404,"Meter not found")
+        return result
+
+    @app.get("/api/v1/meters/{meter_id}/history")
+    async def get_history(meter_id: str,request:Request):
+        check_meter_id(meter_id)
+        pairs=request.query_params.multi_items()
+        if (len(pairs)>1 or (pairs and (pairs[0][0]!="limit" or
+                not re.fullmatch(r"[1-9][0-9]{0,2}",pairs[0][1])))):
+            raise HTTPException(422,"History limit must be an integer from 1 to 100")
+        limit=int(pairs[0][1]) if pairs else 100
+        if limit>100:
+            raise HTTPException(422,"History limit must be an integer from 1 to 100")
+        result=await run_in_threadpool(readings.history_snapshot,meter_id,limit)
+        if result is None:
+            raise HTTPException(404,"Meter not found")
+        return result
+
+    @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/diagnostic/{kind}")
+    async def get_attempt_image(meter_id:str,observation_id:str,kind:str,request:Request):
+        check_meter_id(meter_id)
+        if not valid_id(observation_id) or kind not in {"original","overlay"}:
+            raise HTTPException(404,"Diagnostic image not found")
+        await claim_image_slot(request)
+        image=await run_in_threadpool(readings.diagnostic_image,meter_id,observation_id,kind)
+        if image is None:
+            raise HTTPException(404,"Diagnostic image not found")
+        return Response(image.data,media_type="image/jpeg",headers=image.headers)
+
+    @app.post("/api/v1/meters/{meter_id}/configuration/resume")
+    async def confirm_resume(meter_id:str,request:Request):
+        check_meter_id(meter_id)
+        data=await json_body(request)
+        if (not isinstance(data,dict) or data.keys()!={"expected_revision","reference_digest","manual_event_id",
+                "previous_observation_id","confirm_replacement"}
+                or data["confirm_replacement"] is not True
+                or type(data["expected_revision"]) is not int or data["expected_revision"]<0
+                or type(data["manual_event_id"]) is not int or data["manual_event_id"]<0
+                or not isinstance(data["reference_digest"],str)
+                or not re.fullmatch(r"[a-f0-9]{64}",data["reference_digest"])
+                or not valid_id(data["previous_observation_id"])):
+            raise CalibrationError("Explicit reviewed replacement or resume requires prior observation and manual event")
+        if await run_in_threadpool(store.get,meter_id) is None:
+            raise HTTPException(404,"Meter not found")
+        await run_in_threadpool(readings.confirm_resume,meter_id,data["expected_revision"],data["reference_digest"],
+                                data["manual_event_id"],data["previous_observation_id"])
+        return await run_in_threadpool(readings.overview,meter_id)
 
     async def calibration_body(request: Request, *, reserve_image=False):
         # The wizard includes a bounded encoded JPEG. Large step updates
@@ -492,7 +555,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             if changes.keys() != {step}:
                 raise CalibrationError("Region step contains invalid fields")
         elif step == "operation":
-            if changes.keys() != {"operation","confirm_baseline"} or type(changes["confirm_baseline"]) is not bool:
+            if (not {"operation","confirm_baseline"} <= changes.keys()
+                    or changes.keys()-{"operation","confirm_baseline","refresh_baseline"}
+                    or type(changes["confirm_baseline"]) is not bool
+                    or ("refresh_baseline" in changes and type(changes["refresh_baseline"]) is not bool)):
                 raise CalibrationError("Operation settings and explicit baseline confirmation flag are required")
         else:
             raise CalibrationError("Unknown configuration step")

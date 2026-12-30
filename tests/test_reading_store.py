@@ -26,7 +26,7 @@ class ReadingStoreTests(unittest.TestCase):
         self.store.initialize()
         self.store.create_source(SOURCE,"Synthetic", "http://192.168.10.2/image",None,None)
         self.config=self.store.create_setup(METER,"Synthetic",SOURCE,0,JPEG,BASE_ORIENTATION,
-                                          DIGITS,DIALS,{**OPERATION,"max_rate_m3_per_hour":"360"})
+                                          DIGITS,DIALS,{**OPERATION,"max_rate_m3_per_hour":"360","enabled":True})
         # Deterministic independent baseline clock, not a real observation.
         with self.store.connect() as db:
             db.execute("UPDATE manual_baseline_events SET recorded_at=? WHERE meter_id=?",
@@ -129,6 +129,9 @@ class ReadingStoreTests(unittest.TestCase):
         with self.store.connect() as db:
             manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",(METER,)).fetchone()[0]
         self.readings.confirm_resume(METER,updated["revision"],JPEG.digest,manual,accepted.observation_id)
+        self.store.patch_configuration(METER,updated["revision"],"operation",
+              {"operation":{**OPERATION,"max_rate_m3_per_hour":"360","baseline_m3":"0.1","enabled":True},
+               "confirm_baseline":False},None)
         self.assertEqual(self.readings.last_accepted(METER),accepted)
         nxt=self.prepare()
         self.assertEqual((nxt.snapshot.confirmed.raw_ml,nxt.snapshot.confirmed.total_ml),(100_000,2_400_000))
@@ -149,6 +152,10 @@ class ReadingStoreTests(unittest.TestCase):
         self.assertEqual(bad.status,Status.REJECTED)
         self.assertTrue(self.commit(fence,bad,done))
         self.assertIsNone(self.readings.last_accepted(METER))
+        conf=self.store.get_configuration(METER)
+        self.store.patch_configuration(METER,conf["revision"],"operation",
+          {"operation":{**OPERATION,"max_rate_m3_per_hour":"360","baseline_m3":"9.8","enabled":True,
+                        "rollover_capacity_m3":"10"},"confirm_baseline":False},None)
         fence=self.prepare(capacity=10_000_000)
         good,done=self.evaluate(fence,[9_900_000,0,100_000],wrap_sides=("before","after",None))
         self.assertEqual(good.status,Status.ACCEPTED,good)
@@ -205,6 +212,19 @@ class ReadingStoreTests(unittest.TestCase):
         self.assertEqual(nxt.snapshot.watermark,fence.snapshot.watermark)
         self.assertGreater(nxt.first_sequence,fence.last_sequence)
         self.assertIsNone(self.readings.last_accepted(METER))
+
+    def test_missing_durable_cumulative_state_cannot_reinitialize_over_accepted_event(self):
+        from reader.reading_store import ReadingConflict
+        fence=self.prepare()
+        d,done=self.evaluate(fence,[2_400_000]*3)
+        self.assertTrue(self.commit(fence,d,done))
+        prior=self.readings.last_accepted(METER)
+        with self.store.connect() as db:
+            db.execute("DELETE FROM reading_state WHERE meter_id=?",(METER,))
+        self.assertTrue(self.readings.overview(METER)["resume_required"])
+        with self.assertRaises(ReadingConflict):
+            self.prepare()
+        self.assertEqual(self.readings.last_accepted(METER),prior)
 
     def test_retention_diagnostics_never_evict_last_accepted(self):
         from reader.reading_store import DiagnosticPair

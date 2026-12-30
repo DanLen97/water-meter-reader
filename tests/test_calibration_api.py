@@ -66,6 +66,7 @@ class CalibrationApiTests(unittest.TestCase):
             self.assertEqual(result["dials"],[])
             self.assertEqual(result["operation"],{**OPERATION,"max_rate_m3_per_hour":None,
                                                  "ha_included":False,"baseline_m3":"12.345678",
+                                                 "enabled":False,"rollover_capacity_m3":None,
                                                  "baseline_confirmed":False,"baseline_confirmation_error":"baseline_geometry_incomplete"})
             self.assertIsNone(result["resolution_ml"])
 
