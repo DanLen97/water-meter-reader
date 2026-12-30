@@ -7,7 +7,7 @@ an automatically recognized reading, confirmed production measurement or
 consumption history. Optional camera test snapshots and independent demo
 reference uploads are available; see [camera sources and references](camera-sources.md).
 Guided calibration and independently editable steps are described in [reference calibration](calibration.md).
-Local [region proposals and alignment](local-vision.md) and [saved-reference candidate diagnostics](roller-recognition.md) are available explicitly, with no accepted measurements, scheduler, Home Assistant or MQTT publication.
+Local [region proposals and alignment](local-vision.md) and [saved-reference candidate diagnostics](roller-recognition.md) are available explicitly. [Scheduled acquisition](scheduler-runtime.md) is available only after persisted explicit enable and required calibration/source/baseline checks. Default optical evidence and clock remain unqualified for accepted physical measurements; no Home Assistant or MQTT publication yet.
 
 ## Start with Docker Compose
 
@@ -22,6 +22,27 @@ Open <http://127.0.0.1:8080/>. The database is in the named volume
 stops the service without deleting this volume; `docker compose up -d`
 starts it again and preserves the meter IDs and configuration. Do not use
 `down --volumes` unless you deliberately want to erase the demo database.
+
+## Bounded local retention
+
+Set these optional values in the deployment's local `.env` file (or process
+environment for a direct, non-Compose launch), then recreate the service.
+The defaults are intentionally bounded:
+
+| Setting | Default | Allowed |
+| --- | ---: | ---: |
+| `WMR_HISTORY_COUNT` | 1000 | 1–10000 per meter |
+| `WMR_ATTEMPT_COUNT` | 200 | 1–1000 per meter |
+| `WMR_DIAGNOSTIC_COUNT` | 10 | 0–50 image pairs per meter |
+| `WMR_DIAGNOSTIC_TOTAL_BYTES` | 67108864 | 0–134217728 total JPEG bytes |
+
+Zero diagnostic count or byte budget disables retained images. Invalid
+values prevent startup. Lowering a limit prunes retained history/attempts
+or images transactionally on next startup and subsequent attempts; do not
+reduce limits if you want to keep those records. The latest accepted state
+and manual baseline are never pruned by these limits. SQLite may reuse
+deleted pages rather than immediately shrink its file; this is not secure
+erasure. See [reading persistence and history](reading-store.md).
 
 The Docker build context uses a default-deny allowlist of exact public runtime
 files. Local prototypes, credentials, data/photos and unexpected files inside
@@ -102,7 +123,7 @@ npm run test:service
 
 The target full-service resource goal remains approximately 150–250 MB RAM
 on a server with about 2 GB total RAM, not a measured guarantee. This demo
-does not exercise future autonomous recognition, scheduled acquisition or multi-meter
+does not establish the target-host autonomous recognition, scheduled acquisition or multi-meter
 workload. Those must be measured independently before claiming target-host
 resource usage or hardware accuracy.
 
