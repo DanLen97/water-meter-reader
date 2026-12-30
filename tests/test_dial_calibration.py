@@ -118,3 +118,59 @@ class CalibratedDialTests(unittest.TestCase):
         self.assertAlmostEqual(evidence.zero_angle_deg,90,delta=.1)
         self.assertAlmostEqual(evidence.angle_deg,141.3,delta=2)
         self.assertAlmostEqual(evidence.phase_deg,51.3,delta=2)
+
+    def test_verified_exif_jpeg_fine_rotation_and_alignment_use_actual_observation(self):
+        import io,random,hashlib
+        from reader.images import verify_jpeg
+        from reader.vision import oriented_image,align_observation
+        from reader.calibration import reproject_geometry
+        # Independent static texture spread across the frame. The dial
+        # and digit rectangles are masked by the actual alignment adapter.
+        reference=frame_image()
+        static=ImageDraw.Draw(reference);rng=random.Random(92127)
+        for _ in range(480):
+            x,y=rng.randint(20,565),rng.randint(20,365)
+            if 95<x<290 and 175<y<355 or 40<x<145 and 25<y<115:
+                continue
+            tone=rng.randint(35,165)
+            static.rectangle((x,y,x+rng.randint(5,20),y+rng.randint(5,14)),fill=(tone,tone,tone))
+        # Raw JPEG has EXIF 6; decoding should restore original posture.
+        def jpeg(im):
+            buffer=io.BytesIO();exif=Image.Exif();exif[274]=6
+            im.transpose(Image.Transpose.ROTATE_90).save(buffer,"JPEG",quality=96,exif=exif)
+            return verify_jpeg(buffer.getvalue())
+        old=jpeg(reference)
+        cfg=configuration();cfg["reference"]["digest"]=old.digest
+        old_frame=orientation_frame({"width":600,"height":400},cfg["orientation"])
+        cfg["orientation"]={"quarter_turns":1,"fine_millidegrees":5000}
+        new_frame=orientation_frame({"width":600,"height":400},cfg["orientation"])
+        cfg.update(reproject_geometry(cfg["digits"],cfg["dials"],old_frame,new_frame))
+        original_config=deepcopy(cfg)
+        # Explicit reference diagnostics are separate from an observed reading.
+        preview=oriented_image(old,cfg["orientation"])
+        self.assertEqual(preview.size,(new_frame.width,new_frame.height))
+        reference_candidate=recognize_calibrated_dials(preview,cfg)
+        self.assertEqual(reference_candidate.contributions_ml,(100000,),reference_candidate)
+        self.assertAlmostEqual(reference_candidate.regions[0].zero_angle_deg,95,delta=.1)
+
+        # New dial angle 126° (three divisions), while the camera moved.
+        obs=reference.copy();d=ImageDraw.Draw(obs)
+        d.rectangle((120,200,269,339),fill=(212,212,212))
+        d.ellipse((130,205,260,335),outline=(55,55,55),width=3)
+        d.line((195,270,238,301),fill=(28,28,28),width=4)
+        d.ellipse((192,267,198,273),fill=(28,28,28))
+        obs=obs.transform(obs.size,Image.Transform.AFFINE,(1,0,-4,0,1,2),
+                          resample=Image.Resampling.BICUBIC,fillcolor=(212,212,212))
+        new=jpeg(obs)
+        result,aligned=align_observation(old,new,cfg)
+        self.assertTrue(result.accepted,result)
+        actual=recognize_calibrated_dials(aligned,cfg)
+        self.assertEqual(actual.contributions_ml,(300000,),actual)
+        self.assertAlmostEqual(actual.regions[0].phase_deg,126,delta=4)
+        self.assertEqual(cfg,original_config)
+        self.assertEqual(hashlib.sha256(old.data).hexdigest(),old.digest)
+
+        rejected,missing=align_observation(old,jpeg(Image.new("RGB",(600,400),(212,212,212))),cfg)
+        self.assertFalse(rejected.accepted)
+        self.assertIsNone(missing)
+        self.assertIsNone(recognize_calibrated_dials(missing,cfg).contributions_ml)
