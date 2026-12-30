@@ -74,6 +74,15 @@ variable `WMR_DATABASE` for an isolated development run. CI runs public API
 behavior tests, then builds and starts the Compose service and smoke-checks
 the served workspace and demo API.
 
+Browser regression tests use a development-only pinned Playwright dependency. CI runs both mocked API browser cases and an actual loopback service with a temporary SQLite database, including process restart. To run locally with Node.js 20+ and the Python runtime environment above:
+
+```sh
+npm ci
+npx playwright-core install chromium
+npm test
+npm run test:service
+```
+
 The target full-service resource goal remains approximately 150–250 MB RAM
 on a server with about 2 GB total RAM, not a measured guarantee. This demo
 does not exercise the future recognition, camera acquisition or multi-meter

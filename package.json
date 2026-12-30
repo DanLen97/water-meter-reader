@@ -1,0 +1,12 @@
+{
+  "name": "water-meter-reader-ui-tests",
+  "version": "0.0.0",
+  "private": true,
+  "scripts": {
+    "test": "node --test tests/ui/smoke.cjs",
+    "test:service": "node --test tests/ui/real-service.cjs"
+  },
+  "devDependencies": {
+    "playwright-core": "1.66.1"
+  }
+}

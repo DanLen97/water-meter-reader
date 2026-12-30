@@ -9,7 +9,7 @@ const web = path.resolve(__dirname, "../../web");
 const initial = {id:"11111111-1111-4111-8111-111111111111",name:"Hauptwasserzähler",mode:"demo",baseline_m3:"124.683"};
 async function fixture(options={}) {
   const meterRecords = new Map(options.empty?[]:[[initial.id,{...initial}]]);
-  const calls = []; let failPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const calls = []; let failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
@@ -27,7 +27,7 @@ async function fixture(options={}) {
       const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
       if(failPatch){failPatch=false;return reply(422,{detail:"simulated rejection"});}
       const previous=meterRecords.get(id);if(!previous)return reply(404,{detail:"not found"});
-      const updated={...previous,...body};meterRecords.set(id,updated);return reply(200,updated);
+      const updated={...previous,...body};meterRecords.set(id,updated);if(uncertainPatch){uncertainPatch=false;return reply(503,{detail:"simulated uncertain result"});}return reply(200,updated);
     }
     if (url.pathname.startsWith("/api/v1/meters/") && req.method === "GET") {
       const meter=meterRecords.get(decodeURIComponent(url.pathname.slice("/api/v1/meters/".length)));
@@ -40,7 +40,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,setFailPatch:()=>{failPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -51,7 +51,7 @@ async function withPage(width,language,run,fixtureOptions={}){
     const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:"light"});
     page.setDefaultTimeout(5000); const errors=[],external=[];
     page.on("pageerror",error=>errors.push(String(error)));
-    await page.route("**/*",route=>{if(route.request().url().startsWith(f.origin+"/"))return route.continue();/* Windows antivirus may inject this URL into an HTTP document. Abort it too; only omit the known host from application-initiated URL assertions. */ if(new URL(route.request().url()).hostname!=="me.kis.v2.scr.kaspersky-labs.com")external.push(route.request().url());return route.abort();});
+    await page.route("**/*",route=>{if(route.request().url().startsWith(f.origin+"/"))return route.continue();/* Windows antivirus may inject this URL into an HTTP document. Abort it too; only omit the known host from application-initiated URL assertions. */ if(!(process.platform==="win32"&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==="1"&&new URL(route.request().url()).hostname==="me.kis.v2.scr.kaspersky-labs.com"))external.push(route.request().url());return route.abort();});
     await page.goto(f.origin+"/");
     await run({page,...f});
     assert.deepEqual(errors,[]);
@@ -181,4 +181,23 @@ test("an empty installation can add a demo meter without fabricating a baseline 
     await page.getByRole("tab",{name:"History"}).click();
     await page.getByText("No readings available.",{exact:true}).waitFor();
   },{empty:true});
+});
+
+test("uncertain save requires reloading and checking the stored state before another save",async()=>{
+  await withPage(320,"en-US",async({page,calls,setUncertainPatch})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByLabel("Meter name").fill("Possibly saved");
+    setUncertainPatch();
+    await page.getByRole("button",{name:"Save",exact:true}).click();
+    await page.getByText("Save could not be confirmed. Check the stored configuration before retrying.",{exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"Save",exact:true}).isDisabled(),true);
+    await page.getByRole("tab",{name:"Overview"}).click();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    assert.equal(await page.getByRole("button",{name:"Save",exact:true}).isDisabled(),true);
+    assert.equal(calls.length,1);
+    await page.getByRole("button",{name:"Reload and review"}).click();
+    await page.getByRole("heading",{name:"Possibly saved",exact:true}).waitFor();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    assert.equal(await page.getByRole("button",{name:"Save",exact:true}).isDisabled(),false);
+  });
 });

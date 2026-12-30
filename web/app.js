@@ -73,7 +73,7 @@ async function request(path, method = "GET", data, signal) {
   }finally{clearTimeout(timeout);signal?.removeEventListener("abort",cancel);}
 }
 const meterUrl = id => API+"/"+encodeURIComponent(id);
-const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,drafts:new Map(),formError:null,wizard:null};
+const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,drafts:new Map(),uncertainSaves:new Set(),formError:null,wizard:null};
 let loadSequence = 0, selectionController, toastTimer;
 
 function showToast(message) {
@@ -225,7 +225,7 @@ function meterFields(draft,includeName=true,includeBaseline=true) {
   ];
 }
 async function saveConfiguration(record,draft) {
-  if(state.mutation||state.page!=="meter"||state.selectedId!==record.id||state.tab!=="config")return;
+  if(state.mutation||state.uncertainSaves.has(record.id)||state.page!=="meter"||state.selectedId!==record.id||state.tab!=="config")return;
   const normalized=normalizeDraft(draft);
   if(normalized.error){state.formError=normalized.error;render();return;}
   const desired=normalized.value;
@@ -239,11 +239,15 @@ async function saveConfiguration(record,draft) {
     if(updated.id!==record.id || updated.name!==desired.name || updated.baseline_m3!==desired.baseline_m3)throw new Error("unconfirmed configuration");
     replaceRecord(updated);state.drafts.delete(record.id);
     showToast(t("Änderungen gespeichert.","Changes saved."));
-  }catch(error){state.formError=error.status&&error.status<500?"save":"uncertain";}
+  }catch(error){
+    if(error.status&&error.status<500)state.formError="save";
+    else{state.formError="uncertain";state.uncertainSaves.add(record.id);}
+  }
   finally{state.mutation=false;render();}
 }
 function configView(record) {
   const draft=draftFor(record);
+  const uncertain=state.uncertainSaves.has(record.id);
   const steps=[t("Bildquelle","Image source"),t("Referenz","Reference"),t("Ziffernwerk","Roller digits"),t("Zeiger","Analog dials"),t("Betrieb","Operation")];
   const stepper=element("nav",{className:"stepper","aria-label":t("Konfigurationsschritte","Configuration steps")},
     steps.map((label,i)=>button("",()=>{},{disabled:i!==4,"aria-current":i===4?"step":"false",title:i!==4?t("Noch nicht verfügbar","Not yet available"):label})));
@@ -252,8 +256,9 @@ function configView(record) {
     element("h2",{},t("Demo-Konfiguration","Demo configuration")),
     paragraph(t("Bildquelle, Kalibrierung und automatische Erkennung sind in dieser Version noch nicht verfügbar.","Image source, calibration and automatic recognition are not available in this version yet."),"muted small"),
     meterFields(draft),
-    state.formError?element("p",{className:"field-error",role:"alert"},formErrorMessage(state.formError)):null,
-    element("div",{className:"form-footer"},element("button",{type:"submit",className:"primary",disabled:state.mutation},state.mutation?t("Speichert…","Saving…"):t("Speichern","Save"))));
+    (uncertain||state.formError)?element("p",{className:"field-error",role:"alert"},formErrorMessage(uncertain?"uncertain":state.formError)):null,
+    uncertain?button(t("Neu laden und prüfen","Reload and review"),()=>location.reload()):null,
+    element("div",{className:"form-footer"},element("button",{type:"submit",className:"primary",disabled:state.mutation||uncertain},state.mutation?t("Speichert…","Saving…"):t("Speichern","Save"))));
   return element("div",{className:"content"},stepper,form);
 }
 
