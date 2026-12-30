@@ -1029,9 +1029,11 @@ test('manual resume confirms continuity independently, rollover is explicitly co
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
   await withPage(320,'en-US',async({page,calls,resumeCalls})=>{
     await page.getByRole('button',{name:'New meter',exact:true}).click();
-    await page.getByLabel('Meter name',{exact:true}).fill('Reviewed meter');
     await page.getByRole('option',{name:'Kitchen camera',exact:true}).waitFor({state:'attached'});
     await page.getByLabel('Camera source',{exact:true}).selectOption('44444444-4444-4444-8444-444444444444');
+    await page.getByText('http://192.168.10.7/snapshot.jpg',{exact:true}).waitFor();
+    await page.getByLabel('Meter name',{exact:true}).fill('Reviewed meter');
+    assert.equal(await page.getByLabel('Meter name',{exact:true}).inputValue(),'Reviewed meter');
     await page.getByRole('button',{name:'Continue',exact:true}).click();
     await completeWizardGeometry(page);
     await page.getByLabel('Maximum rate (m³/h)').fill('2');
