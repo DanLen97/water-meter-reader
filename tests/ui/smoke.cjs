@@ -1091,6 +1091,7 @@ test('global MQTT settings are off by default, validate private broker and requi
     await page.getByRole('button',{name:'Home Assistant Integration'}).click();
     const enable=page.getByLabel('Enable Home Assistant MQTT');
     await enable.waitFor();assert.equal(await enable.isChecked(),false);assert.equal(haCalls.length,0);
+    await page.getByText('No model has been selected and qualified on physical meters for automated readings yet. Enabling saves authorization only; it does not guarantee Home Assistant entities or new output.',{exact:true}).waitFor();
     await page.getByLabel('MQTT broker URL').fill('mqtt://8.8.8.8');
     await page.getByRole('button',{name:'Save MQTT settings'}).click();
     await page.getByText('Enter a private MQTT broker IP address without credentials or path.',{exact:true}).waitFor();
@@ -1122,6 +1123,7 @@ test('global MQTT settings are off by default, validate private broker and requi
 test('MQTT stale settings conflict requires explicit reload and never silently reuses credentials',async()=>{
   await withPage(400,'de-DE',async({page,haCalls,setHaConflict})=>{
     await page.getByRole('button',{name:'Home Assistant Integration'}).click();
+    await page.getByText('Es ist noch kein Modell für automatische Messungen ausgewählt und an realen Zählern qualifiziert. Aktivieren speichert nur die Freigabe; es garantiert keine Home-Assistant-Entitäten oder neue Ausgabe.',{exact:true}).waitFor();
     await page.getByLabel('MQTT-Broker-URL').fill('mqtt://192.168.5.10');
     setHaConflict();await page.getByRole('button',{name:'MQTT-Einstellungen speichern'}).click();
     await page.getByText('MQTT-Einstellungen wurden geändert. Lade den gespeicherten Stand neu und prüfe ihn.',{exact:true}).waitFor();
