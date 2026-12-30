@@ -6,20 +6,46 @@ const path = require("node:path");
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright-core");
 
 const web = path.resolve(__dirname, "../../web");
-const initial = {id:"11111111-1111-4111-8111-111111111111",name:"Hauptwasserzähler",mode:"demo",baseline_m3:"124.683"};
+const testJpeg=Buffer.from("/9j/4AAQSkZJRgABAQEAYABgAAD/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAADAAQDASIAAhEBAxEB/8QAHwAAAQUBAQEBAQEAAAAAAAAAAAECAwQFBgcICQoL/8QAtRAAAgEDAwIEAwUFBAQAAAF9AQIDAAQRBRIhMUEGE1FhByJxFDKBkaEII0KxwRVS0fAkM2JyggkKFhcYGRolJicoKSo0NTY3ODk6Q0RFRkdISUpTVFVWV1hZWmNkZWZnaGlqc3R1dnd4eXqDhIWGh4iJipKTlJWWl5iZmqKjpKWmp6ipqrKztLW2t7i5usLDxMXGx8jJytLT1NXW19jZ2uHi4+Tl5ufo6erx8vP09fb3+Pn6/8QAHwEAAwEBAQEBAQEBAQAAAAAAAAECAwQFBgcICQoL/8QAtREAAgECBAQDBAcFBAQAAQJ3AAECAxEEBSExBhJBUQdhcRMiMoEIFEKRobHBCSMzUvAVYnLRChYkNOEl8RcYGRomJygpKjU2Nzg5OkNERUZHSElKU1RVVldYWVpjZGVmZ2hpanN0dXZ3eHl6goOEhYaHiImKkpOUlZaXmJmaoqOkpaanqKmqsrO0tba3uLm6wsPExcbHyMnK0tPU1dbX2Nna4uPk5ebn6Onq8vP09fb3+Pn6/9oADAMBAAIRAxEAPwDySiiiv1U/nQ//2Q==","base64");
+const initial = {id:"11111111-1111-4111-8111-111111111111",name:"Hauptwasserzähler",mode:"demo",baseline_m3:"124.683",source_id:null};
 async function fixture(options={}) {
   const meterRecords = new Map(options.empty?[]:[[initial.id,{...initial}]]);
-  const calls = []; let failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  if(options.second)meterRecords.set("66666666-6666-4666-8666-666666666666",{id:"66666666-6666-4666-8666-666666666666",name:"Second meter",mode:"demo",baseline_m3:null,source_id:null});
+  const references=new Map();
+  const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false}]]);
+  const calls = []; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
-    res.setHeader("Content-Security-Policy", "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    res.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    if (url.pathname === "/api/v1/sources" && req.method === "GET")return reply(200,{sources:[...sourceRecords.values()]});
+    if (url.pathname === "/api/v1/sources" && req.method === "POST"){
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
+      const record={id:"55555555-5555-4555-8555-555555555555",name:body.name,url:body.url,has_credentials:typeof body.username==="string"};sourceRecords.set(record.id,record);return reply(201,record);
+    }
+    if (url.pathname.endsWith("/capture")&&url.pathname.startsWith("/api/v1/sources/")&&req.method==="POST"){
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
+      if(captureDelay){captureDelay=false;await new Promise(resolve=>setTimeout(resolve,300));}
+      if(captureError){const code=captureError;captureError=null;return reply(code==="camera_timeout"?504:502,{detail:"redacted",code});}
+      res.writeHead(200,{"Content-Type":"image/jpeg","Content-Length":testJpeg.length});return res.end(testJpeg);
+    }
+    if (url.pathname.startsWith("/api/v1/sources/") && req.method === "PATCH"){
+      const id=url.pathname.split('/').at(-1),previous=sourceRecords.get(id);if(!previous)return reply(404,{detail:"not found"});
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
+      const record={...previous,...(body.name!==undefined?{name:body.name}:{}),...(body.url!==undefined?{url:body.url}:{}),...("username" in body?{has_credentials:typeof body.username==="string"}:{})};sourceRecords.set(id,record);return reply(200,record);
+    }
+    if (url.pathname.startsWith("/api/v1/sources/") && req.method === "GET"){const r=sourceRecords.get(url.pathname.split('/').at(-1));return r?reply(200,r):reply(404,{detail:"not found"});}
+    if(url.pathname.startsWith("/api/v1/meters/")&&url.pathname.endsWith("/reference")){
+      const id=url.pathname.split('/')[4];
+      if(req.method==="GET"){const data=references.get(id);if(!data)return reply(404,{detail:"no reference"});res.writeHead(200,{"Content-Type":"image/jpeg","X-WMR-Image-Width":"4","X-WMR-Image-Height":"3"});return res.end(data);}
+      if(req.method==="POST"){const chunks=[];for await(const chunk of req)chunks.push(chunk);const data=Buffer.concat(chunks);calls.push({method:req.method,contentType:req.headers['content-type'],uploadHeader:req.headers['x-wmr-upload'],bytes:data.length});if(!data.equals(testJpeg))return reply(422,{code:"image_invalid",detail:"invalid"});references.set(id,data);res.writeHead(204);return res.end();}
+    }
     if (url.pathname === "/api/v1/meters" && req.method === "GET") {if(failList){failList=false;return reply(503,{detail:"temporary failure"});}return reply(200,{meters:[...meterRecords.values()]});}
     if (url.pathname === "/api/v1/meters" && req.method === "POST") {
       const chunks=[];for await(const chunk of req)chunks.push(chunk);
       const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
       if(failCreate){failCreate=false;return reply(422,{detail:"simulated rejection"});}
-      const record={id:"22222222-2222-4222-8222-222222222222",mode:"demo",...body};meterRecords.set(record.id,record);return reply(201,record);
+      const record={id:"22222222-2222-4222-8222-222222222222",mode:"demo",source_id:null,...body};meterRecords.set(record.id,record);return reply(201,record);
     }
     if (url.pathname.startsWith("/api/v1/meters/") && req.method === "PATCH") {
       const id=decodeURIComponent(url.pathname.slice("/api/v1/meters/".length));
@@ -40,7 +66,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -203,4 +229,154 @@ test("uncertain save requires reloading and checking the stored state before ano
     await page.getByRole("tab",{name:"Configuration"}).click();
     assert.equal(await page.getByRole("button",{name:"Save",exact:true}).isDisabled(),false);
   });
+});
+
+test("camera sources are shared records, credentials are write-only, and meter assignment is explicit",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    const picker=page.getByLabel("Camera source",{exact:true});
+    await picker.selectOption("44444444-4444-4444-8444-444444444444");
+    assert.equal(calls.length,0);
+    await page.getByRole("button",{name:"Save assignment"}).click();
+    await page.getByText("Camera assignment saved.",{exact:true}).waitFor();
+    assert.deepEqual(calls[0],{method:"PATCH",body:{source_id:"44444444-4444-4444-8444-444444444444"}});
+    await page.getByRole("button",{name:"New camera source"}).click();
+    await page.getByLabel("Camera name").fill("Garden camera");
+    await page.getByLabel("Snapshot URL").fill("http://192.168.10.8/snapshot.jpg");
+    await page.getByLabel("Credentials",{exact:true}).selectOption("replace");
+    await page.getByLabel("Camera username").fill("demo-user");
+    await page.getByLabel("Camera password").fill("demo-password");
+    await page.getByRole("button",{name:"Save camera source"}).click();
+    await page.getByRole("button",{name:"Save camera source"}).waitFor({state:"hidden"});
+    await page.getByText("Camera source saved.",{exact:true}).waitFor();
+    assert.deepEqual(calls[1].body,{name:"Garden camera",url:"http://192.168.10.8/snapshot.jpg",username:"demo-user",password:"demo-password"});
+    assert.equal(await page.locator("input[type=password]").count(),0);
+    await picker.selectOption("55555555-5555-4555-8555-555555555555");
+    assert.equal(calls.length,2);
+    await page.getByRole("button",{name:"Edit camera source"}).click();
+    assert.equal(await page.getByLabel("Credentials",{exact:true}).inputValue(),"keep");
+    assert.equal(await page.locator("input[type=password]").count(),0);
+    await page.getByLabel("Camera name").fill("Garden renamed");
+    await page.getByRole("button",{name:"Save camera source"}).click();
+    await page.getByRole("button",{name:"Save camera source"}).waitFor({state:"hidden"});
+    await page.getByText("Camera source saved.",{exact:true}).waitFor();
+    assert.deepEqual(calls[2].body,{name:"Garden renamed"});
+    await page.getByRole("button",{name:"Save assignment"}).click();
+    await page.getByText("Camera assignment saved.",{exact:true}).waitFor();
+    assert.deepEqual(calls[3].body,{source_id:"55555555-5555-4555-8555-555555555555"});
+    await page.reload();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    assert.equal(await picker.inputValue(),"55555555-5555-4555-8555-555555555555");
+  });
+});
+
+
+test("explicit camera test shows a locally returned JPEG and actionable failure without a fabricated reading",async()=>{
+  await withPage(1200,"en-US",async({page,calls,setCaptureError})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    await page.getByLabel("Camera source",{exact:true}).selectOption("44444444-4444-4444-8444-444444444444");
+    assert.equal(calls.length,0);
+    await page.getByRole("button",{name:"Test camera",exact:true}).click();
+    const image=page.getByRole("img",{name:"Camera test image"});
+    await image.waitFor();
+    assert.equal(await image.evaluate(img=>img.naturalWidth),4);
+    assert.equal(await image.evaluate(img=>img.naturalHeight),3);
+    assert.match(await image.getAttribute("src"),/^data:image\/jpeg;base64,/);
+    assert.deepEqual(calls[0],{method:"POST",body:{}});
+    setCaptureError("camera_auth");
+    await page.getByRole("button",{name:"Test camera",exact:true}).click();
+    await page.getByText("Camera authentication failed. Check the stored credentials.",{exact:true}).waitFor();
+    assert.equal(await image.count(),0);
+    setCaptureError("camera_timeout");
+    await page.getByRole("button",{name:"Test camera",exact:true}).click();
+    await page.getByText("The camera did not respond in time. Check the connection and try again.",{exact:true}).waitFor();
+    await page.getByRole("tab",{name:"Overview"}).click();
+    await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
+    assert.equal(calls.length,3);
+  });
+});
+
+
+test("demo reference upload is explicit, isolated and reloadable as local JPEG",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByText("No reference image stored.",{exact:true}).waitFor();
+    const file=page.getByLabel("Upload JPEG reference");
+    await file.setInputFiles({name:"not-jpeg.png",mimeType:"image/png",buffer:Buffer.from("not jpeg")});
+    await page.getByText("Select a JPEG image.",{exact:true}).waitFor();
+    assert.equal(calls.length,0);
+    await file.setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    assert.equal(calls.length,0);
+    await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    const image=page.getByRole("img",{name:"Stored reference image"});
+    await image.waitFor();
+    assert.equal(await image.evaluate(img=>img.naturalWidth),4);
+    assert.deepEqual(calls[0],{method:"POST",contentType:"image/jpeg",uploadHeader:"1",bytes:testJpeg.length});
+    await page.reload();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await image.waitFor();
+    assert.equal(await image.evaluate(img=>img.naturalHeight),3);
+    await page.getByRole("tab",{name:"Overview"}).click();
+    await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
+    assert.equal(calls.length,1);
+  });
+});
+
+
+test("camera URLs reject unsafe forms and changing a credentialed authority requires an explicit choice",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    await page.getByRole("button",{name:"New camera source"}).click();
+    await page.getByLabel("Camera name").fill("Private camera");
+    for(const url of ["https://example.com/image.jpg","http://127.0.0.1/snapshot","http://user:secret@192.168.10.8/snapshot","http://192.168.10.8/image?token=secret","ftp://192.168.10.8/image"]){
+      await page.getByLabel("Snapshot URL").fill(url);
+      await page.getByRole("button",{name:"Save camera source"}).click();
+      await page.getByText("Use a local HTTP(S) snapshot URL without credentials, query or fragment.",{exact:true}).waitFor();
+      assert.equal(calls.length,0);
+    }
+    await page.getByLabel("Snapshot URL").fill("http://192.168.10.8:80");
+    await page.getByLabel("Credentials",{exact:true}).selectOption("replace");
+    await page.getByLabel("Camera username").fill("camera-user");
+    await page.getByLabel("Camera password").fill("camera-secret");
+    await page.getByRole("button",{name:"Save camera source"}).click();
+    await page.getByRole("button",{name:"Save camera source"}).waitFor({state:"hidden"});
+    assert.equal(calls[0].body.url,"http://192.168.10.8/");
+    await page.getByLabel("Camera source",{exact:true}).selectOption("55555555-5555-4555-8555-555555555555");
+    await page.getByRole("button",{name:"Edit camera source"}).click();
+    await page.getByLabel("Snapshot URL").fill("http://192.168.10.9/");
+    await page.getByRole("button",{name:"Save camera source"}).click();
+    await page.getByText("Changing the camera address requires replacing or removing the stored credentials.",{exact:true}).waitFor();
+    assert.equal(calls.length,1);
+    await page.getByLabel("Credentials",{exact:true}).selectOption("clear");
+    await page.getByRole("button",{name:"Save camera source"}).click();
+    await page.getByRole("button",{name:"Save camera source"}).waitFor({state:"hidden"});
+    assert.deepEqual(calls[1].body,{url:"http://192.168.10.9/",username:null,password:null});
+  });
+});
+
+
+test("an in-flight camera test on one meter never blocks or paints another meter",async()=>{
+  await withPage(1200,"en-US",async({page,calls,setCaptureDelay})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    await page.getByLabel("Camera source",{exact:true}).selectOption("44444444-4444-4444-8444-444444444444");
+    setCaptureDelay();
+    await page.getByRole("button",{name:"Test camera",exact:true}).click();
+    await page.getByText("Loading snapshot…",{exact:true}).waitFor();
+    await page.getByRole("button",{name:/Second meter/}).click();
+    await page.getByRole("heading",{name:"Second meter",exact:true}).waitFor();
+    await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    await page.waitForTimeout(500);
+    assert.equal(await page.getByRole("img",{name:"Camera test image"}).count(),0);
+    assert.equal(await page.getByRole("heading",{name:"Second meter",exact:true}).count(),1);
+    assert.equal(calls.length,1);
+  },{second:true});
 });

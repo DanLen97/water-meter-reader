@@ -110,3 +110,18 @@ input,select {width:100%;min-width:0;padding:8px}
   .toast {right:10px;bottom:10px;max-width:calc(100vw - 20px)}
 }
 @media (prefers-reduced-motion: reduce) { * {scroll-behavior:auto !important} }
+
+/* Camera and reference panels keep the same compact, flat meter workspace. */
+.source-workspace {display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1.3fr);gap:24px;align-items:start}
+.source-main,.source-preview {min-width:0}
+.source-actions {display:flex;flex-wrap:wrap;gap:6px;margin:12px 0}
+.source-editor {border-top:1px solid var(--line);margin-top:16px;padding-top:16px}
+.source-preview-head {display:flex;justify-content:space-between;align-items:center;gap:8px;margin-bottom:10px}
+.image-panel {min-height:180px;display:grid;place-items:center;overflow:hidden;border:1px solid var(--line);background:var(--rail);padding:12px;text-align:center}
+.image-panel img {display:block;max-width:100%;max-height:520px;object-fit:contain}
+.image-panel .source-error {color:var(--bad);overflow-wrap:anywhere}
+.source-preview>p {margin-top:6px}
+@media(max-width:850px){.source-workspace{grid-template-columns:1fr;gap:18px}}
+
+.source-main .source-error {color:var(--bad);overflow-wrap:anywhere;}
+.source-preview>h2 {margin-bottom:10px;}

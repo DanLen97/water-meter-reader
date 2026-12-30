@@ -53,10 +53,11 @@ function meterRecord(value) {
   if(!value || typeof value !== "object" || Array.isArray(value) ||
      typeof value.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.id) ||
      typeof value.name !== "string" || !value.name.trim() || value.name!==value.name.trim() || /[\p{Cc}]/u.test(value.name) || Array.from(value.name).length > 100 || value.mode !== "demo" ||
-     !(value.baseline_m3 === null || canonicalDecimal(value.baseline_m3) === value.baseline_m3)) {
+     !(value.baseline_m3 === null || canonicalDecimal(value.baseline_m3) === value.baseline_m3) ||
+     !(value.source_id===undefined||value.source_id===null||isId(value.source_id))) {
     throw new Error("invalid meter response");
   }
-  return {id:value.id,name:value.name,mode:"demo",baseline_m3:value.baseline_m3};
+  return {id:value.id,name:value.name,mode:"demo",baseline_m3:value.baseline_m3,source_id:value.source_id??null};
 }
 async function request(path, method = "GET", data, signal) {
   const controller=new AbortController();
@@ -74,7 +75,7 @@ async function request(path, method = "GET", data, signal) {
   }finally{clearTimeout(timeout);signal?.removeEventListener("abort",cancel);}
 }
 const meterUrl = id => API+"/"+encodeURIComponent(id);
-const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,drafts:new Map(),uncertainSaves:new Set(),formError:null,wizard:null};
+const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,drafts:new Map(),uncertainSaves:new Set(),formError:null,wizard:null,configStep:4};
 let loadSequence = 0, selectionController, toastTimer;
 
 function showToast(message) {
@@ -106,7 +107,7 @@ async function selectMeter(id) {
   const turn=++loadSequence;
   selectionController?.abort();
   selectionController=new AbortController();
-  state.selectedId=id;state.record=null;state.error=null;state.loading=true;state.page="meter";state.tab="overview";state.formError=null;
+  state.selectedId=id;state.record=null;state.error=null;state.loading=true;state.page="meter";state.tab="overview";state.formError=null;state.configStep=4;cameraState.editor=null;
   render();
   try {
     const value=meterRecord(await request(meterUrl(id),"GET",undefined,selectionController.signal));
@@ -144,7 +145,7 @@ async function loadMeters() {
 function openIntegration() {
   if(state.loading||state.mutation)return;
   ++loadSequence;selectionController?.abort();
-  state.loading=false;state.error=null;state.page="integration";render();
+  state.loading=false;state.error=null;state.page="integration";cameraState.editor=null;render();
 }
 function meterNavigation() {
   const desktop=element("div",{className:"desktop-nav"},
@@ -205,6 +206,7 @@ function normalizeDraft(draft) {
   return {value:{name,baseline_m3:baseline}};
 }
 function formErrorMessage(error) {
+  const cameraMessage=cameraFormMessage(error);if(cameraMessage)return cameraMessage;
   if(error==="name")return t("Gib einen Zählernamen mit 1–100 Zeichen ein.","Enter a meter name of 1–100 characters.");
   if(error==="baseline")return t("Gib einen gültigen nichtnegativen Dezimalwert mit höchstens sechs Nachkommastellen ein.","Enter a valid nonnegative decimal with at most six fractional digits.");
   if(error==="create")return t("Anlegen fehlgeschlagen. Die Einrichtung bleibt erhalten.","Creation failed. Your setup is retained.");
@@ -246,13 +248,338 @@ async function saveConfiguration(record,draft) {
   }
   finally{state.mutation=false;render();}
 }
+const SOURCES_API="/api/v1/sources";
+const cameraState={sources:[],loaded:false,loading:false,error:false,choices:new Map(),editor:null,capture:null,references:new Map()};
+const sourceUrl=id=>SOURCES_API+"/"+encodeURIComponent(id);
+const isId=value=>typeof value==="string"&&/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value);
+function normalizeCameraUrl(value) {
+  if(typeof value!=="string"||!value||value.length>1024||value!==value.trim()||/[^\x21-\x7e]/.test(value)||value.includes("\\")||value.includes("?")||value.includes("#"))return null;
+  const parsed=/^(https?):\/\/(\[[0-9a-f:]+\]|[0-9.]+)(?::([0-9]+))?(\/.*)?$/i.exec(value);
+  if(!parsed)return null;
+  const [,scheme,host,port,path="/"]=parsed;
+  if(port!==undefined&&(!/^[0-9]{1,5}$/.test(port)||Number(port)<1||Number(port)>65535))return null;
+  if(!/^(?:[A-Za-z0-9._~!$&'()*+,;=:@\/-]|%[0-9a-f]{2})*$/i.test(path)||/%(?:0[0-9a-f]|1[0-9a-f]|7f|5c|3f|23)/i.test(path))return null;
+  try {
+    const url=new URL(value);
+    if(host.startsWith("[")){
+      if(!/^\[f[cd][0-9a-f]{2}:/i.test(url.hostname))return null;
+    }else{
+      const octets=host.split(".");
+      if(octets.length!==4||octets.some(x=>!/^(?:0|[1-9][0-9]{0,2})$/.test(x)||Number(x)>255))return null;
+      const [a,b]=octets.map(Number);
+      if(!(a===10||(a===172&&b>=16&&b<=31)||(a===192&&b===168)))return null;
+    }
+    // Preserve the path; normalize only scheme, literal host, and effective port.
+    return scheme.toLowerCase()+"://"+url.host+path;
+  }catch{return null;}
+}
+function cameraUrlValid(value){return normalizeCameraUrl(value)!==null;}
+
+function sourceRecord(value) {
+  if(!value||typeof value!=="object"||Array.isArray(value)||!isId(value.id)||typeof value.name!=="string"||
+     !value.name||value.name!==value.name.trim()||Array.from(value.name).length>100||/[\p{Cc}\p{Cs}]/u.test(value.name)||
+     !cameraUrlValid(value.url)||typeof value.has_credentials!=="boolean")throw new Error("invalid camera source response");
+  // Only the four explicitly public fields; never retain an unexpected secret.
+  return {id:value.id,name:value.name,url:value.url,has_credentials:value.has_credentials};
+}
+function sourceChoice(record) {
+  if(!cameraState.choices.has(record.id))cameraState.choices.set(record.id,record.source_id);
+  return cameraState.choices.get(record.id);
+}
+function activeCameraView() {
+  return state.page==="meter"&&state.tab==="config"&&state.configStep===0&&!!state.record;
+}
+async function loadSources() {
+  if(cameraState.loading)return;
+  cameraState.loading=true;cameraState.error=false;if(activeCameraView())render();
+  try{
+    const result=await request(SOURCES_API);
+    if(!result||!Array.isArray(result.sources))throw new Error("invalid camera collection");
+    const sources=result.sources.map(sourceRecord);
+    if(new Set(sources.map(s=>s.id)).size!==sources.length)throw new Error("duplicate camera");
+    cameraState.sources=sources;cameraState.loaded=true;
+  }catch{cameraState.error=true;cameraState.loaded=false;}
+  finally{cameraState.loading=false;if(activeCameraView())render();}
+}
+function selectConfigStep(index) {
+  if(state.mutation||![0,1,4].includes(index))return;
+  cameraState.editor=null;state.formError=null;state.configStep=index;render();
+  if(index===0&&!cameraState.loaded&&!cameraState.loading)loadSources();
+  if(index===1&&state.record&&!referenceEntry(state.record.id).loaded)loadReference(state.record);
+}
+function editSource(source=null) {
+  if(state.mutation||!cameraState.loaded)return;
+  cameraState.editor={sourceId:source?.id??null,name:source?.name??"",url:source?.url??"",credentialMode:source?"keep":"none",uncertain:false};
+  state.formError=null;render();
+}
+function cameraFormMessage(error) {
+  const values={
+    camera_name:t("Gib einen Kameranamen mit 1–100 Zeichen ein.","Enter a camera name of 1–100 characters."),
+    camera_url:t("Verwende eine lokale HTTP(S)-Snapshot-URL ohne Anmeldedaten, Query oder Fragment.","Use a local HTTP(S) snapshot URL without credentials, query or fragment."),
+    camera_credentials:t("Gib einen gültigen Benutzernamen und ein Passwort ein oder wähle keine Anmeldedaten.","Enter a valid username and password or choose no credentials."),
+    camera_authority:t("Bei einer geänderten Kamera-Adresse müssen die gespeicherten Anmeldedaten ersetzt oder entfernt werden.","Changing the camera address requires replacing or removing the stored credentials."),
+    camera_save:t("Die Kameraquelle konnte nicht gespeichert werden. Prüfe URL und Anmeldedaten.","The camera source could not be saved. Check the URL and credentials."),
+    camera_uncertain:t("Speichern der Kameraquelle konnte nicht bestätigt werden. Lade die Seite neu und prüfe die Quellen.","Camera source save could not be confirmed. Reload the page and review sources."),
+    assignment_save:t("Die Kamerazuordnung konnte nicht gespeichert werden.","The camera assignment could not be saved.")
+  };
+  return values[error]??"";
+}
+function sourceEditorView(editor) {
+  const form=element("form",{className:"source-editor",novalidate:"",onSubmit:event=>{event.preventDefault();saveSource(editor,event.currentTarget);}},
+    element("h3",{},editor.sourceId?t("Kameraquelle bearbeiten","Edit camera source"):t("Neue Kameraquelle","New camera source")),
+    field(t("Kameraname","Camera name"),"camera-name",editor.name,v=>{editor.name=v;},{autocomplete:"off",maxlength:400}),
+    field(t("Snapshot-URL","Snapshot URL"),"camera-url",editor.url,v=>{editor.url=v;},{autocomplete:"off",maxlength:1024}),
+    paragraph(t("Private IP-Adresse mit HTTP(S), z. B. http://192.168.1.20/snapshot.jpg. Keine Anmeldedaten im URL, Query oder Fragment.","Private IP address over HTTP(S), e.g. http://192.168.1.20/snapshot.jpg. No credentials in the URL, query or fragment."),"muted small"));
+  const credentials=element("select",{id:"camera-credentials",disabled:state.mutation,onChange:event=>{editor.credentialMode=event.target.value;render();}},
+    ...(editor.sourceId?[element("option",{value:"keep"},t("Gespeicherte beibehalten","Keep stored credentials"))]:[element("option",{value:"none"},t("Keine Anmeldedaten","No credentials"))]),
+    element("option",{value:"replace"},t("Anmeldedaten eingeben","Enter credentials")),
+    ...(editor.sourceId?[element("option",{value:"clear"},t("Anmeldedaten entfernen","Remove credentials"))]:[]));
+  credentials.value=editor.credentialMode;
+  form.append(element("div",{className:"field"},element("label",{for:"camera-credentials"},t("Anmeldedaten","Credentials")),credentials));
+  if(editor.credentialMode==="replace")form.append(
+    element("div",{className:"field"},element("label",{for:"camera-username"},t("Kamera-Benutzername","Camera username")),
+      element("input",{id:"camera-username",type:"text",autocomplete:"off",disabled:state.mutation,maxlength:128})),
+    element("div",{className:"field"},element("label",{for:"camera-password"},t("Kamera-Passwort","Camera password")),
+      element("input",{id:"camera-password",type:"password",autocomplete:"new-password",disabled:state.mutation,maxlength:256})));
+  form.append(paragraph(t("Anmeldedaten werden nicht zurückgegeben oder angezeigt.","Credentials are never returned or displayed."),"muted small"),
+    element("div",{className:"form-footer"},
+      button(t("Abbrechen","Cancel"),()=>{cameraState.editor=null;state.formError=null;render();},{className:"quiet",disabled:state.mutation}),
+      element("button",{type:"submit",className:"primary",disabled:state.mutation||editor.uncertain},t("Kameraquelle speichern","Save camera source"))));
+  return form;
+}
+async function saveSource(editor,form) {
+  if(!activeCameraView()||cameraState.editor!==editor||state.mutation||editor.uncertain)return;
+  const name=editor.name.trim(),url=normalizeCameraUrl(editor.url.trim());
+  if(!name||Array.from(name).length>100||/[\p{Cc}\p{Cs}]/u.test(name)){state.formError="camera_name";render();return;}
+  if(url===null){state.formError="camera_url";render();return;}
+  const existing=cameraState.sources.find(s=>s.id===editor.sourceId);
+  if(existing?.has_credentials&&editor.credentialMode==="keep"&&new URL(existing.url).origin!==new URL(url).origin){state.formError="camera_authority";render();return;}
+  const desired={};
+  if(!existing||existing.name!==name)desired.name=name;
+  if(!existing||existing.url!==url)desired.url=url;
+  if(editor.credentialMode==="replace"){
+    const username=form.querySelector("#camera-username"),password=form.querySelector("#camera-password");
+    if(!username?.value||!password?.value||Array.from(username.value).length>128||Array.from(password.value).length>256||username.value.includes(":")||/[\p{Cc}\p{Cs}]/u.test(username.value+password.value)){state.formError="camera_credentials";render();return;}
+    desired.username=username.value;desired.password=password.value;
+    username.value="";password.value="";
+  }else if(editor.credentialMode==="clear"){desired.username=null;desired.password=null;}
+  if(!Object.keys(desired).length){cameraState.editor=null;state.formError=null;render();return;}
+  clearTimeout(toastTimer);toast.classList.remove("show");toast.textContent="";
+  state.mutation=true;state.formError=null;render();
+  try{
+    const saved=sourceRecord(await request(existing?sourceUrl(existing.id):SOURCES_API,existing?"PATCH":"POST",desired));
+    if((existing&&saved.id!==existing.id)||(!existing&&cameraState.sources.some(s=>s.id===saved.id))||saved.name!==name||saved.url!==url||
+      (editor.credentialMode==="replace"&&!saved.has_credentials)||(editor.credentialMode==="clear"&&saved.has_credentials))throw new Error("unconfirmed source save");
+    cameraState.sources=existing?cameraState.sources.map(s=>s.id===saved.id?saved:s):[...cameraState.sources,saved];
+    cameraState.capture=null;cameraState.editor=null;showToast(t("Kameraquelle gespeichert.","Camera source saved."));
+  }catch(error){state.formError=error.status&&error.status<500?"camera_save":"camera_uncertain";if(state.formError==="camera_uncertain")editor.uncertain=true;}
+  finally{delete desired.username;delete desired.password;state.mutation=false;render();}
+}
+async function saveAssignment(record) {
+  const choice=sourceChoice(record);
+  if(!activeCameraView()||!cameraState.loaded||state.mutation||state.uncertainSaves.has(record.id)||choice===record.source_id||
+    (choice!==null&&!cameraState.sources.some(s=>s.id===choice)))return;
+  clearTimeout(toastTimer);toast.classList.remove("show");toast.textContent="";
+  state.mutation=true;state.formError=null;render();
+  try{
+    const saved=meterRecord(await request(meterUrl(record.id),"PATCH",{source_id:choice}));
+    if(saved.id!==record.id||saved.source_id!==choice)throw new Error("unconfirmed camera assignment");
+    replaceRecord(saved);cameraState.choices.set(saved.id,saved.source_id);showToast(t("Kamerazuordnung gespeichert.","Camera assignment saved."));
+  }catch(error){
+    if(error.status&&error.status<500)state.formError="assignment_save";
+    else {state.uncertainSaves.add(record.id);state.formError="uncertain";}
+  }finally{state.mutation=false;render();}
+}
+const IMAGE_LIMIT=5*1024*1024;
+const cameraErrors=new Set(["camera_timeout","camera_busy","camera_connection","camera_auth","camera_http","camera_redirect","image_type","image_invalid","image_size","image_dimensions","invalid_source"]);
+function cameraError(code,status=0){const error=new Error(code);error.code=code;error.status=status;return error;}
+function cameraErrorText(code) {
+  const values={
+    camera_timeout:t("Die Kamera hat nicht rechtzeitig geantwortet. Prüfe die Verbindung und versuche es erneut.","The camera did not respond in time. Check the connection and try again."),
+    camera_busy:t("Der Kameradienst ist beschäftigt. Versuche es später erneut.","Camera service is busy. Try again later."),
+    camera_connection:t("Keine Verbindung zur Kamera. Prüfe IP-Adresse, Port und Netzwerk.","Unable to connect to the camera. Check the IP address, port and network."),
+    camera_auth:t("Kamera-Anmeldung fehlgeschlagen. Prüfe die gespeicherten Anmeldedaten.","Camera authentication failed. Check the stored credentials."),
+    camera_http:t("Die Kamera meldet einen HTTP-Fehler. Prüfe den Snapshot-Endpunkt.","The camera reported an HTTP error. Check the snapshot endpoint."),
+    camera_redirect:t("Die Kamera leitet auf eine andere URL um. Verwende den direkten Snapshot-Endpunkt.","The camera redirects to another URL. Use the direct snapshot endpoint."),
+    image_type:t("Die Antwort ist kein JPEG-Bild. Prüfe den Snapshot-Endpunkt.","The response is not a JPEG image. Check the snapshot endpoint."),
+    image_invalid:t("Das JPEG-Bild ist ungültig oder kann nicht dekodiert werden.","The JPEG image is invalid or cannot be decoded."),
+    image_size:t("Das Bild überschreitet 5 MiB. Verwende eine kleinere Aufnahme.","The image exceeds 5 MiB. Use a smaller snapshot."),
+    image_dimensions:t("Das Bild ist zu groß. Maximum: 4096 je Seite und 4 Megapixel.","The image dimensions are too large. Maximum: 4096 per side and 4 megapixels."),
+    invalid_source:t("Die Kameraquelle ist ungültig. Prüfe die lokale Snapshot-URL.","The camera source is invalid. Check the local snapshot URL.")
+  };
+  return values[code]??t("Das Bild konnte nicht geladen werden. Versuche es erneut.","Unable to load the image. Try again.");
+}
+async function imageExchange(path,{method="GET",body,headers={},expectNoContent=false}={}) {
+  const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),15000);
+  try{
+    const response=await fetch(path,{method,signal:controller.signal,mode:"same-origin",credentials:"same-origin",redirect:"error",cache:"no-store",
+      headers:{Accept:"image/jpeg, application/json",...headers},...(body!==undefined?{body}:{})});
+    if(!response.ok){
+      let code;
+      try{const data=await response.json();if(cameraErrors.has(data?.code))code=data.code;}catch{/* Unrecognized response is not displayed. */}
+      throw cameraError(code??"image_request",response.status);
+    }
+    if(expectNoContent){if(response.status!==204)throw cameraError("image_request",response.status);return null;}
+    if(response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()!=="image/jpeg")throw cameraError("image_type");
+    const length=response.headers.get("content-length");
+    if(length!==null&&Number(length)>IMAGE_LIMIT)throw cameraError("image_size");
+    if(!response.body)throw cameraError("image_invalid");
+    const reader=response.body.getReader(),chunks=[];let total=0;
+    try{
+      while(true){
+        const {done,value}=await reader.read();if(done)break;
+        total+=value.byteLength;if(total>IMAGE_LIMIT){await reader.cancel();throw cameraError("image_size");}
+        chunks.push(value);
+      }
+    }finally{reader.releaseLock();}
+    if(total<3)throw cameraError("image_invalid");
+    const blob=new Blob(chunks,{type:"image/jpeg"});
+    const signature=new Uint8Array(await blob.slice(0,3).arrayBuffer());
+    if(signature[0]!==255||signature[1]!==216||signature[2]!==255)throw cameraError("image_invalid");
+    const dataUrl=await new Promise((resolve,reject)=>{
+      const fileReader=new FileReader();fileReader.onload=()=>resolve(fileReader.result);fileReader.onerror=()=>reject(cameraError("image_invalid"));fileReader.readAsDataURL(blob);
+    });
+    const decoded=new Image();decoded.src=dataUrl;
+    try{await decoded.decode();}catch{throw cameraError("image_invalid");}
+    if(!decoded.naturalWidth||!decoded.naturalHeight||decoded.naturalWidth>4096||decoded.naturalHeight>4096||decoded.naturalWidth*decoded.naturalHeight>4000000)throw cameraError("image_dimensions");
+    const widthHeader=response.headers.get("X-WMR-Image-Width"),heightHeader=response.headers.get("X-WMR-Image-Height");
+    if((widthHeader!==null&&widthHeader!==String(decoded.naturalWidth))||(heightHeader!==null&&heightHeader!==String(decoded.naturalHeight)))throw cameraError("image_dimensions");
+    const etag=response.headers.get("ETag");
+    return {dataUrl,width:decoded.naturalWidth,height:decoded.naturalHeight,etag:etag&&/^"[0-9a-f]{64}"$/.test(etag)?etag:null};
+  }catch(error){if(controller.signal.aborted)throw cameraError("camera_timeout");throw error;}
+  finally{clearTimeout(timeout);}
+}
+function captureKey(record,source){return record.id+":"+source.id;}
+async function testCamera(record,source) {
+  if(!activeCameraView()||!cameraState.loaded||state.mutation||cameraState.editor||sourceChoice(record)!==source.id)return;
+  const key=captureKey(record,source);
+  if(cameraState.capture?.key===key&&cameraState.capture.pending)return;
+  const capture={key,pending:true,image:null,error:null};
+  cameraState.capture=capture;render();
+  try{capture.image=await imageExchange(sourceUrl(source.id)+"/capture",{method:"POST",body:"{}",headers:{"Content-Type":"application/json"}});}
+  catch(error){capture.error=error.code??"camera_connection";}
+  finally{capture.pending=false;if(cameraState.capture===capture&&activeCameraView())render();}
+}
+function captureView(record,source) {
+  const capture=source&&cameraState.capture?.key===captureKey(record,source)?cameraState.capture:null;
+  return element("div",{className:"source-preview"},
+    element("div",{className:"source-preview-head"},element("h2",{},t("Kameratest","Camera test")),
+      button(t("Kamera testen","Test camera"),()=>testCamera(record,source),{disabled:!source||!cameraState.loaded||state.mutation||!!cameraState.editor||!!capture?.pending})),
+    element("div",{className:"image-panel"},
+      capture?.image?element("img",{src:capture.image.dataUrl,alt:t("Kamera-Testbild","Camera test image")}):
+      capture?.pending?paragraph(t("Aufnahme wird geladen…","Loading snapshot…"),"muted"):
+      capture?.error?paragraph(cameraErrorText(capture.error),"source-error"):
+      paragraph(t("Eine gespeicherte Quelle auswählen und den Test starten.","Select a saved source and start the test."),"muted")),
+    paragraph(capture?.image?capture.image.width+" × "+capture.image.height+" px · "+t("Testaufnahme, keine Messung","Test snapshot, not a reading"):t("Die Testaufnahme wird nicht automatisch als Referenz gespeichert.","The test snapshot is not automatically stored as a reference."),"muted small"));
+}
+
+function cameraConfiguration(record) {
+  const choice=sourceChoice(record),source=cameraState.sources.find(s=>s.id===choice);
+  const testing=!!(source&&cameraState.capture?.key===captureKey(record,source)&&cameraState.capture.pending);
+  const picker=element("select",{id:"camera-source",disabled:state.mutation||cameraState.loading||!cameraState.loaded||!!cameraState.editor,onChange:event=>{
+    cameraState.choices.set(record.id,event.target.value||null);cameraState.capture=null;state.formError=null;render();
+  }},element("option",{value:""},t("Keine Kamera (Demo)","No camera (demo)")),cameraState.sources.map(s=>element("option",{value:s.id},s.name)));
+  if(choice&&!source)picker.append(element("option",{value:choice,disabled:true},t("Nicht verfügbare Quelle","Unavailable source")));
+  picker.value=choice??"";
+  const result=element("div",{className:"source-workspace"},
+    element("div",{className:"source-main"},
+      element("h2",{},t("Bildquelle","Image source")),
+      paragraph(t("Kameraquellen können mehreren Zählern zugeordnet werden. Die Kamera wird ausschließlich vom lokalen Dienst abgerufen.","Camera sources can be assigned to multiple meters. Only the local service contacts the camera."),"muted small"),
+      cameraState.loading?paragraph(t("Kameraquellen werden geladen…","Loading camera sources…"),"muted"):null,
+      cameraState.error?element("div",{className:"notice"},paragraph(t("Kameraquellen konnten nicht geladen werden.","Unable to load camera sources.")),button(t("Erneut versuchen","Retry"),loadSources)):null,
+      element("div",{className:"field"},element("label",{for:"camera-source"},t("Kameraquelle","Camera source")),picker),
+      source?paragraph(source.has_credentials?t("Anmeldedaten gespeichert.","Credentials stored."):t("Keine Anmeldedaten gespeichert.","No credentials stored."),"muted small"):null,
+      element("div",{className:"source-actions"},
+        button(t("Zuordnung speichern","Save assignment"),()=>saveAssignment(record),{className:"primary",disabled:state.mutation||!cameraState.loaded||choice===record.source_id||!!cameraState.editor||testing||state.uncertainSaves.has(record.id)}),
+        button(t("Neue Kameraquelle","New camera source"),()=>editSource(),{disabled:state.mutation||!cameraState.loaded||!!cameraState.editor||testing}),
+        source?button(t("Kameraquelle bearbeiten","Edit camera source"),()=>editSource(source),{disabled:state.mutation||!!cameraState.editor||testing}):null),
+      cameraState.editor?sourceEditorView(cameraState.editor):null),
+    captureView(record,source));
+  return result;
+}
+
+function activeReferenceView(id) {
+  return state.page==="meter"&&state.tab==="config"&&state.configStep===1&&state.record?.id===id;
+}
+function referenceEntry(id) {
+  if(!cameraState.references.has(id))cameraState.references.set(id,{loaded:false,pending:false,image:null,error:null,file:null,uncertain:false});
+  return cameraState.references.get(id);
+}
+async function fetchStoredReference(id,entry) {
+  entry.image=null;entry.error=null;
+  try{
+    entry.image=await imageExchange(meterUrl(id)+"/reference");
+    entry.loaded=true;entry.uncertain=false;
+  }catch(error){
+    if(error.status===404){entry.loaded=true;entry.uncertain=false;}
+    else{entry.loaded=false;entry.error=error.code??"image_request";}
+  }
+}
+async function loadReference(record) {
+  const entry=referenceEntry(record.id);
+  if(entry.pending)return;
+  entry.pending=true;if(activeReferenceView(record.id))render();
+  try{await fetchStoredReference(record.id,entry);}
+  finally{entry.pending=false;if(activeReferenceView(record.id))render();}
+}
+function chooseReferenceFile(entry,file) {
+  entry.file=null;entry.error=null;
+  if(file){
+    if(file.type!=="image/jpeg")entry.error="upload_type";
+    else if(!file.size)entry.error="image_invalid";
+    else if(file.size>IMAGE_LIMIT)entry.error="image_size";
+    else entry.file=file;
+  }
+  render();
+}
+async function uploadReference(record,entry) {
+  if(!activeReferenceView(record.id)||record.mode!=="demo"||!entry.loaded||entry.pending||entry.uncertain||!entry.file)return;
+  const file=entry.file;entry.pending=true;entry.error=null;render();
+  try{
+    await imageExchange(meterUrl(record.id)+"/reference",{method:"POST",body:file,
+      headers:{"Content-Type":"image/jpeg","X-WMR-Upload":"1"},expectNoContent:true});
+    entry.file=null;
+    await fetchStoredReference(record.id,entry);
+    if(activeReferenceView(record.id))showToast(t("Referenzbild gespeichert.","Reference image stored."));
+  }catch(error){
+    entry.error=error.code??"image_request";
+    if(!error.status||error.status>=500){entry.uncertain=true;entry.image=null;entry.loaded=false;}
+  }finally{entry.pending=false;if(activeReferenceView(record.id))render();}
+}
+function referenceView(record) {
+  const entry=referenceEntry(record.id);
+  return element("div",{className:"source-workspace"},
+    element("div",{className:"source-main"},
+      element("h2",{},t("Referenzbild","Reference image")),
+      paragraph(t("Lade ein unabhängiges JPEG für diesen Demo-Zähler hoch. Kamera-Testbilder werden nicht automatisch als Referenz übernommen.","Upload an independent JPEG for this demo meter. Camera test images are not automatically used as references."),"muted small"),
+      element("div",{className:"field"},element("label",{for:"reference-file"},t("JPEG-Referenz hochladen","Upload JPEG reference")),
+        element("input",{id:"reference-file",type:"file",accept:"image/jpeg,.jpg,.jpeg",disabled:entry.pending||state.mutation||entry.uncertain,onChange:event=>chooseReferenceFile(entry,event.target.files?.[0])})),
+      entry.file?paragraph(t("Ausgewählt: ","Selected: ")+entry.file.name,"muted small"):null,
+      paragraph(t("Maximal 5 MiB, 4096 Pixel je Seite und 4 Megapixel.","Maximum 5 MiB, 4096 pixels per side and 4 megapixels."),"muted small"),
+      element("div",{className:"source-actions"},
+        button(t("Referenz speichern","Store reference"),()=>uploadReference(record,entry),{className:"primary",disabled:!entry.file||!entry.loaded||entry.pending||entry.uncertain||state.mutation}),
+        button(t("Neu laden","Reload reference"),()=>loadReference(record),{disabled:entry.pending||state.mutation})),
+      entry.error?paragraph(entry.error==="upload_type"?t("Wähle ein JPEG-Bild aus.","Select a JPEG image."):cameraErrorText(entry.error),"source-error"):null,
+      entry.uncertain?paragraph(t("Speichern konnte nicht bestätigt werden. Lade das gespeicherte Referenzbild vor einem weiteren Upload neu.","Upload could not be confirmed. Reload the stored reference before another upload."),"notice"):null),
+    element("div",{className:"source-preview"},
+      element("h2",{},t("Gespeicherte Referenz","Stored reference")),
+      element("div",{className:"image-panel"},
+        entry.pending?paragraph(t("Referenz wird geladen…","Loading reference…"),"muted"):
+        entry.image?element("img",{src:entry.image.dataUrl,alt:t("Gespeichertes Referenzbild","Stored reference image")}):
+        entry.loaded?paragraph(t("Kein Referenzbild gespeichert.","No reference image stored."),"muted"):
+        paragraph(t("Referenzbild nicht verfügbar.","Reference image unavailable."),"muted")),
+      entry.image?paragraph(entry.image.width+" × "+entry.image.height+" px · "+t("Keine Messung, noch keine Kalibrierung","Not a reading; not yet calibrated"),"muted small"):null));
+}
+
 function configView(record) {
   const draft=draftFor(record);
   const uncertain=state.uncertainSaves.has(record.id);
   const steps=[t("Bildquelle","Image source"),t("Referenz","Reference"),t("Ziffernwerk","Roller digits"),t("Zeiger","Analog dials"),t("Betrieb","Operation")];
   const stepper=element("nav",{className:"stepper","aria-label":t("Konfigurationsschritte","Configuration steps")},
-    steps.map((label,i)=>button("",()=>{},{disabled:i!==4,"aria-current":i===4?"step":"false",title:i!==4?t("Noch nicht verfügbar","Not yet available"):label})));
-  [...stepper.children].forEach((node,i)=>node.append(element("span",{},String(i+1)),steps[i]));
+    steps.map((label,i)=>button("",()=>selectConfigStep(i),{disabled:state.mutation||![0,1,4].includes(i),"aria-current":i===state.configStep?"step":"false",title:![0,1,4].includes(i)?t("Noch nicht verfügbar","Not yet available"):label})));
+  [...stepper.children].forEach((node,i)=>node.append(element("span",{},String(i+1))," "+steps[i]));
+  if(state.configStep===0)return element("div",{className:"content"},stepper,cameraConfiguration(record));
+  if(state.configStep===1)return element("div",{className:"content"},stepper,referenceView(record));
   const form=element("form",{className:"form-area",novalidate:"",onSubmit:event=>{event.preventDefault();saveConfiguration(record,draft);}},
     element("h2",{},t("Demo-Konfiguration","Demo configuration")),
     paragraph(t("Bildquelle, Kalibrierung und automatische Erkennung sind in dieser Version noch nicht verfügbar.","Image source, calibration and automatic recognition are not available in this version yet."),"muted small"),
@@ -261,7 +588,7 @@ function configView(record) {
   return element("div",{className:"content"},stepper,form);
 }
 
-function selectTab(tab,focus=false) { if(state.mutation)return;state.tab=tab;state.formError=null;render();if(focus)document.getElementById("tab-"+tab)?.focus(); }
+function selectTab(tab,focus=false) { if(state.mutation)return;state.tab=tab;state.formError=null;if(tab!=="config")cameraState.editor=null;render();if(tab==="config"&&state.configStep===0&&!cameraState.loaded&&!cameraState.loading)loadSources();if(tab==="config"&&state.configStep===1&&state.record&&!referenceEntry(state.record.id).loaded)loadReference(state.record);if(focus)document.getElementById("tab-"+tab)?.focus(); }
 function tabKey(event,tabs,key){
   const index=tabs.findIndex(([id])=>id===key);let next;
   if(event.key==="ArrowRight")next=(index+1)%tabs.length;
@@ -287,6 +614,7 @@ function detailView() {
 }
 function openWizard() {
   if(state.loading||state.error||state.mutation)return;
+  cameraState.editor=null;
   state.wizard={step:0,name:"",baseline:"",previousPage:state.page,previousTab:state.tab,uncertain:false};
   state.page="wizard";state.formError=null;render();
 }
