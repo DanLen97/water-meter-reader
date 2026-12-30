@@ -296,7 +296,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     assert.equal(Number(await page.getByLabel("Y (%)",{exact:true}).inputValue()),10);
     // Exercise both real pointer hit targets on the rotated image, then use
     // exact fields for the literal stored geometry (mouse pixels are discrete).
-    const moving=page.locator('.calibration-canvas [data-gesture="move"][aria-label="Digit 1"]');
+    const moving=page.locator('.calibration-canvas [data-gesture="move"][aria-label="Region overlay: Digit 1"]');
     await moving.scrollIntoViewIfNeeded();
     let box=await moving.boundingBox();assert(box&&box.width>15);
     await page.mouse.move(box.x+box.width/2,box.y+box.height/2);

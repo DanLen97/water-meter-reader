@@ -22,6 +22,14 @@ PUBLIC_BUILD_FILES = {
     "web/app.js",
     "web/calibration-geometry.mjs",
     "web/styles.css",
+    "reader/roller.py",
+    "reader/tesseract_roller.py",
+    "reader/digit_calibration.py",
+    "reader/recognition_diagnostic.py",
+    "reader/region_crop.py",
+    "reader/dials.py",
+    "reader/dial_calibration.py",
+    "web/recognition-diagnostic.mjs",
 }
 
 

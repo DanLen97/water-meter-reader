@@ -149,3 +149,19 @@ def test_thin_legible_stroke_only_explicit_diagnostic_uses_robust_contrast():
     assert diagnostic.candidate==1
     assert diagnostic.raw_candidate==1
     assert engine.calls==1
+
+def load_tests(loader, tests, pattern):
+    """Include the pure functions in the project's unittest discovery."""
+    import unittest
+    return unittest.TestSuite(unittest.FunctionTestCase(test) for test in (
+        test_settled_candidate_is_not_accepted_reading,
+        test_partial_roll_abstains_even_if_engine_would_return_nine,
+        test_bad_alignment_cannot_be_repaired_by_ocr,
+        test_raw_confidence_is_not_calibrated_probability,
+        test_unreadable_or_untrusted_engine_values_abstain,
+        test_blank_and_occluded_regions_fail_quality_gate,
+        test_bad_crop_dimensions_and_unconfirmed_polarity_fail_closed,
+        test_auto_polarity_both_known_contrast_shapes_and_uncertain_background,
+        test_diagnostic_raw_does_not_promote_quality_rejected_candidate,
+        test_thin_legible_stroke_only_explicit_diagnostic_uses_robust_contrast,
+    ))
