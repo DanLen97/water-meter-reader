@@ -1,0 +1,66 @@
+# Model card: experimental full-window roller recognition
+
+## Scope and status
+
+This card documents the selected **local, experimental** V2 full-window roller candidate. It is not a release, a production-qualified measurement model, or a claim that arbitrary water meters can be read reliably. Its intended use is local diagnosis and evaluation of an appropriately calibrated digit window. Automatic acceptance, cumulative consumption, and Home Assistant (HA) publication must remain gated independently of this model. Analog pointer recognition is separate and remains unqualified.
+
+The original PyTorch dense convolutional network and sequence heads were trained from scratch. V2 was fine-tuned only from the project's own V1. No external model weights or predictions were used for training or labeling. The model learns observed digit-window evidence, including partially rotated and transitioning wheels; its outputs are not a confirmed meter reading. This document does not distribute the model, training images, fonts or any other provider's material.
+
+## Candidate identity and interface
+
+| Field | Value |
+| --- | --- |
+| Candidate | Original full-window V2 |
+| SHA-256 | `af8c918e52da30baacab581cbf9ddce33ff08ed02e34c9469879127f5c8cb6ef` |
+| File size | 852,044 bytes |
+| Parameters | 211,666 |
+| Export | ONNX opset 17 |
+| Input | `[N, 1, 96, 384]`; darkest color channel, divided by 255 |
+| Outputs | `presence`, `digit`, `phase`, `center_offset` |
+
+The outputs describe candidate optical evidence and location, not a decimal fraction or a promise of an accurate total. A diagnostic confidence/evidence threshold is not a calibrated probability of correctness on physical meters. Missing, ambiguous, conflicting, or out-of-domain evidence must remain unresolved rather than be converted into a guessed reading. The model does not itself establish alignment, carry coherence, elapsed-time plausibility, rollover, or independent multi-frame agreement.
+
+## Training and data provenance
+
+The project produced its own synthetic and composite windows using local rendering and augmentations. Retained counts below describe the recorded datasets, not counts of independent physical meters or camera captures.
+
+| Training stage | Windows | Composition |
+| --- | ---: | --- |
+| V1 | 10,000 | 6,500 synthetic; 3,500 composite |
+| V2 | 25,000 | 15,000 cylindrical carry/half-rolled; 4,000 earlier synthetic; 6,000 composite |
+
+The V2 preparation included **50,716 partially rotated wheel phases**. The recorded split contains 5,545 unique training crop rows: 2,885 from Badger-55 slots and 2,660 from the dataset author's `real_integra` / `real_integra_bad_predictions` subsets. Only these two attributed image sources contributed training crops. GWF 832 was held out as a brand-generalization case and was not used for training. The recorded validation and test splits contain 869 and 1,424 crop rows respectively. Crop rows and augmented/composite windows are different accounting units and must not be added as independent physical observations.
+
+### Image sources and attribution
+
+- **“badger model 55 water-meter drum digits dataset. Three, 2026.”** [S3CUR/badger-55-watermeter](https://huggingface.co/datasets/S3CUR/badger-55-watermeter), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/).
+- **“Meter digit images by nliaudat”** — [nliaudat/digit-meter-dataset](https://huggingface.co/datasets/nliaudat/digit-meter-dataset), [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). The training input is limited to the author's `real_integra` and `real_integra_bad_predictions` crops; directory names do not indicate that external predictions were used as labels or weights.
+
+Source images were cropped, resized, converted to grayscale, augmented and/or composited for training. These changes do not replace the source attribution or source licenses. Source files are not checked into this repository.
+
+Synthetic numeral rendering used [Google Fonts](https://fonts.google.com/) families under the SIL Open Font License (OFL): Roboto, Roboto Mono, IBM Plex Mono, Atkinson Hyperlegible, Barlow and Share Tech Mono. The held-out font families were Oswald, Anton, Oxanium and Space Grotesk. Font files are not distributed here; their respective licenses remain separate.
+
+The project's own training implementation is intended to be licensed under MIT; the data and fonts remain separately licensed. This provenance record is not a legal determination about all possible downstream uses or redistribution. Any future distribution must retain applicable attribution and license notices and be reviewed for the material actually included.
+
+## Evaluation and limitations
+
+These are recorded local experiment results, using evidence threshold **0.8** for the composite evaluations. Each entry counts correct accepts, wrong accepts and rejects separately. A wrong accept is not a harmless confidence fluctuation: if promoted to a measurement it could corrupt consumption history.
+
+| Held-out evaluation | Version | Correct accepts | Wrong accepts | Rejects |
+| --- | --- | ---: | ---: | ---: |
+| Composite | V1 | 6,882 | 354 | 1,159 |
+| Composite | V2 | 7,078 | 272 | 1,045 |
+| Unseen GWF composite | V1 | 135 | 252 | 681 |
+| Unseen GWF composite | V2 | 183 | 280 | 605 |
+
+On the broader composite holdout V2 improved correct acceptance and reduced wrong accepts. On the unseen GWF holdout it accepted more correct cases **and more wrong cases**; 280 wrong accepts exceeded the 183 correct accepts. This is a severe real-world generalization warning. Neither the composite results nor synthetic carry and half-rolled imagery establish physical-meter reliability.
+
+On two owner-confirmed images depicting the same reading, V2 returned 16/16 correct digit decisions at evidence threshold 0.6, and 15/16 correct with one reject at 0.9. These are two related images, not independent observation bursts, independent physical meters, or qualification. No meter values or source images are published here. The result is a narrow local diagnostic check, not an accuracy estimate or a release gate.
+
+Recorded local CPU inference time was approximately 1.2–2.4 ms per window. This is not a full-service measurement on the target 2 GB server; it excludes image acquisition, decoding, alignment, calibration, evaluation, concurrency, storage and MQTT overhead.
+
+## Required qualification before production
+
+The candidate is diagnosis-only. Before any automatic acceptance or HA output, qualification must use independent, representative, labeled captures of the actual meter and camera configuration, including different values, genuine rolling/carry transitions, lighting, focus, occlusion and rejected or stale imagery. Evaluate wrong accepts and rejected cases explicitly, against the full alignment, complete-reading, multi-frame, plausibility and lifecycle contracts; do not lower an acceptance threshold merely to increase the number of predictions. Pointer support, end-to-end resource behavior on the target host and publication must be independently qualified.
+
+No raw training data, private user images, model weights, fonts, or release artifact are included with this documentation change.
