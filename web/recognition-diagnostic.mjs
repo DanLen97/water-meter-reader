@@ -79,17 +79,25 @@ function parseResponse(value,config,engine){
     if(matches.length!==1)throw new Error('invalid diagnostic region');
     const r=matches[0];
     if(!['candidate','uncertain','unreadable'].includes(r.status)||typeof r.reason!=='string'||!/^[a-z_]{1,48}$/.test(r.reason)||
-       !nullable(r.candidate,n=>Number.isInteger(n)&&n>=0&&n<=9)||!nullable(r.confidence,n=>finite(n,0,1))||!safeCrop(r.crop_jpeg_base64)||
+       !nullable(r.candidate,n=>Number.isInteger(n)&&n>=0&&n<=9)||!nullable(r.confidence,n=>finite(n,0,r.kind==="digit"&&engine==="phase"?1.001:1))||!safeCrop(r.crop_jpeg_base64)||
        (r.status!=='candidate'&&r.candidate!==null))throw new Error('invalid diagnostic evidence');
     if(r.status==='candidate'&&r.candidate===null)throw new Error('missing digit candidate');
     if(r.kind==='dial'&&['angle_deg','zero_angle_deg','uncertainty_deg','phase_deg'].some(k=>r[k]!==undefined&&!nullable(r[k],angle)))throw new Error('invalid dial evidence');
     if(r.kind==='dial'&&r.clockwise!==undefined&&typeof r.clockwise!=='boolean')throw new Error('invalid dial direction');
     if(r.kind==='digit'&&engine==='stock'&&!nullable(r.raw_candidate,digit))throw new Error('invalid raw OCR evidence');
     if(r.kind==='digit'&&engine==='phase'){
-      if(!nullable(r.raw_phase_tenth,phaseIndex)||!nullable(r.phase_tenth,phaseIndex)||!nullable(r.adjacent,adjacent)||
-         !nullable(r.group_mass,n=>finite(n,0,1.001))||!nullable(r.missing_mass,n=>finite(n,0,1))||
-         (r.adjacent!==null&&(r.candidate!==null||r.phase_tenth===null||r.phase_tenth<r.adjacent[0]*10+2||r.phase_tenth>r.adjacent[0]*10+8))||
-         (r.status==='candidate'&&(r.phase_tenth!==r.candidate*10||r.adjacent!==null)))throw new Error('invalid phase evidence');
+      const p=r.phase;
+      if(!object(p)||p.reason!==r.reason||p.candidate!==r.candidate||p.group_mass!==r.confidence||r.raw_candidate!==null||r.polarity!==null||
+         !['settled_candidate','transition_candidate','uncertain','unreadable'].includes(p.status)||
+         (p.status==='settled_candidate'?'candidate':p.status==='unreadable'?'unreadable':'uncertain')!==r.status||
+         !nullable(p.raw_phase_tenth,phaseIndex)||!nullable(p.phase_tenth,phaseIndex)||!nullable(p.adjacent,adjacent)||
+         !nullable(p.group_mass,n=>finite(n,0,1.001))||!nullable(p.missing_mass,n=>finite(n,0,1))||
+         !nullable(p.experimental_candidate,digit)||!nullable(p.experimental_adjacent,adjacent)||!nullable(p.experimental_phase_tenth,phaseIndex)||
+         (p.adjacent!==null&&(p.candidate!==null||p.phase_tenth===null||p.phase_tenth<p.adjacent[0]*10+2||p.phase_tenth>p.adjacent[0]*10+8))||
+         (p.status==='settled_candidate'&&(p.phase_tenth!==r.candidate*10||p.adjacent!==null))||
+         (p.status==='transition_candidate'&&p.adjacent===null)||
+         (p.experimental_candidate!==null&&(p.experimental_adjacent!==null||p.experimental_phase_tenth!==p.experimental_candidate*10))||
+         (p.experimental_adjacent!==null&&(p.experimental_phase_tenth===null||p.experimental_phase_tenth<p.experimental_adjacent[0]*10+2||p.experimental_phase_tenth>p.experimental_adjacent[0]*10+8)))throw new Error('invalid phase evidence');
     }
     if(r.kind==='digit'&&r.polarity!==undefined&&![null,'dark_on_light','light_on_dark'].includes(r.polarity))throw new Error('invalid polarity');
     return r;
@@ -131,10 +139,12 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
         else row.append(node('p',t('Kein eindeutiger Kandidat','No definite candidate'),'muted'));
         if(r.kind==='digit'&&engine==='stock'&&r.status!=='candidate'&&r.raw_candidate!==null)row.append(node('p',t('OCR-Rohwert (kein Kandidat)','Raw OCR (not a candidate)')+': '+r.raw_candidate,'muted small'));
         if(r.kind==='digit'&&engine==='phase'){
-          const fmt=value=>new Intl.NumberFormat(de?'de':'en',{minimumFractionDigits:1,maximumFractionDigits:1}).format(value/10);
-          if(r.raw_phase_tenth!==null)row.append(node('p',t('Walzenphase roh (keine Ziffer)','Raw wheel phase (not a digit)')+': '+fmt(r.raw_phase_tenth),'muted small'));
-          if(r.adjacent!==null)row.append(node('p',`${t('Benachbarte Ziffern','Adjacent digits')}: ${r.adjacent.join(' → ')} (${t('nicht aufgelöst','unresolved')})`));
-          for(const [key,label] of [['group_mass',t('Phasengruppen-Score','Phase group score')],['missing_mass',t('Fehlende Masse','Missing mass')]])if(r[key]!==null)row.append(node('p',`${label} (${t('keine Wahrscheinlichkeit','not a probability')}): ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:3}).format(r[key])} / 1`,'small'));
+          const p=r.phase;const fmt=value=>new Intl.NumberFormat(de?'de':'en',{minimumFractionDigits:1,maximumFractionDigits:1}).format(value/10);
+          if(p.raw_phase_tenth!==null)row.append(node('p',t('Walzenphase roh (keine Ziffer)','Raw wheel phase (not a digit)')+': '+fmt(p.raw_phase_tenth),'muted small'));
+          if(p.adjacent!==null)row.append(node('p',`${t('Benachbarte Ziffern','Adjacent digits')}: ${p.adjacent.join(' → ')} (${t('nicht aufgelöst','unresolved')})`));
+          for(const [key,label] of [['group_mass',t('Phasengruppen-Score','Phase group score')],['missing_mass',t('Fehlende Masse','Missing mass')]])if(p[key]!==null)row.append(node('p',`${label} (${t('keine Wahrscheinlichkeit','not a probability')}): ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:3}).format(p[key])} / 1`,'small'));
+          if(r.status!=='candidate'&&p.experimental_candidate!==null)row.append(node('p',`${t('Experimenteller Hinweis (nicht bestätigt)','Experimental hint (not confirmed)')}: ${p.experimental_candidate}`,'muted small'));
+          if(p.adjacent===null&&p.experimental_adjacent!==null)row.append(node('p',`${t('Experimenteller Übergang (nicht aufgelöst)','Experimental transition (unresolved)')}: ${p.experimental_adjacent.join(' → ')}`,'muted small'));
         }
         const reason=Object.hasOwn(reasonLabels,r.reason)?reasonLabels[r.reason]:null;row.append(node('p',reason?reason[de?0:1]:t('Keine verlässliche Detailauswertung','No reliable detailed evidence'),'muted small'));
         if(r.confidence!==null&&!(r.kind==='digit'&&engine==='phase'))row.append(node('p',`${t('OCR-Rohscore (keine Wahrscheinlichkeit)','Raw OCR score (not a probability)')}: ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:2}).format(r.confidence)} / 1`,'small'));
