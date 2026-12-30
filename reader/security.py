@@ -89,21 +89,26 @@ def _invalid_constant(_value):
     raise ValueError("Invalid JSON constant")
 
 
-async def json_body(request: Request) -> object:
-    content_types = request.headers.getlist("content-type")
-    if len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json":
-        raise HTTPException(415, "Content-Type must be application/json")
+async def read_bounded_body(request: Request, maximum_bytes: int) -> bytes:
     lengths = request.headers.getlist("content-length")
     if lengths:
         if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,20}", lengths[0]):
             raise HTTPException(400, "Invalid Content-Length")
-        if int(lengths[0]) > MAX_JSON_BYTES:
+        if int(lengths[0]) > maximum_bytes:
             raise HTTPException(413, "Request body too large")
     body = bytearray()
     async for chunk in request.stream():
-        if len(body) + len(chunk) > MAX_JSON_BYTES:
+        if len(body) + len(chunk) > maximum_bytes:
             raise HTTPException(413, "Request body too large")
         body.extend(chunk)
+    return bytes(body)
+
+
+async def json_body(request: Request) -> object:
+    content_types = request.headers.getlist("content-type")
+    if len(content_types) != 1 or content_types[0].split(";", 1)[0].strip().lower() != "application/json":
+        raise HTTPException(415, "Content-Type must be application/json")
+    body = await read_bounded_body(request, MAX_JSON_BYTES)
     try:
         return json.loads(body.decode("utf-8"), object_pairs_hook=_unique_pairs,
                           parse_constant=_invalid_constant)

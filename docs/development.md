@@ -4,8 +4,9 @@ This slice stores **demo configuration only**. All records have mode `demo`.
 The first database initialization creates one synthetic meter with a sample
 baseline of 12.345678 m³. A baseline is an editable demonstration value, not
 an automatically recognized reading, confirmed production measurement or
-consumption history. There is no camera acquisition, recognition, scheduler,
-Home Assistant or MQTT code in this slice.
+consumption history. Optional camera test snapshots and independent demo
+reference uploads are available; see [camera sources and references](camera-sources.md).
+There is no recognition, scheduler, Home Assistant or MQTT code in this slice.
 
 ## Start with Docker Compose
 
@@ -100,7 +101,7 @@ npm run test:service
 
 The target full-service resource goal remains approximately 150–250 MB RAM
 on a server with about 2 GB total RAM, not a measured guarantee. This demo
-does not exercise the future recognition, camera acquisition or multi-meter
+does not exercise the future recognition, scheduled acquisition or multi-meter
 workload. Those must be measured independently before claiming target-host
 resource usage or hardware accuracy.
 
@@ -126,12 +127,12 @@ uses binary floating point.
 | GET | `/api/v1/meters` | `{"meters":[record, ...]}` |
 | GET | `/api/v1/meters/{id}` | Record or 404 |
 | POST | `/api/v1/meters` | `{"name":"Demo","baseline_m3":null}`, returns record with 201 |
-| PATCH | `/api/v1/meters/{id}` | Either or both fields, omitted values preserved, returns record |
+| PATCH | `/api/v1/meters/{id}` | Partial settings including nullable camera `source_id`; omitted values preserved, returns record |
 
 Record example:
 
 ```json
-{"id":"00000000-0000-4000-8000-000000000001","name":"Demo meter","mode":"demo","baseline_m3":"12.345678"}
+{"id":"00000000-0000-4000-8000-000000000001","name":"Demo meter","mode":"demo","baseline_m3":"12.345678","source_id":null}
 ```
 
 Unknown fields (including an attempted mode change) and ambiguous JSON

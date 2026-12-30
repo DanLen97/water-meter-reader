@@ -33,7 +33,7 @@ class ApiTests(unittest.TestCase):
             response = client.post("/api/v1/meters", json={"name": "  Kitchen  ", "baseline_m3": "00012.000010"})
             self.assertEqual(response.status_code, 201)
             meter = response.json()
-            self.assertEqual(meter, {"id": meter["id"], "name": "Kitchen", "mode": "demo", "baseline_m3": "12.00001"})
+            self.assertEqual(meter, {"id": meter["id"], "name": "Kitchen", "mode": "demo", "baseline_m3": "12.00001", "source_id": None})
             path = f"/api/v1/meters/{meter['id']}"
             self.assertEqual(client.patch(path, json={"name": "Kitchen updated"}).json(), {**meter, "name": "Kitchen updated"})
         with self.client() as client:
@@ -136,5 +136,5 @@ class ApiTests(unittest.TestCase):
                     self.assertEqual(client.patch(path, json={"name": name}).status_code, 422)
         with self.client() as client:
             self.assertEqual(client.get(path).json()["name"], "💧" * 100)
-            self.assertIn({"id": meter["id"], "name": "💧" * 100, "mode": "demo", "baseline_m3": None},
+            self.assertIn({"id": meter["id"], "name": "💧" * 100, "mode": "demo", "baseline_m3": None, "source_id": None},
                           client.get("/api/v1/meters").json()["meters"])
