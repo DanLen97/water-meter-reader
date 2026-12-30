@@ -11,7 +11,7 @@ from .calibration import (CalibrationError, validate_orientation, orientation_fr
                           geometry_anchors, project_anchored_geometry, validate_operation, require_compatible_baseline)
 from .configuration import (default_state, encode_state, load_state, insert_state, save_state,
                             reference_meta, reference_dimensions, configuration_record, bump, record_manual_baseline,
-                            require_revision, ConfigurationConflict, baseline_issue)
+                            require_revision, ConfigurationConflict, baseline_issue, invalidate_baseline, source_revision)
 
 SEED_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -29,7 +29,7 @@ def record(row: sqlite3.Row) -> dict:
 
 def source_record(row: sqlite3.Row) -> dict:
     return {"id": row["id"], "name": row["name"], "url": row["url"],
-            "has_credentials": row["username"] is not None}
+            "has_credentials": row["username"] is not None, "revision":row["revision"]}
 
 
 class Store:
@@ -115,8 +115,26 @@ class Store:
                     )
                 """)
                 db.execute("CREATE INDEX manual_baseline_meter ON manual_baseline_events(meter_id,id)")
-                db.execute("PRAGMA user_version = 3")
-            elif version != 3:
+                version = 3
+            if version == 3:
+                db.execute("ALTER TABLE sources ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+                # Earlier prerelease v3 drafts could retain an old baseline
+                # flag after incompatible/incomplete geometry. Preserve all
+                # values and audit a required re-confirmation instead.
+                for meter in db.execute("SELECT * FROM meters").fetchall():
+                    state = load_state(db, meter["id"])
+                    reference = reference_meta(db, meter["id"])
+                    issue = baseline_issue(state, reference, meter["baseline_ml"])
+                    invalidated = state["baseline_confirmed"] and issue is not None
+                    if invalidated:
+                        invalidate_baseline(db, meter["id"], state, meter["baseline_ml"], issue)
+                    stale_geometry = (state["confirmed_geometry_revision"] is not None and
+                                      configuration_record(db, meter, state, reference)["calibration_status"] != "confirmed")
+                    if invalidated or stale_geometry:
+                        bump(state, geometry=stale_geometry)
+                        save_state(db, meter["id"], state)
+                db.execute("PRAGMA user_version = 4")
+            elif version != 4:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):
@@ -156,6 +174,8 @@ class Store:
             baseline_changed = baseline != original["baseline_ml"]
             if geometry_changed or baseline_changed or name != original["name"]:
                 state = load_state(db, meter_id)
+                if geometry_changed:
+                    invalidate_baseline(db, meter_id, state, original["baseline_ml"], "baseline_source_changed")
                 if baseline_changed:
                     state["baseline_confirmed"] = False
                     record_manual_baseline(db, meter_id, baseline, False,
@@ -171,6 +191,17 @@ class Store:
         if source_id is not None and db.execute("SELECT id FROM sources WHERE id = ?", (source_id,)).fetchone() is None:
             raise invalid_source("Camera source not found")
 
+    @staticmethod
+    def check_source_revision(db, source_id, expected):
+        if source_id is None:
+            if expected is not None:
+                raise CalibrationError("Unassigned source must have a null revision")
+            return
+        if type(expected) is not int or expected < 0:
+            raise CalibrationError("Selected camera source revision is required")
+        if source_revision(db, source_id) != expected:
+            raise ConfigurationConflict("Camera source changed; reselect and review before saving")
+
     def sources(self):
         with self.connect() as db:
             return [source_record(row) for row in db.execute("SELECT * FROM sources ORDER BY rowid")]
@@ -182,7 +213,7 @@ class Store:
 
     def private_source(self, source_id: str):
         with self.connect() as db:
-            row = db.execute("SELECT id, url, username, password FROM sources WHERE id = ?", (source_id,)).fetchone()
+            row = db.execute("SELECT id, url, username, password, revision FROM sources WHERE id = ?", (source_id,)).fetchone()
             return None if row is None else dict(row)
 
     def create_source(self, source_id, name, url, username=None, password=None):
@@ -190,7 +221,7 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT COUNT(*) FROM sources").fetchone()[0] >= 1000:
                 raise OverflowError("Camera source limit reached")
-            db.execute("INSERT INTO sources VALUES (?, ?, ?, ?, ?)", (source_id, name, url, username, password))
+            db.execute("INSERT INTO sources (id,name,url,username,password) VALUES (?, ?, ?, ?, ?)", (source_id, name, url, username, password))
             return source_record(db.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone())
 
     def update_source(self, source_id, changes):
@@ -203,13 +234,17 @@ class Store:
             if ("username" not in changes and previous["username"] is not None
                     and source_origin(url) != source_origin(previous["url"])):
                 raise invalid_source("Changing the camera origin requires replacing or clearing its credentials")
-            db.execute("UPDATE sources SET name=?, url=?, username=?, password=? WHERE id=?",
-                       (changes.get("name", previous["name"]), url,
-                        changes.get("username", previous["username"]),
-                        changes.get("password", previous["password"]), source_id))
-            if url != previous["url"]:
-                for linked in db.execute("SELECT id FROM meters WHERE source_id=?", (source_id,)).fetchall():
+            name = changes.get("name", previous["name"])
+            username = changes.get("username", previous["username"])
+            password = changes.get("password", previous["password"])
+            physical_changed = (url, username, password) != (previous["url"], previous["username"], previous["password"])
+            if physical_changed or name != previous["name"]:
+                db.execute("UPDATE sources SET name=?, url=?, username=?, password=?, revision=revision+1 WHERE id=?",
+                           (name, url, username, password, source_id))
+            if physical_changed:
+                for linked in db.execute("SELECT id,baseline_ml FROM meters WHERE source_id=?", (source_id,)).fetchall():
                     state = load_state(db, linked["id"])
+                    invalidate_baseline(db, linked["id"], state, linked["baseline_ml"], "baseline_source_changed")
                     bump(state, geometry=True)
                     save_state(db, linked["id"], state)
             return source_record(db.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone())
@@ -217,13 +252,15 @@ class Store:
     def put_reference(self, meter_id: str, image: VerifiedJpeg) -> bool:
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            if db.execute("SELECT id FROM meters WHERE id = ?", (meter_id,)).fetchone() is None:
+            meter = db.execute("SELECT id,baseline_ml FROM meters WHERE id = ?", (meter_id,)).fetchone()
+            if meter is None:
                 return False
             existing = reference_meta(db, meter_id)
             if existing is None or existing["digest"] != image.digest:
                 self._write_reference(db, meter_id, image)
                 state = load_state(db, meter_id)
                 state.update(digits=[], dials=[], anchors={})
+                invalidate_baseline(db, meter_id, state, meter["baseline_ml"], "baseline_geometry_incomplete")
                 bump(state, geometry=True)
                 save_state(db, meter_id, state)
             return True
@@ -240,7 +277,7 @@ class Store:
             meter = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
             if meter is None:
                 return None
-            return configuration_record(meter, load_state(db, meter_id), reference_meta(db, meter_id))
+            return configuration_record(db, meter, load_state(db, meter_id), reference_meta(db, meter_id))
 
     @staticmethod
     def _write_reference(db, meter_id, image):
@@ -251,7 +288,7 @@ class Store:
                 digest=excluded.digest,width=excluded.width,height=excluded.height
         """, (meter_id, image.data, image.digest, image.width, image.height))
 
-    def create_setup(self, meter_id, name, source_id, image, orientation, digits, dials, operation):
+    def create_setup(self, meter_id, name, source_id, selected_revision, image, orientation, digits, dials, operation):
         orientation = validate_orientation(orientation)
         frame = orientation_frame({"width":image.width,"height":image.height}, orientation)
         geometry = validate_geometry(digits, dials, frame, complete=True)
@@ -269,14 +306,14 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT COUNT(*) FROM meters").fetchone()[0] >= 1000:
                 raise OverflowError("Demo meter limit reached")
-            self.check_source(db, source_id)
+            self.check_source_revision(db, source_id, selected_revision)
             db.execute("INSERT INTO meters (id,name,baseline_ml,source_id) VALUES (?,?,?,?)",
                        (meter_id, name, baseline, source_id))
             self._write_reference(db, meter_id, image)
             insert_state(db, meter_id, state)
             record_manual_baseline(db, meter_id, baseline, True)
             meter = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
-            return configuration_record(meter, state, reference_meta(db, meter_id))
+            return configuration_record(db, meter, state, reference_meta(db, meter_id))
 
     def patch_configuration(self, meter_id, expected_revision, step, changes, image=None):
         with self.connect() as db:
@@ -289,13 +326,19 @@ class Store:
             reference = reference_meta(db, meter_id)
             before = encode_state(state)
             name, source_id, baseline = meter["name"], meter["source_id"], meter["baseline_ml"]
+            old_issue = baseline_issue(state, reference, baseline)
+            if old_issue is not None:
+                invalidate_baseline(db, meter_id, state, baseline, old_issue)
             geometry_changed = False
 
             if step == "source":
                 name = changes.get("name", name)
                 source_id = changes.get("source_id", source_id)
-                self.check_source(db, source_id)
+                if "source_id" in changes:
+                    self.check_source_revision(db, source_id, changes["source_revision"])
                 geometry_changed = source_id != meter["source_id"]
+                if geometry_changed:
+                    invalidate_baseline(db, meter_id, state, baseline, "baseline_source_changed")
             elif step == "reference":
                 orientation = validate_orientation(changes["orientation"])
                 if image is not None and (reference is None or reference["digest"] != image.digest):
@@ -336,6 +379,8 @@ class Store:
                 issue = baseline_issue(state, reference, baseline)
                 state["baseline_confirmed"] = (True if explicit else
                                                old_confirmation and baseline == meter["baseline_ml"] and issue is None)
+                if explicit:
+                    state["baseline_invalidation_reason"] = None
                 if baseline != meter["baseline_ml"] or state["baseline_confirmed"] != old_confirmation:
                     record_manual_baseline(db, meter_id, baseline, state["baseline_confirmed"], issue)
                 state["operation"] = {key:value for key,value in operation.items() if key != "baseline_m3"}
@@ -345,8 +390,7 @@ class Store:
             if geometry_changed and state["baseline_confirmed"]:
                 issue = baseline_issue(state, reference, baseline)
                 if issue is not None:
-                    state["baseline_confirmed"] = False
-                    record_manual_baseline(db, meter_id, baseline, False, issue)
+                    invalidate_baseline(db, meter_id, state, baseline, issue)
 
             if (geometry_changed or before != encode_state(state) or name != meter["name"]
                     or source_id != meter["source_id"] or baseline != meter["baseline_ml"]):
@@ -355,7 +399,7 @@ class Store:
                            (name,source_id,baseline,meter_id))
                 save_state(db, meter_id, state)
             current = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
-            return configuration_record(current, state, reference)
+            return configuration_record(db, current, state, reference)
 
     def confirm_configuration(self, meter_id, expected_revision, digest):
         with self.connect() as db:
@@ -377,4 +421,4 @@ class Store:
                              confirmed_reference_digest=digest, confirmed_source_id=meter["source_id"])
                 bump(state)
                 save_state(db, meter_id, state)
-            return configuration_record(meter, state, reference)
+            return configuration_record(db, meter, state, reference)

@@ -169,6 +169,18 @@ def validate_geometry(digits, dials, frame, *, complete=False):
             raise CalibrationError("Configured display range exceeds exact volume storage")
         if any(_overlap(a["rect"], b["rect"]) for i, a in enumerate(regions) for b in regions[i+1:]):
             raise CalibrationError("Confirmed digit and dial rectangles must not overlap")
+        # Expanded rotation canvas contains padding without source pixels.
+        # Allow only the actual integer-millionth edge quantization error.
+        tolerance = 2 * max(frame.width, frame.height) / NORMALIZED + 1e-8
+        for region in regions:
+            points = list(_corners(region["rect"]))
+            if "center" in region:
+                points.extend((region["center"], region["zero"]))
+            for point in points:
+                x, y = frame.to_raw(*_pixel_point(point, frame))
+                if not (-tolerance <= x <= frame.raw_width+tolerance
+                        and -tolerance <= y <= frame.raw_height+tolerance):
+                    raise CalibrationError("Confirmed regions must lie inside the rotated source image; adjust regions in padding")
     return result
 
 

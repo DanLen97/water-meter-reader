@@ -46,7 +46,7 @@ class CameraApiTests(unittest.TestCase):
             a = self.add_source(client, username="camera-user", password="camera-secret")
             b = self.add_source(client, "https://10.2.3.4:8443/frame")
             self.assertEqual(a, {"id": a["id"], "name":"Demo camera",
-                                 "url":"http://192.168.1.115/snapshot", "has_credentials":True})
+                                 "url":"http://192.168.1.115/snapshot", "has_credentials":True,"revision":0})
             self.assertFalse(b["has_credentials"])
             self.assertNotEqual(a["id"], b["id"])
             self.assertEqual(client.get(f"/api/v1/sources/{a['id']}").json(), a)
@@ -58,7 +58,7 @@ class CameraApiTests(unittest.TestCase):
             self.assertEqual(client.patch(f"/api/v1/sources/{a['id']}", json={"name":"Tank camera"}).json()["has_credentials"], True)
         with self.client() as client:
             records = client.get("/api/v1/sources").json()["sources"]
-            self.assertEqual(records, [{**a,"name":"Tank camera"}, b])
+            self.assertEqual(records, [{**a,"name":"Tank camera","revision":1}, b])
             self.assertEqual(client.get(path).json()["source_id"], a["id"])
             created=client.post("/api/v1/meters",json={"name":"Linked","baseline_m3":None,"source_id":b["id"]})
             self.assertEqual(created.status_code,201)
