@@ -1,6 +1,7 @@
 """Qualification helper contracts without starting or contacting Docker."""
 import importlib.util
 import os
+import json
 from pathlib import Path
 import tempfile
 import unittest
@@ -95,3 +96,34 @@ VmRSS: 51200 kB
         body=q.setup_body(jpeg,regions)
         self.assertIsNone(body["source_id"])
         self.assertFalse(body["operation"]["ha_included"])
+
+    def test_no_model_default_and_explicit_stock_are_distinct(self):
+        config={"id":"synthetic-only","revision":1,"reference":{"digest":"a"*64}}
+        phase={key:None for key in ("candidate","raw_phase_tenth","phase_tenth","adjacent",
+            "group_mass","missing_mass","masses","experimental_candidate","experimental_adjacent",
+            "experimental_phase_tenth")}
+        unavailable={"status":"unreadable","reason":"phase_engine_unavailable","candidate":None,
+                     "confidence":None,"raw_candidate":None,"phase":phase}
+        stock={"status":"candidate","reason":"settled_candidate","candidate":7,
+               "confidence":.95,"raw_candidate":7,"phase":None}
+        class FixtureHttp:
+            def __init__(self):self.body=None;self.corrupt=False
+            def request(self,path,body=None,*,raw=False):
+                if body is None:return config
+                self.body=body
+                engine=body.get("engine","phase")
+                row=unavailable if engine=="phase" else stock
+                if self.corrupt:row={**row,"candidate":7}
+                return (json.dumps({"engine":engine,"revision":1,"regions":[row]*8}).encode(),
+                        {"Cache-Control":"no-store"})
+        http=FixtureHttp()
+        counts=q.diagnostics(http,config,"phase",expect_no_model=True)
+        self.assertNotIn("engine",http.body)
+        self.assertEqual(counts["engine_unavailable"],8)
+        self.assertEqual(counts["candidate"],0)
+        counts=q.diagnostics(http,config,"stock")
+        self.assertEqual(http.body["engine"],"stock")
+        self.assertEqual(counts["candidate"],8)
+        with self.assertRaises(ValueError):q.diagnostics(http,config,"phase")
+        http.corrupt=True
+        with self.assertRaises(RuntimeError):q.diagnostics(http,config,"phase",expect_no_model=True)

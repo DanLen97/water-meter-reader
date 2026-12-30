@@ -26,14 +26,16 @@ broker. The synthetic resources are removed afterwards. The built image may
 remain available in Docker's local build cache.
 
 The host needs outbound access for image/dependency downloads **at build time**;
-recognition consumes the locally bundled, SHA-checked model. Once built, the
+the only supported optical inference in this preflight is explicitly requested
+stock classical OCR. No AI model is selected, bundled or downloaded. Once built, the
 reader does not require external OCR or network inference. Application
 network/firewall restrictions still apply; the qualification script does not
 modify host networking or firewalls.
 
 The preflight tests a private Docker-camera snapshot, generated JPEG upload,
-confirmed calibration, clear and blank eight-wheel diagnostics, explicit stock
-OCR, foreign Host and Origin rejection, public camera address rejection,
+confirmed calibration, default no-model diagnostic (explicit null/unavailable
+evidence), clear and blank eight-wheel explicit stock OCR, foreign Host and
+Origin rejection, public camera address rejection,
 credential redaction, no-store response headers, stale revision refusal and
 persistence across a real container restart. Results contain aggregate status
 counts and no diagnostic image payloads. Docker/HTTP failures stop the test;
@@ -50,7 +52,7 @@ python tests/release/qualify.py --requests 12 --interval 30 --memory-mib 250
 
 The script measures the actual reader cgroup v2 `memory.current`, kernel
 `memory.peak`, `cpu.stat usage_usec`, OOM-kill count and PID1 RSS; it reports
-cold phase latency, median/max repeated HTTP timing, request throughput, sampled
+cold explicit stock OCR latency, median/max repeated HTTP timing, request throughput, sampled
 steady memory and actual cgroup memory limit. Cgroup memory includes all reader
 processes, cache, and small `docker exec` measurement overhead; RSS alone is
 not a container total. `memory.peak` includes startup and cold inference.
@@ -58,7 +60,7 @@ A missing resource counter, process failure, timeout or OOM invalidates the run.
 A peak above 250 MiB is reported, not silently hidden. A single passing smoke
 is not sufficient to claim the 150–250 MB target at production cadence.
 
-Record the exact git revision, Docker build/model hashes, hardware CPU/arch,
+Record the exact git revision, Docker build identity and exact installed classical OCR dependency versions, hardware CPU/arch,
 limits, cadence, sample count, actual measurements and any failures. The
 sequence needs repeated idle/steady/cold and recovery measurements on the
 intended Linux host after the scheduler and MQTT integration are present.

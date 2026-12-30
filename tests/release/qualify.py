@@ -27,7 +27,6 @@ import uuid
 from PIL import Image, ImageDraw, ImageFont
 
 
-MODEL_SHA = "5644705e1f0e684b30bf3c7a6cb23e7eb1ddda616cd16b5321423f45bf7fd8b6"
 ROOT = Path(__file__).resolve().parents[2]
 SECRET_CANARY = "synthetic-password-not-a-real-secret"
 
@@ -262,31 +261,42 @@ def summarize_samples(samples: list[dict], elapsed: float, latencies: list[float
             "latency_ms_max":round(max(latencies)*1000,2)}
 
 
-def diagnostics(http, config, engine):
+def diagnostics(http, config, engine, *, expect_no_model=False):
     path=f"/api/v1/meters/{config['id']}/configuration"
-    body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"],"engine":engine}
+    body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]}
+    # Missing selector exercises the actual shipped default. Classical OCR
+    # must be requested explicitly, not used as an automatic fallback.
+    if expect_no_model:
+        if engine!="phase":raise ValueError("No-model check requires default phase contract")
+    elif engine=="stock":body["engine"]="stock"
+    else:raise ValueError("Qualification does not run an AI recognition model")
     raw,headers=http.request(path+"/test-recognition",body,raw=True)
     if not any(k.lower()=="cache-control" and "no-store" in v for k,v in headers.items()):
         raise RuntimeError("Diagnostic response is not no-store")
     result=json.loads(raw)
     if result["engine"]!=engine or result["revision"]!=config["revision"] or len(result["regions"])!=8:
         raise RuntimeError("Unexpected diagnostic result")
-    counts={"candidate":0,"uncertain":0,"unreadable":0,"raw_phase":0,"raw_stock":0,"engine_unavailable":0}
+    counts={"candidate":0,"uncertain":0,"unreadable":0,"raw_stock":0,"engine_unavailable":0}
     for row in result["regions"]:
         counts[row["status"]]+=1
         if row.get("raw_candidate") is not None: counts["raw_stock"]+=1
-        phase=row.get("phase")
-        if phase and phase["raw_phase_tenth"] is not None:
-            if len(phase["masses"])!=100 or any(not math.isfinite(v) for v in phase["masses"]):
-                raise RuntimeError("Invalid optical phase distribution")
-            counts["raw_phase"]+=1
         if row["reason"] in {"phase_engine_unavailable","engine_unavailable"}: counts["engine_unavailable"]+=1
-    if counts["engine_unavailable"]:
-        raise RuntimeError("Bundled recognition engine unavailable")
+        if expect_no_model:
+            phase=row.get("phase")
+            if (row["status"]!="unreadable" or row["reason"]!="phase_engine_unavailable"
+                    or row["candidate"] is not None or row["confidence"] is not None
+                    or row.get("raw_candidate") is not None or not isinstance(phase,dict)
+                    or any(phase[key] is not None for key in ("candidate","raw_phase_tenth","phase_tenth",
+                        "adjacent","group_mass","missing_mass","masses","experimental_candidate",
+                        "experimental_adjacent","experimental_phase_tenth"))):
+                raise RuntimeError("Default diagnostic did not fail closed with no selected model")
+        elif row.get("phase") is not None:
+            raise RuntimeError("Explicit classical OCR returned unexpected phase evidence")
+    if not expect_no_model and counts["engine_unavailable"]:
+        raise RuntimeError("Bundled classical OCR unavailable")
     if http.request(path)!=config:
         raise RuntimeError("Diagnostic modified saved configuration")
     return counts
-
 
 def qualify(args):
     jpeg,regions=synthetic_panel();blank,_=synthetic_panel(blank=True)
@@ -295,7 +305,7 @@ def qualify(args):
         deployment=Deployment(root,ephemeral_port(),args.memory_mib)
         report={"schema":1,"revision":revision,"scope":"synthetic-only deployment preflight",
                 "real_meter_qualified":False,"automatic_publication_qualified":False,
-                "model_v2_sha256":MODEL_SHA,"dimensions":[1600,1200],"wheel_count":8,
+                "ai_model_selected":False,"dimensions":[1600,1200],"wheel_count":8,
                 "cadence_seconds":args.interval,"notes":["Cgroup peak includes all reader processes, cache and measurement overhead.",
                 "Repeated diagnostic requests are not automatic acquisition or acceptance.",
                 "Synthetic panel is not representative labeled target-meter evidence."]}
@@ -325,14 +335,14 @@ def qualify(args):
             http.request(path+"/test-recognition",{"expected_revision":config["revision"]+1,"reference_digest":config["reference"]["digest"]},status=409)
             report["security_smoke"]="passed (synthetic Host, Origin, public camera address, credential redaction, no-store)"
             initial=deployment.resources();report["idle_before_vision"]=initial
-            cold=time.monotonic();report["phase_cold_counts"]=diagnostics(http,config,"phase")
-            report["phase_cold_ms"]=round((time.monotonic()-cold)*1000,2)
-            report["blank_counts"]=diagnostics(http,blank_config,"phase")
-            if report["blank_counts"]["candidate"] or report["blank_counts"]["raw_phase"]:
+            report["default_no_model_counts"]=diagnostics(http,config,"phase",expect_no_model=True)
+            cold=time.monotonic();report["stock_cold_counts"]=diagnostics(http,config,"stock")
+            report["stock_cold_ms"]=round((time.monotonic()-cold)*1000,2)
+            report["blank_counts"]=diagnostics(http,blank_config,"stock")
+            if report["blank_counts"]["candidate"] or report["blank_counts"]["raw_stock"]:
                 raise RuntimeError("Blank synthetic input produced optical evidence")
-            report["stock_counts"]=diagnostics(http,config,"stock")
-            if report["phase_cold_counts"]["raw_phase"]==0:
-                raise RuntimeError("No actual phase inference on synthetic known panel")
+            if report["stock_cold_counts"]["candidate"]==0:
+                raise RuntimeError("No actual classical OCR candidate on synthetic known panel")
             samples=[deployment.resources()];latencies=[];start=time.monotonic();stop=threading.Event();errors=[]
             def poll():
                 while not stop.wait(.5):
@@ -341,7 +351,7 @@ def qualify(args):
             thread=threading.Thread(target=poll,daemon=True);thread.start()
             try:
                 for n in range(args.requests):
-                    now=time.monotonic();diagnostics(http,config,"phase");latencies.append(time.monotonic()-now)
+                    now=time.monotonic();diagnostics(http,config,"stock");latencies.append(time.monotonic()-now)
                     if n+1<args.requests:time.sleep(max(0,args.interval-(time.monotonic()-now)))
             finally:
                 stop.set();thread.join()
