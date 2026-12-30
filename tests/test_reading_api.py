@@ -1,5 +1,6 @@
 """Public history and explicit acquisition/rollover/resume contracts."""
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -30,7 +31,7 @@ class ReadingApiTests(unittest.TestCase):
             self.assertIsNone(conf["operation"]["rollover_capacity_m3"])
             self.assertEqual(client.get(path+"/history?limit=101").status_code,422)
             self.assertEqual(client.get(path+"/history?limit=1&limit=2").status_code,422)
-        with sqlite3.connect(self.db) as db:
+        with closing(sqlite3.connect(self.db)) as db, db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],5)
             # Simulate the real v4 layout with new tables absent.
             for table in ("reading_diagnostics","reading_attempts","accepted_history","last_accepted",
