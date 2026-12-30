@@ -1,0 +1,43 @@
+# Local-only setup guidance and design/research prototypes
+/AGENTS.md
+/docs/agents/
+/docs/specs/
+/prototype/
+
+# Runtime state, private camera images and local data
+/data/
+/cache/
+/local/
+/uploads/
+/captures/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+
+# Credentials and machine-specific configuration
+.env
+.env.*
+!.env.example
+/secrets/
+*.pem
+*.key
+*.pfx
+*.p12
+
+# Python/build/test caches and environments
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+node_modules/
+dist/
+build/
