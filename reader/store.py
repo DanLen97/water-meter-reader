@@ -279,6 +279,34 @@ class Store:
                 return None
             return configuration_record(db, meter, load_state(db, meter_id), reference_meta(db, meter_id))
 
+    def proposal_snapshot(self, meter_id, expected_revision, expected_digest):
+        # Read revision, geometry and original bytes in one SQLite snapshot.
+        with self.connect() as db:
+            db.execute("BEGIN")
+            meter = db.execute("SELECT id FROM meters WHERE id=?", (meter_id,)).fetchone()
+            if meter is None:
+                return None
+            state = load_state(db, meter_id)
+            require_revision(state, expected_revision)
+            row = db.execute("SELECT image,digest,width,height FROM meter_references WHERE meter_id=?",
+                             (meter_id,)).fetchone()
+            if row is None or row["digest"] != expected_digest:
+                raise ConfigurationConflict("Reference changed; reload before proposing regions")
+            return VerifiedJpeg(row["image"],row["digest"],row["width"],row["height"]),state["geometry_revision"]
+
+    def check_proposal_snapshot(self, meter_id, expected_revision, expected_digest, geometry_revision):
+        # No blob reload on recheck. The monotonic configuration revision
+        # detects replacement, reorientation and name/source/geometry edits.
+        with self.connect() as db:
+            db.execute("BEGIN")
+            if db.execute("SELECT id FROM meters WHERE id=?", (meter_id,)).fetchone() is None:
+                raise ConfigurationConflict("Meter changed; reload before proposing regions")
+            state = load_state(db, meter_id)
+            require_revision(state, expected_revision)
+            meta = reference_meta(db,meter_id)
+            if meta is None or meta["digest"] != expected_digest or state["geometry_revision"] != geometry_revision:
+                raise ConfigurationConflict("Reference or geometry changed; reload before proposing regions")
+
     @staticmethod
     def _write_reference(db, meter_id, image):
         db.execute("""
