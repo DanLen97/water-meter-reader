@@ -2,6 +2,7 @@
 import {orientationFrame,reprojectGeometry,pointFromClient,moveRegion,resizeRegion,
   appendRegion,replaceRegion,removeRegion,reorderRegion,setDialPoint,dialCalibrationValid,regionInsideSource,jpegHeaderDimensions,coordinateUnit}
   from "/calibration-geometry.mjs";
+import {recognitionDiagnostic} from "/recognition-diagnostic.mjs";
 
 const API = "/api/v1/meters";
 const maxMillilitres = 9223372036854775807n;
@@ -66,7 +67,7 @@ async function request(path, method = "GET", data, signal) {
   const controller=new AbortController();
   const cancel=()=>controller.abort();
   if(signal?.aborted)cancel();else signal?.addEventListener("abort",cancel,{once:true});
-  const timeout=setTimeout(cancel,data?.reference_jpeg_base64?25000:10000);
+  const timeout=setTimeout(cancel,data?.reference_jpeg_base64?25000:path.endsWith("/configuration/test-recognition")?13000:10000);
   try{
     const response=await fetch(path,{method,signal:controller.signal,mode:"same-origin",credentials:"same-origin",redirect:"error",cache:"no-store",
       headers:{"Accept":"application/json",...(data !== undefined ? {"Content-Type":"application/json"} : {})},
@@ -1225,6 +1226,13 @@ function configStepper(index,onStep,disabled=false,wizard=false){
     steps.map((label,i)=>button("",()=>onStep(i),{disabled:state.mutation||disabled||(wizard&&i>index+1),"aria-current":i===index?"step":"false"})));
   [...nav.children].forEach((node,i)=>node.append(element("span",{},String(i+1))," "+steps[i]));return nav;
 }
+function diagnosticView(record,entry){
+  const config=entry.config;
+  const eligible=()=>entry.loaded&&entry.config===config&&!!entry.image&&!entry.referenceError&&!entry.referenceLoading&&!entry.pendingImage&&
+    !entry.dirty.source&&!entry.dirty.reference&&!entry.dirty.digits&&!entry.dirty.dials&&!entry.sourceReviewRequired&&!state.uncertainSaves.has(record.id)&&!state.mutation;
+  return recognitionDiagnostic({config,language,eligible:eligible(),request,
+    isCurrent:()=>eligible()&&activeConfiguration(record.id)&&state.configStep===4});
+}
 function configView(record){
   const entry=calibrationEntry(record.id),step=state.configStep,uncertain=state.uncertainSaves.has(record.id);
   const stepper=configStepper(step,selectConfigStep);
@@ -1242,7 +1250,7 @@ function configView(record){
       if(!entry.dirty[kind]){showToast(t("Keine Änderungen.","No changes."));return;}
       saveCalibrationStep(record,entry,{step:kind,[kind]:entry.geometry[kind]},t("Änderungen gespeichert.","Changes saved."));
     })];
-  }else content=[operationView(entry),geometryReview(entry,false,record),saveButton(()=>{
+  }else content=[operationView(entry),geometryReview(entry,false,record),diagnosticView(record,entry),saveButton(()=>{
     const data=operationData(entry);if(data.error){state.formError=data.error;render();return;}
     saveCalibrationStep(record,entry,{step:"operation",...data},t("Änderungen gespeichert.","Changes saved."));
   })];

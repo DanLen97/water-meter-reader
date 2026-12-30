@@ -161,3 +161,12 @@ input,select {width:100%;min-width:0;padding:8px}
 .proposal-row {display:flex;align-items:center;justify-content:space-between;gap:4px}
 .proposal-row button {font-size:12px;padding:4px 7px;text-align:left}
 .proposal-row .quiet {flex-shrink:0}
+
+/* Reference-only recognition diagnostics: compact rows, not a reading or editor. */
+.recognition-diagnostic {max-width:620px;border-top:1px solid var(--line);margin:18px 0;padding-top:12px;min-width:0}
+.recognition-diagnostic>button {margin:8px 0}
+.recognition-results {min-width:0;overflow-wrap:anywhere}
+.recognition-region {border-top:1px solid var(--line);padding:10px 0;min-width:0}
+.recognition-region h3 {margin:0 0 5px;font-size:14px}
+.recognition-region p {margin:3px 0}
+.recognition-region img {display:block;width:auto;max-width:min(100%,128px);max-height:128px;object-fit:contain;margin:6px 0;background:var(--rail)}
