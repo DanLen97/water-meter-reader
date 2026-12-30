@@ -155,7 +155,7 @@ def recognize_dial(image: Image.Image, calibration: DialCalibration) -> DialObse
     if not isinstance(image,Image.Image) or image.mode!="RGB":
         raise ValueError("RGB dial crop required")
     zx,zy=_point(calibration.zero)
-    if not 0<=zx<image.width or not 0<=zy<image.height:
+    if not -.5<=zx<=image.width-.5 or not -.5<=zy<=image.height-.5:
         raise ValueError("Zero outside dial crop")
     return map_angle(detect_angle(image,calibration.center),calibration)
 
