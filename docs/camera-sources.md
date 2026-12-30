@@ -86,10 +86,15 @@ All JSON mutations require a same-origin request and `application/json`.
 Source list records return:
 
 ```json
-{"id":"00000000-0000-4000-8000-000000000001","name":"Demo camera","url":"http://192.168.1.115/","has_credentials":false}
+{"id":"00000000-0000-4000-8000-000000000001","name":"Demo camera","url":"http://192.168.1.115/","has_credentials":false,"revision":0}
 ```
 
 The URL is shown only in configuration, not the capture response/error.
+The read-only source revision increments whenever its actual configuration
+changes. Selecting a source during calibration requires its current revision;
+the server checks that revision atomically at save. URL or authentication
+changes invalidate linked calibration and baseline readiness; a name-only
+change preserves existing physical calibration.
 The name follows the existing canonical Unicode name rules. The URL is
 at most 1024 ASCII characters and normalized to a literal IP, effective
 port and syntactically valid path.

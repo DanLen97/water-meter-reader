@@ -3,8 +3,8 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "test": "node --test tests/ui/smoke.cjs",
-    "test:service": "node --test tests/ui/real-service.cjs"
+    "test": "node --test tests/calibration-geometry.test.mjs tests/ui/smoke.cjs",
+    "test:service": "node --test tests/ui/real-service.cjs tests/ui/calibration-real.cjs"
   },
   "devDependencies": {
     "playwright-core": "1.66.1"
