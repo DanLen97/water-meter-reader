@@ -27,6 +27,8 @@ from .wheel_phase import WheelPhaseEngine
 from .onnx_wheel_phase import OnnxWheelPhaseEngine
 from .configuration import ConfigurationConflict
 from .scheduler_runtime import AcquisitionRuntime, LocalVision, system_sample
+from .mqtt_settings import MqttSettingsStore, mqtt_settings_router
+from .mqtt_runtime import MqttRuntime
 
 
 # Match ECMAScript String.prototype.trim() exactly, not Python str.strip()
@@ -149,6 +151,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
     readings = ReadingStore(store,Retention.from_environment(os.environ))
+    mqtt_settings = MqttSettingsStore(store.path)
     web = web_dir if web_dir is not None else Path(__file__).resolve().parents[1] / 'web'
     camera_policy = camera_policy if camera_policy is not None else CameraPolicy()
     # Never include configured camera endpoints in normal client logs.
@@ -199,6 +202,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         nonlocal runtime
         await run_in_threadpool(store.initialize)
         await run_in_threadpool(readings.apply_retention)
+        await run_in_threadpool(mqtt_settings.initialize)
         task=None;reconcile_task=None
         if start_scheduler:
             runtime=AcquisitionRuntime(store,readings,
@@ -208,22 +212,31 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             await refresh_runtime()
             task=asyncio.create_task(runtime.scheduler.run())
             reconcile_task=asyncio.create_task(reconcile_periodically())
+        # Stock physical recognition/clock are not qualified for MQTT output.
+        # This independent worker can still complete authorized prior cleanup.
+        mqtt_runtime=MqttRuntime(mqtt_settings)
+        mqtt_task=asyncio.create_task(mqtt_runtime.run())
         try:
             yield
         finally:
-            if runtime is not None:
-                current=runtime;runtime=None
-                if reconcile_task is not None:
-                    reconcile_task.cancel()
-                    await asyncio.gather(reconcile_task,return_exceptions=True)
-                # The scheduler retains its lease and resources until actual
-                # canceled native work returns; no detached camera/CPU worker.
-                if not await current.scheduler.close():
-                    await current.scheduler.wait_idle()
-                if task is not None:
-                    await task
+            mqtt_runtime.stop()
+            try:
+                if runtime is not None:
+                    current=runtime;runtime=None
+                    if reconcile_task is not None:
+                        reconcile_task.cancel()
+                        await asyncio.gather(reconcile_task,return_exceptions=True)
+                    # The scheduler retains its lease and resources until actual
+                    # canceled native work returns; no detached camera/CPU worker.
+                    if not await current.scheduler.close():
+                        await current.scheduler.wait_idle()
+                    if task is not None:
+                        await task
+            finally:
+                await mqtt_task
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app.include_router(mqtt_settings_router(mqtt_settings,explicit_hosts=explicit_hosts))
 
     @app.exception_handler(CalibrationError)
     async def calibration_error(_request, exc: CalibrationError):

@@ -40,3 +40,7 @@
 !docs/wheel-phase-model.md
 !reader/phase_carry.py
 !reader/phase_runtime.py
+!reader/mqtt_output.py
+!reader/mqtt_transport.py
+!reader/mqtt_settings.py
+!reader/mqtt_runtime.py
