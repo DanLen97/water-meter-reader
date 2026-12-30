@@ -93,3 +93,59 @@ core and missing-engine behavior remain testable; never fetch assets in CI at
 runtime. Controlled synthetic subprocess fixture checks bounded stdout,
 deadline, and malformed duplicate words; no actual images. Tests do not
 establish hardware recognition accuracy.
+
+## Saved-reference diagnostic integration
+
+Explicit POST `/api/v1/meters/{id}/configuration/test-recognition`:
+`{"expected_revision":<int>,"reference_digest":"<sha256>"}`. Body ≤512 bytes,
+same-origin. Only current persisted confirmed geometry and exact saved raw
+reference; no camera capture, upload, unconfirmed drafts, or remote call.
+Monotone configuration revision and digest checked before snapshot, consistent
+reference/geometry snapshot, rechecked before response. A changed revision
+returns 409; no state writes or auto retry. Shared bounded vision worker with
+proposals, busy429, recognition timeout408; an actual worker retains its
+slot until completion even if HTTP timed out. Region crop uses the same
+EXIF-expanded geometry contract and shared crop helper as proposals/dials.
+Automatic polarity is conservative from uniform border and one strong interior
+foreground sign, not trial of both until a digit appears. Unknown polarity
+or clipped ink abstains.
+
+Response envelope `{meter_id,revision,reference_digest,regions:[...]}`.
+One row per configured region in exact configured order, common
+`id,kind,status,reason,candidate,confidence,crop_jpeg_base64`. Digit only:
+`raw_candidate,polarity`; dial only: `angle_deg,zero_angle_deg,uncertainty_deg`.
+Status candidate/uncertain/unreadable; confidence is raw OCR score divided by
+100, not calibrated probability (dial null). Candidates only one ASCII
+numeral; null is unknown. A separate raw_candidate can be present even
+when interior quality or confidence rejects candidate; never assemble it
+into complete reading. No raw guess for hard-clipped/geometry-invalid,
+ambiguous polarity or missing engine. Diagnostic only uses P5/P95 contrast
+instead of default P10/P90 to avoid thin-glyph percentile artifact, keeps
+existing contrast threshold/size/area/edge limits and never changes the
+non-diagnostic gate. Raw evidence in this endpoint is for inspection only,
+including candidates; not a reading or accepted observation. Crop image
+re-encoded to JPEG ≤256px per side, ≤128KiB, no EXIF, transient local HTTP
+with no-store. No preview in persistent database beyond already-saved original.
+
+Separate fresh synthetic gate comparison (105 cal/147 held-out panels) found
+P5/P95 eliminates known-crop quality rejections (143/780 cal and33/1092 heldout
+before, zero after) but increased deliberately uncertain crops passing quality
+9/84→25/84. Stock OCR fixed90 had a false unknown crop after robust correction,
+and threshold95 selected with zero calibration false had zero complete
+held-out frames. This is diagnostic improvement, not safety qualification.
+Alternative official Apache-2.0 PaddlePaddle English PP-OCRv5 mobile ONNX,
+pinned revision3fafbc3b5dcf93dd72add9f48368be8a3a2cd33b, SHA256
+b5f833dfc5d0eb71da397b4efa06ebeee9b431b690a47d6af40d77d8eabc557f, 7.85MB,
+showed better synthetic candidate coverage, 1326/1680 correct crops/zero wrong
+at calibrated99.9 vs stock1048/1wrong on same heldout, 20/210 complete vs5/210;
+both low complete coverage. Not bundled or deployed. Further evidence held
+in ignored local synthetic prep. No automatic publication enabled.
+
+Default app uses fixed trusted installation paths for stock Tesseract
+(/usr/bin/tesseract, /usr/share/tesseract-ocr/5/tessdata); when absent, diagnostic
+returns engine_unavailable. Packaging remains separate: add official Debian
+tesseract-ocr and tesseract-ocr-eng to slim container with no recommends,
+verify exact ENG_SHA256 in build/test, pin base image and package versions
+after package availability check. Do not fetch models at runtime or require
+a third-party OCR service. The actual container and target machine remain
+untested here.

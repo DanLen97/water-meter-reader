@@ -1,0 +1,63 @@
+"""Diagnostic-only view of a verified saved reference and confirmed calibration."""
+import base64
+import io
+import time
+from PIL import Image
+
+from .digit_calibration import recognize_calibrated_digits
+from .dial_calibration import recognize_calibrated_dials
+from .images import VerifiedJpeg
+from .region_crop import confirmed_geometry, crop_region
+from .roller import DigitEngine, EngineUnavailable, RollerPolicy
+from .vision import oriented_image
+from .calibration import CalibrationError
+
+
+class _DeadlineEngine:
+    def __init__(self, engine: DigitEngine, deadline: float):
+        self.engine, self.deadline = engine, deadline
+
+    def recognize(self, image):
+        if time.monotonic() >= self.deadline:
+            raise EngineUnavailable("Diagnostic deadline")
+        return self.engine.recognize(image)
+
+
+def _preview(image: Image.Image) -> str | None:
+    image.thumbnail((256,256), Image.Resampling.LANCZOS)
+    output=io.BytesIO()
+    # No EXIF or other reference metadata copied into a diagnostic crop.
+    image.convert("RGB").save(output, "JPEG", quality=85, exif=b"")
+    if output.tell() > 128*1024:
+        return None
+    return base64.b64encode(output.getvalue()).decode("ascii")
+
+
+def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
+                                 engine: DigitEngine, timeout_seconds: float) -> dict:
+    frame, geometry = confirmed_geometry(configuration)
+    if configuration["reference"] != {"digest":reference.digest,"width":reference.width,"height":reference.height}:
+        raise CalibrationError("Confirmed reference mismatch")
+    deadline=time.monotonic()+timeout_seconds
+    aligned=oriented_image(reference,configuration["orientation"])
+    digits=recognize_calibrated_digits(aligned,configuration,_DeadlineEngine(engine,deadline),RollerPolicy(),diagnostic_raw=True)
+    dials=recognize_calibrated_dials(aligned,configuration)
+    regions=[]
+    for observation, region in zip(digits.regions,geometry["digits"]):
+        crop,_,_=crop_region(aligned,frame,region["rect"])
+        regions.append({
+            "id":observation.region_id,"kind":"digit","status":observation.status,
+            "reason":observation.reason,"candidate":observation.candidate,
+            "confidence":None if observation.confidence is None else observation.confidence/100,
+            "raw_candidate":observation.raw_candidate,"polarity":observation.polarity,"crop_jpeg_base64":_preview(crop),
+        })
+    for observation, region in zip(dials.regions,geometry["dials"]):
+        crop,_,_=crop_region(aligned,frame,region["rect"])
+        regions.append({
+            "id":observation.region_id,"kind":"dial","status":observation.status,
+            "reason":observation.reason,"candidate":observation.candidate,"confidence":None,
+            "angle_deg":observation.angle_deg,"zero_angle_deg":observation.zero_angle_deg,
+            "uncertainty_deg":observation.uncertainty_deg,"crop_jpeg_base64":_preview(crop),
+        })
+    return {"meter_id":configuration["id"],"revision":configuration["revision"],
+            "reference_digest":reference.digest,"regions":regions}

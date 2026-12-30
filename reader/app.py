@@ -19,6 +19,9 @@ from .camera import CameraError, CameraPolicy, credentials_from, fetch_jpeg, inv
 from .images import ImageError, MAX_IMAGE_BYTES, MAX_BASE64_JPEG_CHARS, decode_reference_base64, verify_jpeg
 from .calibration import CalibrationError, validate_orientation
 from .vision import build_proposal
+from .recognition_diagnostic import build_recognition_diagnostic
+from .roller import DigitEngine
+from .tesseract_roller import TesseractDigitEngine
 from .configuration import ConfigurationConflict
 
 
@@ -131,7 +134,9 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                camera_timeout_seconds: float = 8,
                image_send_timeout_seconds: float = 15,
                calibration_parse_timeout_seconds: float = 2,
-               proposal_timeout_seconds: float = 8) -> FastAPI:
+               proposal_timeout_seconds: float = 8,
+               digit_engine: DigitEngine | None = None,
+               recognition_timeout_seconds: float = 10) -> FastAPI:
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
@@ -142,7 +147,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     image_slots = asyncio.Semaphore(2)
     configuration_parse_slots = asyncio.Semaphore(2)
+    # Proposals and explicit OCR diagnostics share one bounded vision worker.
     proposal_slots = asyncio.Semaphore(1)
+    recognition_engine = digit_engine if digit_engine is not None else TesseractDigitEngine(
+        Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata"))
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
@@ -502,6 +510,63 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if result is None:
             raise HTTPException(404, "Meter not found")
         return result
+
+
+    @app.post("/api/v1/meters/{meter_id}/configuration/test-recognition")
+    async def test_recognition(meter_id: str, request: Request):
+        check_meter_id(meter_id)
+        try:
+            async with asyncio.timeout(3):
+                data = await json_body(request, 512)
+        except TimeoutError:
+            raise HTTPException(408,"Diagnostic request timed out") from None
+        if (not isinstance(data,dict) or data.keys() != {"expected_revision","reference_digest"}
+                or type(data["expected_revision"]) is not int or data["expected_revision"] < 0
+                or not isinstance(data["reference_digest"],str)
+                or not re.fullmatch(r"[a-f0-9]{64}",data["reference_digest"])):
+            raise CalibrationError("Expected configuration revision and reference digest are required")
+        if proposal_slots.locked():
+            raise ImageError("recognition_busy","Local vision processing is busy; try again",429)
+        await proposal_slots.acquire()
+        worker = None
+        try:
+            await claim_image_slot(request)
+            config = await run_in_threadpool(store.get_configuration,meter_id)
+            if config is None:
+                raise HTTPException(404,"Meter not found")
+            if (config["revision"] != data["expected_revision"]
+                    or config["reference"] is None
+                    or config["reference"]["digest"] != data["reference_digest"]):
+                raise ConfigurationConflict("Reference or configuration changed; reload before testing")
+            if config["calibration_status"] != "confirmed":
+                raise CalibrationError("Confirm current reference geometry before testing")
+            snapshot = await run_in_threadpool(store.proposal_snapshot,meter_id,data["expected_revision"],data["reference_digest"])
+            if snapshot is None:
+                raise ConfigurationConflict("Meter changed; reload before testing")
+            reference, geometry_revision = snapshot
+            if geometry_revision != config["geometry_revision"]:
+                raise ConfigurationConflict("Geometry changed; reload before testing")
+            worker = asyncio.create_task(asyncio.to_thread(
+                build_recognition_diagnostic,reference,config,recognition_engine,
+                max(0,recognition_timeout_seconds-2)))
+            def release(completed):
+                proposal_slots.release()
+                if not completed.cancelled():
+                    completed.exception()
+            worker.add_done_callback(release)
+            try:
+                async with asyncio.timeout(recognition_timeout_seconds):
+                    result = await asyncio.shield(worker)
+            except TimeoutError:
+                raise ImageError("recognition_timeout","Recognition diagnostic timed out",408) from None
+            await run_in_threadpool(store.check_proposal_snapshot,meter_id,data["expected_revision"],
+                                    data["reference_digest"],geometry_revision)
+            return result
+        finally:
+            # The worker owns CPU slot after creation; a timed-out/cancelled
+            # request must not release while native work remains active.
+            if worker is None:
+                proposal_slots.release()
 
     # Outer ASGI middleware retains image slots through actual responses.
     app.add_middleware(HoldImageResponseSlots, send_timeout_seconds=image_send_timeout_seconds)
