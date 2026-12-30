@@ -1,6 +1,8 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
-const { spawn } = require("node:child_process");
+const { spawn, execFileSync } = require("node:child_process");
+const http = require("node:http");
+const {createHash} = require("node:crypto");
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
@@ -10,11 +12,33 @@ const root = path.resolve(__dirname, "../..");
 
 // Own a temporary SQLite database and our own loopback-only process. Never
 // connect to a user's running deployment, camera or broker.
-async function startService(database) {
-  const child = spawn(process.env.WMR_TEST_PYTHON || "python", [
+async function startService(database, fixturePort) {
+  // The optional TEST-ONLY seam maps exactly one synthetic private address
+  // to our process-local HTTP fixture. It never allows a real LAN connection.
+  // Production config validation is unchanged; the actual HTTPX reader,
+  // JPEG validation, credentials, API, SQLite and browser are exercised.
+  const fixtureScript=`
+import importlib, sys, uvicorn
+from reader.camera import CameraPolicy, CameraError
+module = importlib.import_module("reader.app")
+real_fetch = module.fetch_jpeg
+port = int(sys.argv[1])
+assert 1 <= port <= 65535
+async def test_fetch(source, policy, *, timeout_seconds):
+    if source["url"] != "http://192.168.10.8/snapshot.jpg":
+        raise CameraError("invalid_source", "Unexpected synthetic camera target", 422)
+    policy.normalize_url(source["url"])
+    return await real_fetch({**source, "url": f"http://127.0.0.1:{port}/snapshot.jpg"},
+        CameraPolicy(allow_loopback_for_tests=True), timeout_seconds=timeout_seconds)
+module.fetch_jpeg = test_fetch
+uvicorn.run(module.create_app(), host="127.0.0.1", port=0, proxy_headers=False, access_log=False)
+`;
+  const args=fixturePort===undefined?[
     "-m", "uvicorn", "reader.app:app", "--host", "127.0.0.1", "--port", "0",
     "--no-proxy-headers", "--no-access-log"
-  ], {cwd:root,env:{...process.env,WMR_DATABASE:database,WMR_ALLOWED_HOSTS:""},stdio:["ignore","pipe","pipe"]});
+  ]:["-c",fixtureScript,String(fixturePort)];
+  const child = spawn(process.env.WMR_TEST_PYTHON || "python",args,
+    {cwd:root,env:{...process.env,WMR_DATABASE:database,WMR_ALLOWED_HOSTS:""},stdio:["ignore","pipe","pipe"]});
   let log="", spawnError;
   child.on("error", error=>{spawnError=error;});
   for(const stream of [child.stdout,child.stderr]) stream.on("data", chunk=>{log=(log+String(chunk)).slice(-8192);});
@@ -102,6 +126,110 @@ test("real app serves the private demo workspace and persists browser-created co
   }finally{
     if(browser)await browser.close();
     if(service)await service.stop();
+    await fs.rm(directory,{recursive:true,force:true});
+  }
+});
+
+function syntheticJpeg(width,height,color,orientation=1) {
+  return execFileSync(process.env.WMR_TEST_PYTHON||"python",["-c",
+    "import sys; from PIL import Image; exif=Image.Exif(); exif[274]=int(sys.argv[6]); Image.new('RGB',(int(sys.argv[1]),int(sys.argv[2])),tuple(map(int,sys.argv[3:6]))).save(sys.stdout.buffer,'JPEG',exif=exif)",
+    String(width),String(height),...color.map(String),String(orientation)],{cwd:root,timeout:10000});
+}
+
+test("real local camera API and browser persist source and independent reference without any real-network capture",{timeout:60000},async()=>{
+  const directory=await fs.mkdtemp(path.join(os.tmpdir(),"wmr-camera-ui-test-"));
+  const database=path.join(directory,"demo.sqlite3");
+  let service,browser,fixture;
+  const captured=syntheticJpeg(4,3,[32,90,150],6),reference=syntheticJpeg(5,4,[180,60,30],6);
+  const received=[];let healthy=true;
+  const authorization="Basic "+Buffer.from("fixture-user:fixture-password").toString("base64");
+  try{
+    fixture=http.createServer((request,response)=>{
+      received.push({path:request.url,method:request.method,auth:request.headers.authorization});
+      if(!healthy||request.url!=="/snapshot.jpg"||request.headers.authorization!==authorization){response.writeHead(401);response.end();return;}
+      response.writeHead(200,{"Content-Type":"image/jpeg","Content-Length":captured.length});response.end(captured);
+    });
+    await new Promise((resolve,reject)=>{fixture.once("error",reject);fixture.listen(0,"127.0.0.1",resolve);});
+    const port=fixture.address().port;
+    service=await startService(database,port);
+    browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_EXECUTABLE}:{})});
+    const page=await browser.newPage({viewport:{width:320,height:900},locale:"en-US",colorScheme:"light"});
+    page.setDefaultTimeout(5000);const errors=[],external=[];
+    page.on("pageerror",error=>errors.push(String(error)));
+    await page.route("**/*",route=>{
+      const url=route.request().url();if(url.startsWith(service.origin+"/"))return route.continue();
+      if(!(process.platform==="win32"&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==="1"&&new URL(url).hostname==="me.kis.v2.scr.kaspersky-labs.com"))external.push(url);
+      return route.abort();
+    });
+    await page.goto(service.origin+"/");
+    await page.getByRole("heading",{name:"Demo meter",exact:true}).waitFor();
+    const meter=(await (await fetch(service.origin+"/api/v1/meters")).json()).meters[0];
+    assert.equal(meter.source_id,null);
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    await page.getByRole("button",{name:"New camera source"}).click();
+    await page.getByLabel("Camera name").fill("Controlled camera");
+    await page.getByLabel("Snapshot URL").fill("http://192.168.10.8/snapshot.jpg");
+    await page.getByLabel("Credentials",{exact:true}).selectOption("replace");
+    await page.getByLabel("Camera username").fill("fixture-user");
+    await page.getByLabel("Camera password").fill("fixture-password");
+    await page.getByRole("button",{name:"Save camera source"}).click();
+    await page.getByText("Camera source saved.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"Save camera source"}).waitFor({state:"hidden"});
+    const publicResponse=await fetch(service.origin+"/api/v1/sources");
+    const publicText=await publicResponse.text();const source=JSON.parse(publicText).sources[0];
+    assert.deepEqual(source,{id:source.id,name:"Controlled camera",url:"http://192.168.10.8/snapshot.jpg",has_credentials:true});
+    assert(!publicText.includes("fixture-password")&&!publicText.includes("fixture-user"));
+    assert.equal(await page.locator("input[type=password]").count(),0);
+    const picker=page.getByLabel("Camera source",{exact:true});
+    await picker.selectOption(source.id);
+    await page.getByRole("button",{name:"Save assignment"}).click();
+    await page.getByText("Camera assignment saved.",{exact:true}).waitFor();
+    assert.equal(received.length,0,"no automatic camera capture");
+    await page.getByRole("button",{name:"Test camera",exact:true}).click();
+    const cameraImage=page.getByRole("img",{name:"Camera test image"});
+    await cameraImage.waitFor();assert.equal(await cameraImage.evaluate(img=>img.naturalWidth),3);
+    assert.equal(await cameraImage.evaluate(img=>img.naturalHeight),4);
+    assert.deepEqual(received,[{path:"/snapshot.jpg",method:"GET",auth:authorization}]);
+    const refPath=`/api/v1/meters/${meter.id}/reference`;
+    assert.equal((await fetch(service.origin+refPath)).status,404,"capture must not create reference");
+    healthy=false;await page.getByRole("button",{name:"Test camera",exact:true}).click();
+    await page.getByText("Camera authentication failed. Check the stored credentials.",{exact:true}).waitFor();
+    assert.equal(await cameraImage.count(),0);assert.equal(received.length,2);
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByText("No reference image stored.",{exact:true}).waitFor();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"independent-synthetic.jpg",mimeType:"image/jpeg",buffer:reference});
+    assert.equal((await fetch(service.origin+refPath)).status,404,"selection is not storage");
+    await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    const stored=page.getByRole("img",{name:"Stored reference image"});await stored.waitFor();
+    assert.equal(await stored.evaluate(img=>img.naturalWidth),4);
+    const verifyReference=async()=>{
+      const result=await fetch(service.origin+refPath);assert.equal(result.status,200);
+      assert.equal(result.headers.get("etag"),`"${createHash("sha256").update(reference).digest("hex")}"`);
+      assert.equal(result.headers.get("x-wmr-image-width"),"4");assert.equal(result.headers.get("x-wmr-image-height"),"5");
+      assert.deepEqual(Buffer.from(await result.arrayBuffer()),reference);
+    };
+    await verifyReference();
+    assert.equal((await fetch(service.origin+refPath,{method:"POST",headers:{"Content-Type":"image/jpeg","X-WMR-Upload":"1"},body:Buffer.from("invalid")})).status,422);
+    await verifyReference();
+    await page.getByRole("tab",{name:"Overview"}).click();
+    await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
+    await page.getByText("12.345678 m³",{exact:true}).waitFor();
+    await service.stop();service=await startService(database,port);
+    await page.goto(service.origin+"/");
+    await page.getByRole("heading",{name:"Demo meter",exact:true}).waitFor();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    await page.getByRole("option",{name:"Controlled camera",exact:true}).waitFor({state:"attached"});
+    assert.equal(await picker.inputValue(),source.id);
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();await stored.waitFor();
+    assert.equal(await stored.evaluate(img=>img.naturalHeight),5);await verifyReference();
+    assert.equal(received.length,2,"restart/reference never captures automatically");
+    assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
+    assert(await page.evaluate(()=>document.documentElement.scrollWidth)<=321);
+  }finally{
+    if(browser)await browser.close();if(service)await service.stop();
+    if(fixture)await new Promise(resolve=>fixture.close(resolve));
     await fs.rm(directory,{recursive:true,force:true});
   }
 });
