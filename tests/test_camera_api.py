@@ -14,9 +14,15 @@ from PIL import Image
 from reader.app import create_app
 
 
-def jpeg(width=32, height=24):
+def jpeg(width=32, height=24, orientation=None):
     data = io.BytesIO()
-    Image.new("RGB", (width, height), (32, 90, 150)).save(data, "JPEG")
+    picture=Image.new("RGB",(width,height),(32,90,150))
+    if orientation is not None:
+        exif=Image.Exif()
+        exif[274]=orientation
+        picture.save(data,"JPEG",exif=exif)
+    else:
+        picture.save(data,"JPEG")
     return data.getvalue()
 
 
@@ -178,6 +184,8 @@ class CameraApiTests(unittest.TestCase):
                     self.connection.shutdown(socket.SHUT_RDWR)
                     self.connection.close()
                     return
+                if self.path == "/exif":
+                    return self.reply(jpeg(64,48,6))
                 if self.path == "/dimensions":
                     return self.reply(jpeg(4097, 1))
                 if self.path == "/pixels":
@@ -205,6 +213,7 @@ class CameraApiTests(unittest.TestCase):
             response = client.post(url+"/capture",json={})
             self.assertEqual(response.status_code,200,response.text[:100] if response.status_code!=200 else "")
             self.assertEqual(response.headers["content-type"],"image/jpeg")
+            self.assertEqual(response.headers["cross-origin-resource-policy"],"same-origin")
             self.assertEqual(response.content,image)
             meter_id=client.get("/api/v1/meters").json()["meters"][0]["id"]
             self.assertEqual(client.get(f"/api/v1/meters/{meter_id}/reference").status_code,404)
@@ -299,6 +308,7 @@ class CameraApiTests(unittest.TestCase):
             result=client.get(path+"/reference")
             self.assertEqual(result.content,image)
             self.assertEqual(result.headers["content-type"],"image/jpeg")
+            self.assertEqual(result.headers["cross-origin-resource-policy"],"same-origin")
             self.assertEqual(client.get(f"/api/v1/meters/{other['id']}/reference").status_code,404)
             bad=client.post(path+"/reference",content=b"not a jpeg",headers=headers)
             self.assertEqual((bad.status_code,bad.json()["code"]),(422,"image_invalid"))
@@ -316,3 +326,102 @@ class CameraApiTests(unittest.TestCase):
             result=client.get(path+"/reference")
             self.assertEqual(result.content,replacement)
             self.assertNotEqual(result.headers["etag"],f'"{digest}"')
+
+    def test_exif_orientation_dimensions_are_upright_and_raw_unchanged(self):
+        from reader.camera import CameraPolicy
+        origin, _, _, _, _ = self.start_fixture()
+        raw=jpeg(64,48,6)
+        digest=hashlib.sha256(raw).hexdigest()
+        headers={"Content-Type":"image/jpeg","X-WMR-Upload":"1"}
+        with self.client(camera_policy=CameraPolicy(allow_loopback_for_tests=True)) as client:
+            source=self.add_source(client,origin+"/exif")
+            response=client.post(f"/api/v1/sources/{source['id']}/capture",json={})
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.content,raw)
+            self.assertEqual(response.headers["etag"],f'"{digest}"')
+            self.assertEqual((response.headers["x-wmr-image-width"],response.headers["x-wmr-image-height"]),("48","64"))
+            meter=client.get("/api/v1/meters").json()["meters"][0]
+            path=f"/api/v1/meters/{meter['id']}/reference"
+            response=client.post(path,content=raw,headers=headers)
+            self.assertEqual(response.status_code,204)
+            self.assertEqual((response.headers["x-wmr-image-width"],response.headers["x-wmr-image-height"]),("48","64"))
+        with self.client() as client:
+            result=client.get(path)
+            self.assertEqual(result.content,raw)
+            self.assertEqual(result.headers["etag"],f'"{digest}"')
+            self.assertEqual((result.headers["x-wmr-image-width"],result.headers["x-wmr-image-height"]),("48","64"))
+
+    def test_image_slots_remain_held_until_actual_asgi_send_or_cancel(self):
+        import asyncio
+        from reader.camera import CameraPolicy
+        origin, image, _, _, _=self.start_fixture()
+        app=create_app(self.database,camera_policy=CameraPolicy(allow_loopback_for_tests=True),
+                       image_send_timeout_seconds=.5)
+        with TestClient(app,base_url="http://localhost") as client:
+            source=self.add_source(client,origin+"/ok")
+            meter=client.get("/api/v1/meters").json()["meters"][0]
+            reference=f"/api/v1/meters/{meter['id']}/reference"
+            capture=f"/api/v1/sources/{source['id']}/capture"
+            self.assertEqual(client.post(reference,content=image,headers={"Content-Type":"image/jpeg","X-WMR-Upload":"1"}).status_code,204)
+
+        async def exercise():
+            started=[asyncio.Event(),asyncio.Event()]
+            permit=asyncio.Event()
+            async def request(path,method="GET",index=None):
+                body=b"{}" if method=="POST" else b""
+                headers=[(b"host",b"localhost")]
+                if body:
+                    headers.extend([(b"content-type",b"application/json"),(b"content-length",b"2")])
+                scope={"type":"http","asgi":{"version":"3.0","spec_version":"2.4"},
+                       "http_version":"1.1","method":method,"scheme":"http",
+                       "path":path,"raw_path":path.encode(),"query_string":b"",
+                       "headers":headers,"client":("127.0.0.1",12345),"server":("localhost",80),
+                       "root_path":""}
+                request_pending=True
+                messages=[]
+                async def receive():
+                    nonlocal request_pending
+                    if request_pending:
+                        request_pending=False
+                        return {"type":"http.request","body":body,"more_body":False}
+                    await asyncio.Event().wait()
+                async def send(message):
+                    if index is not None and message["type"]=="http.response.body" and message.get("body"):
+                        started[index].set()
+                        await permit.wait()
+                    messages.append(message)
+                await app(scope,receive,send)
+                return next(m["status"] for m in messages if m["type"]=="http.response.start")
+
+            tasks=[asyncio.create_task(request(reference,index=0)),asyncio.create_task(request(capture,"POST",index=1))]
+            try:
+                await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)),3)
+                # The real outer send is now blocked for both image responses,
+                # not merely their internal Response objects.
+                self.assertEqual(await asyncio.wait_for(request(reference),2),429)
+                tasks[0].cancel()
+                try:
+                    await asyncio.wait_for(tasks[0],2)
+                except asyncio.CancelledError:
+                    pass
+                self.assertEqual(await asyncio.wait_for(request(reference),2),200)
+            finally:
+                permit.set()
+                await asyncio.gather(*tasks,return_exceptions=True)
+            self.assertEqual(await asyncio.wait_for(request(reference),2),200)
+            # If a blocked reader never disconnects, the production send
+            # deadline must still terminate it and restore the lease.
+            permit.clear()
+            started[0].clear()
+            task=asyncio.create_task(request(reference,index=0))
+            try:
+                await asyncio.wait_for(started[0].wait(),1)
+                before=time.monotonic()
+                with self.assertRaises(TimeoutError):
+                    await asyncio.wait_for(task,2)
+                self.assertLess(time.monotonic()-before,1.5)
+            finally:
+                permit.set()
+                await asyncio.gather(task,return_exceptions=True)
+            self.assertEqual(await asyncio.wait_for(request(reference),2),200)
+        asyncio.run(exercise())
