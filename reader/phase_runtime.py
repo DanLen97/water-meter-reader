@@ -314,6 +314,28 @@ class PhaseVision:
         return PhaseObservedFrame(frame,observation.digest,overlay,reason,self._owner,
                                   qualification if qualified else None,epoch)
 
+    def qualification_lease(self,fence:AttemptFence,observed:tuple[PhaseObservedFrame,...])->Callable[[],bool]:
+        """Capture a small revocation fence for acceptance/provisional commit.
+
+        The caller combines it with the scheduler lifetime lease inside the
+        existing durable record transaction. The closure holds no images or
+        observed frames. Rejected diagnostics need only the ordinary lease.
+        """
+        qualification,engine,epoch=self.qualification,self.engine,self._epoch
+        valid=(self._qualified(fence,qualification,engine)
+               and isinstance(observed,tuple)
+               and len(observed)==fence.last_sequence-fence.first_sequence+1
+               and all(isinstance(o,PhaseObservedFrame) and o._owner is self._owner
+                       and o._qualification is qualification and o._epoch==epoch
+                       and o.frame.meter_id==fence.snapshot.meter_id
+                       and o.frame.calibration_revision==fence.snapshot.calibration_revision
+                       and o.frame.acquisition_revision==fence.snapshot.acquisition_revision
+                       and o.frame.capture_sequence==fence.first_sequence+i
+                       and o.frame.capture_id==fence.capture_id(fence.first_sequence+i)
+                       for i,o in enumerate(observed)))
+        return lambda: (valid and self.qualification is qualification and self.engine is engine
+                        and self._epoch==epoch)
+
     def resolve(self,fence:AttemptFence,observed:tuple[PhaseObservedFrame,...],policy:Policy,
                 *,started_at_ms:int,completed_at_ms:int,clock_verified:bool,
                 provisional:Provisional|None=None)->PhaseResolution:

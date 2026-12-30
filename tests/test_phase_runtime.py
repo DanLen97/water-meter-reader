@@ -111,7 +111,7 @@ class PhaseRuntimeTests(unittest.TestCase):
         self.assertEqual([c.raw_ml for c in result.decision.candidates],[900_000,1_000_000,1_100_000])
         self.assertTrue(all(o.overlay is not None for o in observed))
         self.assertTrue(self.readings.record(self.fence,result.decision,completed_at_ms=done,
-                                           lease_check=lambda:True))
+                                           lease_check=vision.qualification_lease(self.fence,observed)))
         self.assertEqual(self.readings.last_accepted(METER).total_ml,1_100_000)
         self.assertEqual(self.readings.last_accepted(METER).raw_ml,1_100_000)
         self.assertEqual(self.store.get_configuration(METER)["operation"]["baseline_m3"],"0.8")
@@ -194,6 +194,20 @@ class PhaseRuntimeTests(unittest.TestCase):
         self.assertIsNone(observation.frame.alignment_ppm)
         self.assertTrue(all(r.confidence_ppm is None and r.status=="unknown" for r in observation.frame.settled))
         self.assertEqual(observation.reason,"phase_unqualified")
+
+    def test_revocation_after_acceptance_before_record_blocks_transaction(self):
+        vision=self.vision()
+        result,observed,done=self.evaluate(vision)
+        self.assertEqual(result.decision.status,Status.ACCEPTED)
+        lease=vision.qualification_lease(self.fence,observed)
+        self.assertTrue(lease())
+        previous=vision.qualification
+        vision.qualification=None
+        vision.qualification=previous
+        self.assertFalse(lease())
+        self.assertFalse(self.readings.record(self.fence,result.decision,completed_at_ms=done,
+                                             lease_check=lease))
+        self.assertIsNone(self.readings.last_accepted(METER))
 
     def test_unconfirmed_or_stale_fence_and_expired_deadline_fail_closed(self):
         from reader.phase_runtime import PhaseAdapterConflict
