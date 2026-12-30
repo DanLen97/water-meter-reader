@@ -1,0 +1,328 @@
+"""Bounded acquisition orchestration for #9. Not a running service or publisher.
+
+The application owns the lifecycle, persisted enable flag and refreshes after
+configuration/source mutation. Only a qualified external clock and recognition
+policy may authorize a complete frame. Default local optical evidence is
+inspectable but not qualified to accept physical readings. No HA/MQTT calls.
+"""
+from __future__ import annotations
+
+import asyncio
+import io
+import json
+import math
+import time
+from dataclasses import dataclass
+from typing import Callable
+
+from PIL import Image, ImageDraw, ImageOps
+
+from .camera import CameraError, CameraPolicy, fetch_jpeg
+from .consensus import Attempt, Decision, Frame, Policy, Reason, RegionEvidence, Status, evaluate_burst
+from .dial_calibration import recognize_calibrated_dials
+from .digit_calibration import recognize_calibrated_digits
+from .images import ImageError, VerifiedJpeg, verify_jpeg
+from .reading_store import AttemptFence, DiagnosticPair, ReadingConflict, ReadingStore
+from .roller import EngineUnavailable, RollerPolicy
+from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
+from .vision import align_observation
+from .volume import parse_m3, MAX_VOLUME_ML
+
+
+@dataclass(frozen=True)
+class ClockSample:
+    utc_ms: int
+    monotonic: float
+    verified: bool = False
+
+    def __post_init__(self):
+        if (type(self.utc_ms) is not int or not 0 <= self.utc_ms <= MAX_VOLUME_ML
+                or type(self.monotonic) not in (int, float) or not math.isfinite(self.monotonic)
+                or type(self.verified) is not bool):
+            raise ValueError("Invalid clock sample")
+
+
+def system_sample() -> ClockSample:
+    # A wall-clock value alone is not evidence that the clock is trustworthy.
+    return ClockSample(time.time_ns() // 1_000_000, time.monotonic())
+
+
+@dataclass(frozen=True)
+class FrameEvidence:
+    regions: tuple[RegionEvidence, ...]
+    alignment_ppm: int | None
+    carry_coherent: bool
+    wrap_side: str | None = None
+    overlay: VerifiedJpeg | None = None
+
+
+@dataclass(frozen=True)
+class _Prepared:
+    fence: AttemptFence
+    config_json: str
+    policy: Policy
+    started: ClockSample
+
+    @property
+    def config(self):
+        return json.loads(self.config_json)
+
+
+@dataclass(frozen=True)
+class _Observation:
+    image: VerifiedJpeg
+    sample: ClockSample
+    sequence: int
+
+
+@dataclass(frozen=True)
+class _Evaluated:
+    decision: Decision
+    completed: ClockSample
+    diagnostic: DiagnosticPair | None
+
+
+async def _blocking(fn, *args, **kwargs):
+    """Never detach a SQLite/image worker after cancellation or timeout."""
+    task=asyncio.create_task(asyncio.to_thread(fn,*args,**kwargs))
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        while not task.done():
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                continue
+            except Exception:
+                break
+        if not task.cancelled():task.exception()
+        raise
+
+
+def _diagnostic_overlay(observation: VerifiedJpeg, aligned: Image.Image | None, config: dict, reason: str) -> VerifiedJpeg:
+    # If alignment is unavailable, the raw orientation is shown without ROI
+    # boxes. Do not depict an invented registration or inferred reading.
+    if aligned is None:
+        with Image.open(io.BytesIO(observation.data)) as raw:
+            preview=ImageOps.exif_transpose(raw).convert("RGB")
+    else:
+        preview=aligned.copy()
+    preview.thumbnail((1024,1024),Image.Resampling.LANCZOS)
+    draw=ImageDraw.Draw(preview)
+    if aligned is not None:
+        for region in config["digits"]+config["dials"]:
+            r=region["rect"]; w,h=preview.size
+            coords=(r["x"]*w//1_000_000,r["y"]*h//1_000_000,(r["x"]+r["width"])*w//1_000_000,(r["y"]+r["height"])*h//1_000_000)
+            draw.rectangle(coords,outline=(255,200,40),width=2)
+    draw.rectangle((0,0,preview.width,18),fill=(28,33,36))
+    draw.text((4,3),"Diagnostic only: "+reason[:48],fill="white")
+    output=io.BytesIO();preview.save(output,"JPEG",quality=80,exif=b"")
+    return verify_jpeg(output.getvalue())
+
+
+class _DeadlineEngine:
+    def __init__(self, engine, deadline):
+        self.engine,self.deadline=engine,deadline
+    def recognize(self,image):
+        if time.monotonic()>=self.deadline:raise EngineUnavailable("Scheduled recognition deadline")
+        return self.engine.recognize(image)
+
+
+class LocalVision:
+    """Run actual #5/#6/#7 optical seams; abstain without qualified resolver.
+
+    Resolver is an explicit in-process policy, not HTTP input, and may only
+    qualify contributions already produced by the actual component recognizers.
+    Carry evidence must be explicitly proved by that resolver. Raw OCR score,
+    alignment correlation and angle quality are not assumed probabilities.
+    """
+    def __init__(self, digit_engine, resolver=None):
+        self.engine=digit_engine;self.resolver=resolver
+
+    def __call__(self, reference, observation, config, *, deadline=None):
+        deadline=time.monotonic()+15 if deadline is None else deadline
+        alignment,aligned=align_observation(reference,observation,config)
+        digits=recognize_calibrated_digits(aligned,config,_DeadlineEngine(self.engine,deadline),RollerPolicy())
+        dials=recognize_calibrated_dials(aligned,config)
+        items=digits.regions+dials.regions
+        observed={i.region_id:i.contribution_ml for i in items}
+        evidence=FrameEvidence(tuple(RegionEvidence(i.region_id,i.contribution_ml,None,"unknown") for i in items),None,False)
+        if alignment.accepted and self.resolver is not None:
+            proposed=self.resolver(alignment,digits,dials)
+            # Never allow the resolver to fill a missing region or substitute
+            # a different digit/amount from prior baseline or expected flow.
+            if (isinstance(proposed,FrameEvidence) and len(proposed.regions)==len(items)
+                    and len({r.region_id for r in proposed.regions})==len(items)
+                    and all(r.region_id in observed and observed[r.region_id] is not None and r.contribution_ml==observed[r.region_id]
+                            for r in proposed.regions)):
+                evidence=proposed
+        reason=alignment.reason if aligned is None else "local_recognition"
+        overlay=_diagnostic_overlay(observation,aligned,config,reason)
+        return FrameEvidence(evidence.regions,evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side,overlay)
+
+
+def safe_camera(policy: CameraPolicy):
+    """The existing private-network, redirect-free, bounded camera adapter."""
+    async def capture(source):
+        return await fetch_jpeg(source,policy)
+    return capture
+
+
+def _policy(config,fence):
+    operation=config["operation"]
+    return Policy(parse_m3(operation["max_rate_m3_per_hour"]),operation["frames_per_attempt"],900_000,900_000,
+                  1000,120_000,120_000,86_400_000,min(MAX_VOLUME_ML,max(1,fence.layout.resolution_ml*10)),300_000,
+                  min(MAX_VOLUME_ML,max(1,fence.layout.resolution_ml*2)))
+
+
+def _clock_continuous(samples):
+    start=samples[0]
+    if not all(s.verified for s in samples):return False
+    return all(b.utc_ms>=a.utc_ms and b.monotonic>=a.monotonic and
+               abs((b.utc_ms-start.utc_ms)-(b.monotonic-start.monotonic)*1000)<=250
+               for a,b in zip(samples,samples[1:]))
+
+
+class AcquisitionRuntime:
+    def __init__(self,store,readings:ReadingStore,*,capture,recognize,clock:Clock|None=None,sample=system_sample,
+                 enabled:Callable[[dict],bool]|None=None,limits:SchedulerLimits|None=None):
+        self.store,self.readings,self.capture_adapter,self.recognize=store,readings,capture,recognize
+        self.clock=clock or MonotonicClock();self.sample=sample
+        # Optional injected test policy does not bypass the ReadingStore CAS.
+        self.enabled=enabled or (lambda config:config["operation"].get("enabled") is True)
+        self.limits=limits or SchedulerLimits()
+        self.scheduler=Scheduler(prepare=self.prepare,capture=self.capture,evaluate=self.evaluate,record=self.record,
+                                 clock=self.clock,limits=self.limits)
+
+    def _plan(self,config):
+        op=config["operation"]
+        return MeterPlan(config["id"],config["revision"],op["interval_seconds"],op["frames_per_attempt"],op["retry_count"],
+                         enabled=self.enabled(config) is True,calibrated=config["calibration_status"]=="confirmed" and
+                         config["confirmed_geometry_revision"]==config["geometry_revision"] and config["reference"] is not None,
+                         baseline_confirmed=op["baseline_confirmed"] is True,
+                         capture_allowed=config["source_id"] is not None and type(config["source_revision"]) is int and
+                         op["max_rate_m3_per_hour"] is not None and not config.get("resume_required",False))
+
+    async def refresh(self):
+        """Re-read persisted plans, replace the bounded scheduler registry."""
+        def load():
+            plans=[]
+            meters=self.store.meters()
+            if len(meters)>self.limits.max_meters:raise ValueError("Meter capacity exceeded")
+            for meter in meters:
+                config=self.store.get_configuration(meter["id"])
+                if config is not None:plans.append(self._plan(config))
+            return plans
+        try:
+            self.scheduler.configure(await _blocking(load))
+        except Exception:
+            # Never keep a stale eligible registry when refreshing fails.
+            self.scheduler.configure(())
+            raise
+
+    def _check(self,prepared):
+        fence=prepared.fence;config=self.store.get_configuration(fence.snapshot.meter_id)
+        if (config is None or not self._plan(config).eligible or config["revision"]!=fence.generation
+                or config["source_revision"]!=fence.source_revision or config["geometry_revision"]!=fence.geometry_revision
+                or config["reference"]["digest"]!=fence.reference_digest or
+                config["source_id"]!=prepared.config["source_id"]):
+            raise AttemptFailure("snapshot_stale",retryable=False)
+        source=self.store.private_source(config["source_id"])
+        if source is None or source["revision"]!=fence.source_revision:
+            raise AttemptFailure("snapshot_stale",retryable=False)
+        return source
+
+    async def prepare(self,context:AttemptContext):
+        started=self.sample()
+        def reserve():
+            config=self.store.get_configuration(context.plan.meter_id)
+            if config is None or not self._plan(config).eligible or self._plan(config)!=context.plan:
+                raise AttemptFailure("snapshot_stale",retryable=False)
+            capacity=config["operation"].get("rollover_capacity_m3")
+            try:
+                fence=self.readings.prepare(context.plan.meter_id,context.plan.generation,context.plan.frames_per_attempt,
+                                            capacity_ml=None if capacity is None else parse_m3(capacity))
+            except ReadingConflict:
+                raise AttemptFailure("configuration_review_required",retryable=False) from None
+            if (fence.reference_digest!=config["reference"]["digest"] or fence.geometry_revision!=config["geometry_revision"]
+                    or fence.source_revision!=config["source_revision"]):
+                raise AttemptFailure("snapshot_stale",retryable=False)
+            return _Prepared(fence,json.dumps(config,sort_keys=True,separators=(",",":")),_policy(config,fence),started)
+        value=await _blocking(reserve)
+        return PreparedAttempt(context.plan.generation,value)
+
+    @staticmethod
+    def _prepared(context):
+        if context.prepared is None or not isinstance(context.prepared.snapshot,_Prepared):raise AttemptFailure("snapshot_stale",retryable=False)
+        return context.prepared.snapshot
+
+    async def capture(self,context,index):
+        prepared=self._prepared(context)
+        if index:await self.clock.sleep(prepared.policy.min_spacing_ms/1000)
+        # Never retain private credentials in the persisted or prepared snapshot.
+        source=await _blocking(self._check,prepared)
+        try:
+            received=await self.capture_adapter(source)
+            sample=self.sample()
+            if not isinstance(received,VerifiedJpeg):raise AttemptFailure("image_invalid")
+            verified=await _blocking(verify_jpeg,received.data)
+            if verified!=received:raise AttemptFailure("image_invalid")
+        except (CameraError,ImageError) as error:
+            code=error.code if isinstance(error.code,str) and error.code.isascii() and error.code.replace('_','').isalnum() and len(error.code)<=64 else "capture_error"
+            raise AttemptFailure(code) from None
+        sequence=prepared.fence.first_sequence+index
+        return CapturedFrame(_Observation(verified,sample,sequence),len(verified.data))
+
+    async def evaluate(self,context,frames,provisional):
+        prepared=self._prepared(context);fence=prepared.fence;config=prepared.config
+        observations=tuple(f.payload for f in frames)
+        def process():
+            self._check(prepared)
+            deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
+            snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
+            if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
+            reference=snapshot[0];converted=[];diagnostic=None
+            for observation in observations:
+                if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
+                evidence=(self.recognize(reference,observation.image,config,deadline=deadline)
+                          if isinstance(self.recognize,LocalVision) else self.recognize(reference,observation.image,config))
+                if not isinstance(evidence,FrameEvidence):raise AttemptFailure("invalid_evidence",retryable=False)
+                converted.append(Frame(fence.snapshot.meter_id,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
+                    fence.capture_id(observation.sequence),observation.sequence,observation.sample.utc_ms,evidence.regions,
+                    evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side))
+                if evidence.overlay is not None:diagnostic=DiagnosticPair(observation.image,evidence.overlay)
+            if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
+            return tuple(converted),diagnostic
+        converted,diagnostic=await _blocking(process)
+        completed=self.sample()
+        if len({o.image.digest for o in observations})!=len(observations):
+            # Identical bytes might be a camera cache. Do not count as separate
+            # evidence in one burst even when distinct GET requests succeeded.
+            decision=Decision(Status.REJECTED,Reason.REPLAY,fence.snapshot.watermark)
+        else:
+            clock_ok=_clock_continuous((prepared.started,*(o.sample for o in observations),completed))
+            attempt=Attempt(converted,prepared.started.utc_ms,completed.utc_ms,clock_ok)
+            decision=evaluate_burst(fence.snapshot,fence.layout,attempt,prepared.policy,provisional)
+        result=_Evaluated(decision,completed,diagnostic if decision.status!=Status.ACCEPTED else None)
+        if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
+        if decision.status==Status.CORROBORATION_REQUIRED:return Evaluation("provisional",decision.reason.value,result,decision.provisional)
+        return Evaluation("rejected",decision.reason.value,result,retryable=True)
+
+    async def record(self,outcome:AttemptOutcome,lease_check):
+        if outcome.context.prepared is None:return False
+        prepared=self._prepared(outcome.context)
+        evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
+        if isinstance(evaluation,_Evaluated):
+            completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None
+        else:
+            completed=self.sample();decision=None;diagnostic=None;failed=outcome.reason
+            if outcome.frames:
+                latest=outcome.frames[-1].payload
+                if isinstance(latest,_Observation):
+                    overlay=await _blocking(_diagnostic_overlay,latest.image,None,prepared.config,failed)
+                    diagnostic=DiagnosticPair(latest.image,overlay)
+        # A backwards wall clock cannot be stored as a new verified timestamp.
+        prior=prepared.fence.snapshot
+        if completed.utc_ms<max(prior.confirmed.observed_at_ms,prior.watermark.observed_at_ms):return False
+        return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
+                               failed_reason=failed,lease_check=lease_check,diagnostic=diagnostic)
