@@ -1,0 +1,106 @@
+import {test} from "node:test";
+import assert from "node:assert/strict";
+import {orientationFrame} from "../web/calibration-geometry.mjs";
+
+test("quarter-turn maps every raw image corner to the expanded upright canvas",()=>{
+  const f=orientationFrame({width:801,height:499},{quarter_turns:1,fine_millidegrees:0});
+  assert.equal(f.width,499);
+  assert.equal(f.height,801);
+  assert.deepEqual(f.rawToCanvas({x:0,y:0}),{x:499,y:0});
+  assert.deepEqual(f.rawToCanvas({x:801,y:0}),{x:499,y:801});
+  assert.deepEqual(f.rawToCanvas({x:801,y:499}),{x:0,y:801});
+  assert.deepEqual(f.rawToCanvas({x:0,y:499}),{x:0,y:0});
+  assert.deepEqual(f.canvasToRaw({x:0,y:801}),{x:801,y:499});
+  assert.deepEqual(f.matrix,[0,1,-1,0,499,0]);
+});
+
+test("fine rotation expands the complete original and preserves the physical center",()=>{
+  const f=orientationFrame({width:801,height:499},{quarter_turns:0,fine_millidegrees:17000});
+  assert.equal(f.width,912);assert.equal(f.height,712);
+  assert.deepEqual(f.rawToCanvas({x:400.5,y:249.5}),{x:456,y:356});
+  const p=f.canvasToRaw({x:456,y:356});
+  assert.ok(Math.abs(p.x-400.5)<1e-8 && Math.abs(p.y-249.5)<1e-8);
+  assert.throws(()=>orientationFrame({width:801,height:499},{quarter_turns:0,fine_millidegrees:45001}), RangeError);
+});
+
+import {reprojectGeometry} from "../web/calibration-geometry.mjs";
+const geometry = {
+  digits:[{id:"digit1",rect:{x:100000,y:200000,width:200000,height:100000},exponent:1}],
+  dials:[{id:"dial1",rect:{x:400000,y:600000,width:200000,height:200000},
+    center:{x:500000,y:700000},zero:{x:500000,y:600000},direction:"cw",exponent:-1}]
+};
+test("temporary orientation preview reprojects rectangles and absolute dial points without mutating calibration",()=>{
+  const from=orientationFrame({width:801,height:499},{quarter_turns:0,fine_millidegrees:0});
+  const to=orientationFrame({width:801,height:499},{quarter_turns:1,fine_millidegrees:0});
+  const snapshot=structuredClone(geometry);
+  const result=reprojectGeometry(geometry,from,to);
+  assert.deepEqual(result.geometry.digits[0].rect,{x:700000,y:100000,width:100000,height:200000});
+  assert.deepEqual(result.geometry.dials[0],{id:"dial1",rect:{x:200000,y:400000,width:200000,height:200000},
+    center:{x:300000,y:500000},zero:{x:400000,y:500000},direction:"cw",exponent:-1});
+  assert.deepEqual(result.tentative.digit1,[{x:800000,y:100000},{x:800000,y:300000},{x:700000,y:300000},{x:700000,y:100000}]);
+  assert.deepEqual(geometry,snapshot);
+  assert.deepEqual(reprojectGeometry(geometry,from,from).geometry,snapshot);
+});
+
+import {moveRegion,resizeRegion} from "../web/calibration-geometry.mjs";
+test("move stays within the canvas and translates absolute dial calibration points with it",()=>{
+  const dial=geometry.dials[0],snapshot=structuredClone(dial);
+  const moved=moveRegion(dial,500000,600000);
+  assert.deepEqual(moved.rect,{x:800000,y:800000,width:200000,height:200000});
+  assert.deepEqual(moved.center,{x:900000,y:900000});
+  assert.deepEqual(moved.zero,{x:900000,y:800000});
+  assert.deepEqual(dial,snapshot);
+  const resized=resizeRegion(dial,{x:900000,y:900000},50000);
+  assert.deepEqual(resized.rect,{x:400000,y:600000,width:500000,height:300000});
+  assert.deepEqual(resized.center,dial.center);
+  assert.deepEqual(resized.zero,dial.zero);
+  assert.deepEqual(resizeRegion(dial,{x:0,y:0},50000).rect,{x:400000,y:600000,width:50000,height:50000});
+});
+
+import {pointFromClient} from "../web/calibration-geometry.mjs";
+test("pointer mapping uses the actual contained image, not its letterbox",()=>{
+  const viewport={left:10,top:20,width:400,height:400},frame={width:800,height:500};
+  assert.deepEqual(pointFromClient({x:210,y:95},viewport,frame),{x:500000,y:0});
+  assert.deepEqual(pointFromClient({x:410,y:345},viewport,frame),{x:1000000,y:1000000});
+  assert.equal(pointFromClient({x:210,y:50},viewport,frame),null);
+  assert.deepEqual(pointFromClient({x:430,y:50},viewport,frame,{clampOutside:true}),{x:1000000,y:0});
+});
+
+import {appendRegion,replaceRegion,removeRegion,reorderRegion} from "../web/calibration-geometry.mjs";
+test("draft region collection supports add, exact edit, reorder and remove while retaining stable IDs",()=>{
+  const second={id:"digit2",rect:{x:310000,y:200000,width:90000,height:100000},exponent:0};
+  const added=appendRegion(geometry,"digits",second);
+  assert.deepEqual(added.digits.map(x=>x.id),["digit1","digit2"]);
+  const ordered=reorderRegion(added,"digits","digit2",-1);
+  assert.deepEqual(ordered.digits.map(x=>x.id),["digit2","digit1"]);
+  const edited=replaceRegion(ordered,"digits",{...second,exponent:-2});
+  assert.equal(edited.digits[0].exponent,-2);
+  const removed=removeRegion(edited,"digits","digit1");
+  assert.deepEqual(removed.digits.map(x=>x.id),["digit2"]);
+  assert.deepEqual(geometry.digits.map(x=>x.id),["digit1"]);
+  assert.throws(()=>appendRegion(geometry,"digits",{...second,id:"dial1"}),RangeError);
+  const four={...geometry,dials:Array.from({length:4},(_,i)=>({...geometry.dials[0],id:"d"+i}))};
+  assert.throws(()=>appendRegion(four,"dials",{...geometry.dials[0],id:"d4"}),RangeError);
+});
+
+import {setDialPoint,dialCalibrationValid,dialAngle} from "../web/calibration-geometry.mjs";
+test("dial center and zero remain explicit and angle uses physical pixel geometry, not normalized-square geometry",()=>{
+  const dial={id:"d1",rect:{x:200000,y:200000,width:600000,height:600000},
+    center:{x:500000,y:500000},zero:{x:500000,y:300000},direction:"cw",exponent:-1};
+  const frame={width:800,height:400};
+  assert.equal(dialCalibrationValid(dial,frame),true);
+  assert.ok(Math.abs(dialAngle(dial,{x:600000,y:300000},frame)-45)<1e-8);
+  assert.ok(Math.abs(dialAngle({...dial,direction:"ccw"},{x:600000,y:300000},frame)-315)<1e-8);
+  const moved=setDialPoint(dial,"zero",{x:900000,y:100000});
+  assert.deepEqual(moved.zero,{x:800000,y:200000});
+  assert.equal(dialCalibrationValid(setDialPoint(dial,"zero",dial.center),frame),false);
+  assert.equal(dialCalibrationValid(resizeRegion(dial,{x:300000,y:300000}),frame),false);
+  assert.equal(dialAngle(dial,dial.center,frame),null);
+});
+
+test("orientation change cannot silently clip a region placed in the previous rotation padding",()=>{
+  const dimensions={width:801,height:499};
+  const from=orientationFrame(dimensions,{quarter_turns:0,fine_millidegrees:45000});
+  const to=orientationFrame(dimensions,{quarter_turns:0,fine_millidegrees:0});
+  assert.throws(()=>reprojectGeometry({digits:[{id:"bad",rect:{x:0,y:0,width:50000,height:50000},exponent:0}],dials:[]},from,to),RangeError);
+});
