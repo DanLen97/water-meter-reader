@@ -28,7 +28,7 @@ async function fixture(options={}) {
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   if(options.extraSource)sourceRecords.set("77777777-7777-4777-8777-777777777777",{id:"77777777-7777-4777-8777-777777777777",name:"Second camera",url:"http://192.168.10.9/snapshot.jpg",has_credentials:false,revision:0});
-  const calls = [],proposalCalls=[],diagnosticCalls=[];let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const calls = [],proposalCalls=[],diagnosticCalls=[];let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
@@ -80,7 +80,9 @@ async function fixture(options={}) {
     if(/^\/api\/v1\/meters\/[^/]+\/configuration\/test-recognition$/.test(url.pathname)&&req.method==='POST'){
       const config=configFor(url.pathname.split('/')[4]);const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));diagnosticCalls.push(body);
       if(!config?.reference||config.revision!==body.expected_revision||config.reference.digest!==body.reference_digest)return reply(409,{detail:'stale'});
-      return reply(200,{meter_id:config.id,revision:config.revision,reference_digest:config.reference.digest,regions:config.digits.map(r=>({id:r.id,kind:'digit',status:'uncertain',reason:'image_quality',candidate:null,raw_candidate:9,confidence:0.91,polarity:'dark_on_light',crop_jpeg_base64:testJpeg.toString('base64')}))});
+      const phase=phaseResult==='unavailable'?{status:'unreadable',reason:'phase_engine_unavailable',raw_phase_tenth:null,phase_tenth:null,adjacent:null,group_mass:null,missing_mass:null}:phaseResult==='low'?{status:'uncertain',reason:'low_phase_mass',raw_phase_tenth:40,phase_tenth:null,adjacent:null,group_mass:.82,missing_mass:.17}:{status:'transition_candidate',reason:'observed_adjacent_transition',raw_phase_tenth:95,phase_tenth:95,adjacent:[9,0],group_mass:.95,missing_mass:.02};
+      const evidence={...phase,candidate:null,experimental_candidate:phaseResult==="low"?4:null,experimental_adjacent:null,experimental_phase_tenth:phaseResult==="low"?40:null,masses:null};
+      return reply(200,{engine:body.engine,meter_id:config.id,revision:config.revision,reference_digest:config.reference.digest,regions:config.digits.map(r=>({id:r.id,kind:'digit',status:body.engine==='phase'&&phaseResult==='unavailable'?'unreadable':'uncertain',candidate:null,crop_jpeg_base64:testJpeg.toString('base64'),...(body.engine==='phase'?{reason:phase.reason,raw_candidate:null,polarity:null,confidence:phase.group_mass,phase:evidence}:{reason:'image_quality',raw_candidate:9,confidence:.91,polarity:'dark_on_light',phase:null})}))});
     }
     if(/^\/api\/v1\/meters\/[^/]+\/configuration(?:\/confirm)?$/.test(url.pathname)){
       const id=url.pathname.split("/")[4],previous=configFor(id);
@@ -137,7 +139,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,proposalCalls,diagnosticCalls,changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,proposalCalls,diagnosticCalls,setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -913,7 +915,7 @@ test("late proposals for replaced raw image and malformed orientation metadata c
 });
 
 test('configuration operation step explicitly tests saved recognition without accepting reading or changing settings',async()=>{
-  await withPage(320,'en-US',async({page,calls,diagnosticCalls})=>{
+  await withPage(320,'en-US',async({page,calls,diagnosticCalls,setPhaseResult})=>{
     await page.getByRole('heading',{name:'Hauptwasserzähler',exact:true}).waitFor();
     await page.getByRole('tab',{name:'Configuration',exact:true}).click();
     await page.getByRole('button',{name:'Test recognition',exact:true}).waitFor();
@@ -934,15 +936,39 @@ test('configuration operation step explicitly tests saved recognition without ac
     assert.deepEqual(diagnosticCalls,[]);
     const priorCalls=calls.length;
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Raw wheel phase (not a digit): 9.5',{exact:true}).waitFor();
+    assert.equal(diagnosticCalls[0].engine,'phase');
+    await page.getByText('Adjacent digits: 9 → 0 (unresolved)',{exact:true}).waitFor();
+    await page.getByText('No definite candidate',{exact:true}).waitFor();
+    assert.equal(await page.getByLabel('Recognition engine').inputValue(),'phase');
+    setPhaseResult('low');
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Experimental hint (not confirmed): 4',{exact:true}).waitFor();
+    await page.getByText('Phase score too low',{exact:true}).waitFor();
+    await page.getByText('No definite candidate',{exact:true}).waitFor();
+    assert.equal(diagnosticCalls[1].engine,'phase');
+    await page.getByLabel('Recognition engine').selectOption('stock');
+    assert.equal(await page.getByText('Raw wheel phase (not a digit): 9.5',{exact:true}).count(),0);
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Raw OCR (not a candidate): 9',{exact:true}).waitFor();
+    assert.equal(diagnosticCalls[2].engine,'stock');
     await page.getByText('Insufficient image quality',{exact:true}).waitFor();
     await page.getByRole('img',{name:'Diagnostic crop',exact:true}).evaluate(img=>img.decode());
-    assert.equal(diagnosticCalls.length,1);
+    assert.equal(diagnosticCalls.length,3);
     assert.equal(calls.length,priorCalls);
+    await page.getByLabel('Language').selectOption('de');
+    setPhaseResult('unavailable');
+    assert.equal(await page.getByLabel('Erkennungsmodell').inputValue(),'phase');
+    await page.getByRole('button',{name:'Erkennung testen',exact:true}).click();
+    await page.getByText('Lokales Phasenmodell nicht verfügbar',{exact:true}).waitFor();
+    assert.equal(diagnosticCalls.length,4);
+    assert.equal(diagnosticCalls[3].engine,'phase');
+    assert.equal(calls.length,priorCalls);
+    await page.getByLabel('Sprache').selectOption('en');
     await page.getByRole('tab',{name:'Overview',exact:true}).click();
     await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.getByText('No readings available.',{exact:true}).waitFor();
-    assert.equal(diagnosticCalls.length,1);
+    assert.equal(diagnosticCalls.length,4);
   });
 });
