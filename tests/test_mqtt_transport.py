@@ -97,6 +97,9 @@ class ProtocolFixture(socketserver.BaseRequestHandler):
                     payload=data[offset+plen:].decode()
                     if t!=0x33:raise AssertionError("not retained QoS1 PUBLISH")
                     server.messages.append((topic,payload))
+                    callback=getattr(server,"after_publish",None)
+                    if callback is not None:
+                        callback(topic,payload)
                     if server.mode=="negative_ack":
                         self.request.sendall(b"\x40\x04"+mid+b"\x87\x00")
                     elif server.mode=="lost_ack":

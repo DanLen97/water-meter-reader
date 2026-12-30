@@ -38,6 +38,10 @@ class MeterOutput:
     status: str="waiting"
     quality: str="unknown"
     error_count: int=0
+    publication_allowed: bool=True  # false protects prior valid topics; no new publication
+    configuration_revision: int=0
+    source_revision: int | None=None
+    acquisition_revision: str | None=None
 
 @dataclass(frozen=True)
 class OutputSnapshot:
@@ -105,6 +109,10 @@ class OutputJournal:
     def count_other(self,installation: str,broker: str|None) -> int:
         return self.db.execute("SELECT count(*) FROM mqtt_owned WHERE installation=? AND (? IS NULL OR broker<>?)",
                               (installation,broker,broker)).fetchone()[0]
+    def invalidate_acknowledgements(self,installation: str,broker: str) -> None:
+        """One refresh generation; durable pending ACKs survive partial send."""
+        with self.db:
+            self.db.execute("UPDATE mqtt_owned SET ack_hash=NULL WHERE installation=? AND broker=?",(installation,broker))
     def reserve(self,installation: str,broker: str,topic: str) -> None:
         with self.db:
             self.db.execute("INSERT INTO mqtt_owned VALUES (?,?,?,NULL) ON CONFLICT(installation,broker,topic) DO UPDATE SET ack_hash=NULL",
@@ -211,9 +219,15 @@ class MqttReconciler:
                     if not _valid_id(meter.meter_id) or meter.meter_id in ids:
                         raise ValueError("Invalid/duplicate meter identity")
                     ids.add(meter.meter_id)
-                    if any(type(v) is not bool for v in (meter.included,meter.calibrated,meter.demo)):
+                    if any(type(v) is not bool for v in (meter.included,meter.calibrated,meter.demo,meter.publication_allowed)):
                         raise ValueError("Invalid inclusion flags")
-                    if not meter.included or not meter.calibrated or meter.demo:
+                    if not meter.included or meter.demo:
+                        continue
+                    if not meter.publication_allowed:
+                        blocked.append(meter.meter_id)
+                        protected.update(self._topic(meter.meter_id,k,c) for k in KINDS for c in (False,True))
+                        continue
+                    if not meter.calibrated:
                         continue
                     if (not isinstance(meter.name,str) or not 1<=len(meter.name)<=160 or
                         meter.status not in _STATUSES or meter.quality not in _QUALITIES or

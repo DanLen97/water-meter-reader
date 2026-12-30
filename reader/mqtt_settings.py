@@ -92,7 +92,10 @@ class MqttSettingsStore:
         key=self.policy.endpoint(settings.url).key if settings.url else None
         return PrivateMqttSnapshot(row["installation_id"],row["revision"],settings,key,bool(row["cleanup_authorized"]))
 
-    def private_snapshot(self) -> PrivateMqttSnapshot:
+    def private_snapshot(self,connection=None) -> PrivateMqttSnapshot:
+        """Read current committed settings; caller may own a read transaction."""
+        if connection is not None:
+            return self._private(connection)
         with self.connect() as db:
             return self._private(db)
 

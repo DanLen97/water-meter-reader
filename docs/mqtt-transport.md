@@ -145,3 +145,46 @@ unknown until worker runs). Settings API responses are no-store, bounded,
 strict duplicate-key JSON, same-origin Host/Origin checks. Nine new API and
 SQLite tests = 43 total isolated MQTT tests; no real outbound call on save,
 even with enabled:true. Mounted route and worker still require final integration.
+
+## Durable worker and qualification guard
+
+`MqttRuntime(settings_store)` is an independent bounded async lifecycle task,
+not part of capture or reading acceptance. It periodically loads settings,
+current config and durable last accepted event in one SQLite read transaction.
+The stock qualification function always returns false; there is no UI/env
+bypass. Real publication must remain blocked until a deliberately reviewed
+per-meter physical recognition and clock policy is implemented and tested.
+Only explicit global enable plus per-meter HA inclusion, active acquisition,
+current confirmed camera/source revision, reference/geometry/baseline,
+no resume required, and exact current #8 acquisition identity of a durable
+accepted event can qualify. No event or stale event means no new discovery or
+measurement; no replay of reference/demo/manual/old configuration. Even a
+durable accepted event in a synthetic fixture does not authorize stock output.
+Paused/unqualified but still included meters protect previously owned
+retained topics without republishing them. Explicit exclusion/deletion or
+global disable clears authorized own topics even if readiness is later lost.
+
+The worker compares immutable current private settings (including credential
+revision) and current publication-relevant meter/config/event values before
+each operation. If revision changes it aborts the old connection, never uses
+old credentials for a new generation; ACK of an already delivered packet
+cannot be recalled, journal ownership allows subsequent authorized cleanup.
+Periodic refresh or recovery marks current owned ACK hashes pending once per
+refresh generation so partial-budget reconciliations can finish without
+restarting the same work forever. Only current accepted values, never
+historical replay. Use one task independent from the acquisition scheduler:
+after initializing main Store and `MqttSettingsStore`, call
+`mqtt_task=asyncio.create_task(runtime.run())`; on lifespan stop call
+`runtime.stop(); await mqtt_task` to drain one bounded in-flight tick.
+Mount the settings router under existing same-origin middleware. No network
+test from HTTP settings routes.
+
+Ten new worker tests with actual transactional ReadingStore and controlled
+Paho loopback fixture plus previous 43 = 53 MQTT tests passed. Verified
+qualification false even with a synthetic accepted event, qualified/no event
+no discovery, current event only, rejection diagnostics without total change,
+config change blocks historical replay until fresh acceptance, loss of
+qualification preserves previous retained ownership without traffic, explicit
+exclusion/global offline-disable cleanup after restart, in-flight generation
+change, periodic broker-retained recovery and shutdown drain. No live broker,
+HA, private credentials, camera or physical reliability claim.
