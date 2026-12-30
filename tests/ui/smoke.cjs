@@ -17,7 +17,7 @@ async function fixture(options={}) {
   const configFor=id=>{
     if(!configurations.has(id)){
       const m=meterRecords.get(id);if(!m)return null;
-      configurations.set(id,{id,name:m.name,source_id:m.source_id,revision:0,geometry_revision:0,confirmed_geometry_revision:null,
+      configurations.set(id,{id,name:m.name,source_id:m.source_id,source_revision:m.source_id?sourceRecords.get(m.source_id)?.revision??0:null,revision:0,geometry_revision:0,confirmed_geometry_revision:null,
         calibration_status:"unconfigured",reference:null,orientation:{quarter_turns:0,fine_millidegrees:0},digits:[],dials:[],
         operation:{interval_seconds:300,max_rate_m3_per_hour:null,frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:m.baseline_m3,baseline_confirmed:false},
         resolution_ml:null});
@@ -26,7 +26,7 @@ async function fixture(options={}) {
   };
   const syncMeter=c=>meterRecords.set(c.id,{id:c.id,name:c.name,source_id:c.source_id,baseline_m3:c.operation.baseline_m3,mode:"demo"});
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
-  const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false}]]);
+  const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   const calls = []; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
@@ -35,7 +35,7 @@ async function fixture(options={}) {
     if (url.pathname === "/api/v1/sources" && req.method === "GET")return reply(200,{sources:[...sourceRecords.values()]});
     if (url.pathname === "/api/v1/sources" && req.method === "POST"){
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
-      const record={id:"55555555-5555-4555-8555-555555555555",name:body.name,url:body.url,has_credentials:typeof body.username==="string"};sourceRecords.set(record.id,record);return reply(201,record);
+      const record={id:"55555555-5555-4555-8555-555555555555",name:body.name,url:body.url,has_credentials:typeof body.username==="string",revision:0};sourceRecords.set(record.id,record);return reply(201,record);
     }
     if (url.pathname.endsWith("/capture")&&url.pathname.startsWith("/api/v1/sources/")&&req.method==="POST"){
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
@@ -46,16 +46,17 @@ async function fixture(options={}) {
     if (url.pathname.startsWith("/api/v1/sources/") && req.method === "PATCH"){
       const id=url.pathname.split('/').at(-1),previous=sourceRecords.get(id);if(!previous)return reply(404,{detail:"not found"});
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
-      const record={...previous,...(body.name!==undefined?{name:body.name}:{}),...(body.url!==undefined?{url:body.url}:{}),...("username" in body?{has_credentials:typeof body.username==="string"}:{})};sourceRecords.set(id,record);return reply(200,record);
+      const record={...previous,...(body.name!==undefined?{name:body.name}:{}),...(body.url!==undefined?{url:body.url}:{}),...("username" in body?{has_credentials:typeof body.username==="string"}:{}),revision:previous.revision+1};sourceRecords.set(id,record);return reply(200,record);
     }
     if (url.pathname.startsWith("/api/v1/sources/") && req.method === "GET"){const r=sourceRecords.get(url.pathname.split('/').at(-1));return r?reply(200,r):reply(404,{detail:"not found"});}
     if(url.pathname==="/api/v1/meters/setup"&&req.method==="POST"){
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
       calls.push({method:req.method,body});
       if(failCreate){failCreate=false;return reply(422,{detail:"simulated rejection"});}
+      if(body.source_revision!==(body.source_id?sourceRecords.get(body.source_id)?.revision:null))return reply(409,{code:"configuration_conflict",detail:"source changed"});
       const id="22222222-2222-4222-8222-222222222222",bytes=Buffer.from(body.reference_jpeg_base64,"base64"),digest=createHash("sha256").update(bytes).digest("hex");
       references.set(id,bytes);
-      const c={id,name:body.name,source_id:body.source_id,revision:1,geometry_revision:1,confirmed_geometry_revision:1,calibration_status:"confirmed",
+      const c={id,name:body.name,source_id:body.source_id,source_revision:body.source_revision,revision:1,geometry_revision:1,confirmed_geometry_revision:1,calibration_status:"confirmed",
         reference:{digest,width:4,height:3},orientation:body.orientation,digits:body.digits,dials:body.dials,
         operation:{...body.operation,baseline_confirmed:body.confirm_baseline},resolution_ml:"1000000"};
       configurations.set(id,c);syncMeter(c);return reply(201,c);
@@ -71,10 +72,10 @@ async function fixture(options={}) {
       if(req.method==="POST"){c.confirmed_geometry_revision=c.geometry_revision;c.calibration_status="confirmed";}
       else{
         const invalidate=()=>{c.geometry_revision++;c.confirmed_geometry_revision=null;c.calibration_status=c.reference&&c.digits.length?"needs_confirmation":"unconfigured";};
-        if(body.step==="source"){c.name=body.name;c.source_id=body.source_id;invalidate();}
+        if(body.step==="source"){if("source_id" in body&&body.source_revision!==(body.source_id?sourceRecords.get(body.source_id)?.revision:null))return reply(409,{code:"configuration_conflict",detail:"source changed"});c.name=body.name??c.name;if("source_id" in body){c.source_id=body.source_id;c.source_revision=body.source_revision;invalidate();}}
         if(body.step==="reference"){
           if(body.reference_jpeg_base64){const bytes=Buffer.from(body.reference_jpeg_base64,"base64");references.set(id,bytes);
-            c.reference={digest:createHash("sha256").update(bytes).digest("hex"),width:4,height:3};c.digits=[];c.dials=[];}
+            c.reference={digest:createHash("sha256").update(bytes).digest("hex"),width:4,height:3};c.digits=[];c.dials=[];c.operation.baseline_confirmed=false;c.operation.baseline_confirmation_error="baseline_geometry_incomplete";}
           c.orientation=body.orientation;invalidate();
         }
         if(body.step==="digits"||body.step==="dials"){c[body.step]=body[body.step];invalidate();}
@@ -115,7 +116,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -149,10 +150,10 @@ test("edits source name and demo baseline independently, preserves exact value a
   await withPage(320,"de-DE",async({page,calls,setFailPatch})=>{
     await page.getByRole("tab",{name:"Konfiguration"}).click();
     await page.getByRole("button",{name:"1 Bildquelle",exact:true}).click();
-    await page.getByLabel("Zählername").fill("Test Wasser");
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});await page.getByLabel("Zählername").fill("Test Wasser");
     await page.getByRole("button",{name:"Zuordnung speichern",exact:true}).click();
     await page.getByText("Kamerazuordnung gespeichert.",{exact:true}).waitFor();
-    assert.deepEqual(calls[0].body,{expected_revision:0,step:"source",name:"Test Wasser",source_id:null});
+    assert.deepEqual(calls[0].body,{expected_revision:0,step:"source",name:"Test Wasser"});
     await page.getByRole("button",{name:"5 Betrieb",exact:true}).click();
     const baseline=page.getByLabel("Manueller Demo-Ausgangswert (m³)");
     await baseline.fill("9223372036854,775808");
@@ -302,7 +303,7 @@ test("camera sources are shared records, credentials are write-only, and meter a
     assert.equal(calls.length,0);
     await page.getByRole("button",{name:"Save assignment"}).click();
     await page.getByText("Camera assignment saved.",{exact:true}).waitFor();
-    assert.deepEqual(calls[0],{method:"PATCH",body:{expected_revision:0,step:"source",name:"Hauptwasserzähler",source_id:"44444444-4444-4444-8444-444444444444"}});
+    assert.deepEqual(calls[0],{method:"PATCH",body:{expected_revision:0,step:"source",name:"Hauptwasserzähler",source_id:"44444444-4444-4444-8444-444444444444",source_revision:0}});
     await page.getByRole("button",{name:"New camera source"}).click();
     await page.getByLabel("Camera name").fill("Garden camera");
     await page.getByLabel("Snapshot URL").fill("http://192.168.10.8/snapshot.jpg");
@@ -323,10 +324,10 @@ test("camera sources are shared records, credentials are write-only, and meter a
     await page.getByRole("button",{name:"Save camera source"}).click();
     await page.getByRole("button",{name:"Save camera source"}).waitFor({state:"hidden"});
     await page.getByText("Camera source saved.",{exact:true}).waitFor();
-    assert.deepEqual(calls[2].body,{name:"Garden renamed"});
+    assert.deepEqual(calls[2].body,{name:"Garden renamed"});await page.getByRole("button",{name:"Review selected camera",exact:true}).click();
     await page.getByRole("button",{name:"Save assignment"}).click();
     await page.getByText("Camera assignment saved.",{exact:true}).waitFor();
-    assert.deepEqual(calls[3].body,{expected_revision:1,step:"source",name:"Hauptwasserzähler",source_id:"55555555-5555-4555-8555-555555555555"});
+    assert.deepEqual(calls[3].body,{expected_revision:1,step:"source",name:"Hauptwasserzähler",source_id:"55555555-5555-4555-8555-555555555555",source_revision:1});
     await page.reload();
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByRole("button",{name:"1 Image source",exact:true}).click();
@@ -534,5 +535,124 @@ test("pointer-dragged roller stays a local draft until explicit independent save
     await page.getByRole("button",{name:"Confirm geometry",exact:true}).click();
     await page.getByText("Geometry confirmed.",{exact:true}).first().waitFor();
     assert.equal(calls.length,3);
+  });
+});
+
+test("wizard rejects a changed selected camera revision, retains drafts and requires explicit source review before a new setup",async()=>{
+  await withPage(320,"en-US",async({page,calls,changeSource,meterRecords})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Revision guarded meter");
+    await page.getByLabel("Camera source",{exact:true}).selectOption("44444444-4444-4444-8444-444444444444");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await completeWizardGeometry(page);
+    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    changeSource();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByText("The selected camera changed. Review it again before continuing.",{exact:true}).first().waitFor();
+    assert.equal(calls.length,1);assert.equal(calls[0].body.source_revision,0);
+    assert.equal(meterRecords.size,1);
+    assert.equal(await page.getByLabel("Meter name").inputValue(),"Revision guarded meter");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.getByRole("button",{name:"1 Image source",exact:true}).getAttribute("aria-current"),"step");
+    await page.getByRole("button",{name:"Review selected camera",exact:true}).click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("img",{name:"Reference image"}).waitFor();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.getByLabel("Decimal exponent").inputValue(),"-6");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
+    assert.equal(await page.getByLabel("Confirm geometry",{exact:true}).isChecked(),false);
+    assert.equal(await page.getByLabel("Confirm baseline",{exact:true}).isChecked(),false);
+    assert.equal(calls.length,1);
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("heading",{name:"Revision guarded meter",exact:true}).waitFor();
+    assert.equal(calls.length,2);assert.equal(calls[1].body.source_revision,1);
+    assert.equal(calls[1].body.reference_jpeg_base64,calls[0].body.reference_jpeg_base64);
+  });
+});
+test("dirty regions prevent reference changes and both drafts can be explicitly discarded without reload",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    await page.getByText("Reference image stored.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    await page.getByRole("button",{name:"Add digit",exact:true}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByText("Save or discard unsaved digit or dial regions first.",{exact:true}).waitFor();
+    assert.equal(await page.getByLabel("Rotate 90 degrees clockwise").isDisabled(),true);
+    assert.equal(await page.getByLabel("Upload JPEG reference").isDisabled(),true);
+    assert.equal(calls.length,1);
+    await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    assert.equal(await page.getByRole("button",{name:"Digit 1",exact:true}).count(),1);
+    await page.getByRole("button",{name:"Discard changes",exact:true}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByLabel("Rotate 90 degrees clockwise").click();
+    assert.equal(await page.getByRole("img",{name:"Reference image"}).getAttribute("viewBox"),"0 0 3 4");
+    await page.getByRole("button",{name:"Discard reference changes",exact:true}).click();
+    assert.equal(await page.getByRole("img",{name:"Reference image"}).getAttribute("viewBox"),"0 0 4 3");
+    await page.getByLabel("Fine angle (°)").fill("46");
+    await page.getByLabel("Fine angle (°)").fill("0");
+    assert.equal(await page.getByLabel("Fine angle (°)").getAttribute("aria-invalid"),"false");
+    assert.equal(await page.getByRole("button",{name:"Save rotation",exact:true}).isDisabled(),true);
+    assert.equal(calls.length,1);
+  });
+});
+
+test("reselecting byte-identical wizard reference preserves rotated geometry and original bytes",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Unchanged image");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByLabel("Rotate 90 degrees clockwise").click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Add digit",exact:true}).click();
+    const before=await page.getByLabel("Width (%)",{exact:true}).inputValue();
+    await page.getByRole("button",{name:"Back",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"same.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByRole("img",{name:"Reference image"}).waitFor();
+    assert.equal(await page.getByRole("img",{name:"Reference image"}).getAttribute("viewBox"),"0 0 3 4");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.getByLabel("Width (%)",{exact:true}).inputValue(),before);
+    assert.equal(calls.length,0);
+  });
+});
+
+test("replacing a reference keeps the historical manual value but visibly invalidates its current confirmation",async()=>{
+  await withPage(320,"en-US",async({page,calls})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Calibration boundary");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await completeWizardGeometry(page);
+    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("heading",{name:"Calibration boundary",exact:true}).waitFor();
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByText("Stored baseline confirmed.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    const jpeg=await page.evaluate(()=>{const c=document.createElement("canvas");c.width=4;c.height=3;const ctx=c.getContext("2d");ctx.fillStyle="#854270";ctx.fillRect(0,0,4,3);return c.toDataURL("image/jpeg").split(",")[1];});
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"replacement.jpg",mimeType:"image/jpeg",buffer:Buffer.from(jpeg,"base64")});
+    await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    await page.getByText("Reference image stored.",{exact:true}).waitFor();
+    await page.getByRole("button",{name:"5 Operation",exact:true}).click();
+    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
+    await page.getByText("Manual baseline stored, not confirmed for the current calibration.",{exact:true}).waitFor();
+    assert.equal(await page.getByLabel("Confirm baseline",{exact:true}).isDisabled(),true);
+    assert.equal(await page.getByText("Stored baseline confirmed.",{exact:true}).count(),0);
+    assert.equal(calls.length,2);
   });
 });

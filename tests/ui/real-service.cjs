@@ -188,7 +188,7 @@ test("real local camera API and browser persist source and independent reference
     await page.getByRole("button",{name:"Save camera source"}).waitFor({state:"hidden"});
     const publicResponse=await fetch(service.origin+"/api/v1/sources");
     const publicText=await publicResponse.text();const source=JSON.parse(publicText).sources[0];
-    assert.deepEqual(source,{id:source.id,name:"Controlled camera",url:"http://192.168.10.8/snapshot.jpg",has_credentials:true});
+    assert.deepEqual(source,{id:source.id,name:"Controlled camera",url:"http://192.168.10.8/snapshot.jpg",has_credentials:true,revision:0});
     assert(!publicText.includes("fixture-password")&&!publicText.includes("fixture-user"));
     assert.equal(await page.locator("input[type=password]").count(),0);
     const picker=page.getByLabel("Camera source",{exact:true});

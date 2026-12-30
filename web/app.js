@@ -1,6 +1,6 @@
 "use strict";
 import {orientationFrame,reprojectGeometry,pointFromClient,moveRegion,resizeRegion,
-  appendRegion,replaceRegion,removeRegion,reorderRegion,setDialPoint,dialCalibrationValid,coordinateUnit}
+  appendRegion,replaceRegion,removeRegion,reorderRegion,setDialPoint,dialCalibrationValid,regionInsideSource,coordinateUnit}
   from "/calibration-geometry.mjs";
 
 const API = "/api/v1/meters";
@@ -197,7 +197,7 @@ function formErrorMessage(error) {
   if(error==="name")return t("Gib einen Zählernamen mit 1–100 Zeichen ein.","Enter a meter name of 1–100 characters.");
   if(error==="baseline")return t("Gib einen gültigen nichtnegativen Dezimalwert mit höchstens sechs Nachkommastellen ein.","Enter a valid nonnegative decimal with at most six fractional digits.");
   if(error==="create")return t("Anlegen fehlgeschlagen. Die Einrichtung bleibt erhalten.","Creation failed. Your setup is retained.");
-  if(["calibration_load","calibration_invalid","reference_required","rotation_bounds","save_regions_first","geometry_review","baseline_review","baseline_missing","baseline_resolution","baseline_range","operation_invalid","reference_readback"].includes(error))return calibrationErrorMessage(error);
+  if(["geometry_padding","source_conflict","calibration_load","calibration_invalid","reference_required","rotation_bounds","save_regions_first","geometry_review","baseline_review","baseline_missing","baseline_resolution","baseline_range","operation_invalid","reference_readback"].includes(error))return calibrationErrorMessage(error);
   if(error==="create_uncertain")return t("Anlegen konnte nicht bestätigt werden. Lade die Zählerliste neu, bevor du es erneut versuchst.","Creation could not be confirmed. Reload the meter list before trying again.");
   if(error==="save")return t("Speichern fehlgeschlagen. Die Änderungen bleiben erhalten.","Save failed. Your changes are retained.");
   if(error==="uncertain")return t("Speichern konnte nicht bestätigt werden. Prüfe den gespeicherten Stand, bevor du es erneut versuchst.","Save could not be confirmed. Check the stored configuration before retrying.");
@@ -237,14 +237,52 @@ function cameraUrlValid(value){return normalizeCameraUrl(value)!==null;}
 function sourceRecord(value) {
   if(!value||typeof value!=="object"||Array.isArray(value)||!isId(value.id)||typeof value.name!=="string"||
      !value.name||value.name!==value.name.trim()||Array.from(value.name).length>100||/[\p{Cc}\p{Cs}]/u.test(value.name)||
-     !cameraUrlValid(value.url)||typeof value.has_credentials!=="boolean")throw new Error("invalid camera source response");
+     !cameraUrlValid(value.url)||typeof value.has_credentials!=="boolean"||!Number.isSafeInteger(value.revision)||value.revision<0)throw new Error("invalid camera source response");
   // Only the four explicitly public fields; never retain an unexpected secret.
-  return {id:value.id,name:value.name,url:value.url,has_credentials:value.has_credentials};
+  return {id:value.id,name:value.name,url:value.url,has_credentials:value.has_credentials,revision:value.revision};
 }
 function sourceChoice(record) {
   if(state.page==="wizard")return state.wizard.source_id;
   if(!cameraState.choices.has(record.id))cameraState.choices.set(record.id,record.source_id);
   return cameraState.choices.get(record.id);
+}
+function sourceDraft(record){return state.page==="wizard"?state.wizard:calibrationEntry(record.id);}
+function selectedSourceRevision(record){return sourceDraft(record).sourceRevision??null;}
+function sourceNeedsReview(record){
+  const entry=sourceDraft(record),id=sourceChoice(record),source=cameraState.sources.find(s=>s.id===id);
+  return !!entry.sourceReviewRequired||(id!==null&&(!source||source.revision!==selectedSourceRevision(record)));
+}
+function pinSource(record,id){
+  const entry=sourceDraft(record),source=cameraState.sources.find(s=>s.id===id);
+  const reviewRequired=!!entry.sourceConfigConflict;
+  if(state.page==="wizard")entry.source_id=id;
+  else{cameraState.choices.set(record.id,id);entry.dirty.source=true;}
+  entry.sourceRevision=source?.revision??null;
+  entry.sourceReviewRequired=reviewRequired;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;
+}
+async function reviewSelectedCamera(record){
+  if(state.mutation||!cameraState.loaded||cameraState.loading)return;
+  const entry=sourceDraft(record),id=sourceChoice(record),source=cameraState.sources.find(s=>s.id===id);
+  if(id!==null&&!source)return;
+  if(state.page!=="wizard"&&entry.sourceConfigConflict){
+    state.mutation=true;render();
+    try{
+      const latest=configurationRecord(await request(configurationUrl(record.id)),record.id);
+      // A stale local region or operation draft must not be rebased over external changes.
+      const old=entry.config;
+      if((entry.dirty.reference||entry.dirty.digits||entry.dirty.dials||entry.dirty.operation)&&
+          (latest.geometry_revision!==old.geometry_revision||Object.entries(old.operation).some(([k,v])=>latest.operation[k]!==v))){
+        state.uncertainSaves.add(record.id);state.formError="uncertain";return;
+      }
+      entry.dirty.source=true;
+      applyCalibration(entry,latest,"source-review");
+      await loadBoundReference(entry,true);
+      entry.sourceConfigConflict=false;
+    }catch{state.formError="calibration_load";return;}
+    finally{state.mutation=false;render();}
+  }
+  pinSource(record,id);entry.sourceReviewRequired=false;
+  state.formError=null;render();
 }
 function activeCameraView() {
   return (state.page==="wizard"&&state.wizard?.step===0)||(state.page==="meter"&&state.tab==="config"&&state.configStep===0&&!!state.record);
@@ -331,7 +369,7 @@ async function saveSource(editor,form) {
     if((existing&&saved.id!==existing.id)||(!existing&&cameraState.sources.some(s=>s.id===saved.id))||saved.name!==name||saved.url!==url||
       (editor.credentialMode==="replace"&&!saved.has_credentials)||(editor.credentialMode==="clear"&&saved.has_credentials))throw new Error("unconfirmed source save");
     cameraState.sources=existing?cameraState.sources.map(s=>s.id===saved.id?saved:s):[...cameraState.sources,saved];
-    cameraState.capture=null;cameraState.editor=null;if(existing&&saved.url!==existing.url){for(const entry of calibrationEntries.values())if(entry.config?.source_id===saved.id)entry.loaded=false;if(state.page==="meter"&&state.record&&!calibrationEntry(state.record.id).loaded)loadCalibration(state.record);}showToast(t("Kameraquelle gespeichert.","Camera source saved."));
+    cameraState.capture=null;cameraState.editor=null;if(existing&&saved.revision!==existing.revision){for(const entry of calibrationEntries.values())if(entry.config?.source_id===saved.id)entry.loaded=false;if(state.page==="meter"&&state.record&&!calibrationEntry(state.record.id).loaded)loadCalibration(state.record,true);}showToast(t("Kameraquelle gespeichert.","Camera source saved."));
   }catch(error){state.formError=error.status&&error.status<500?"camera_save":"camera_uncertain";if(state.formError==="camera_uncertain")editor.uncertain=true;}
   finally{delete desired.username;delete desired.password;state.mutation=false;render();}
 }
@@ -341,8 +379,10 @@ async function saveAssignment(record) {
     (choice!==null&&!cameraState.sources.some(s=>s.id===choice)))return;
   const name=entry.name.trim();
   if(!name||Array.from(name).length>100||/[\p{Cc}\p{Cs}]/u.test(name)){state.formError="name";render();return;}
+  if(sourceNeedsReview(record)){state.formError="source_conflict";render();return;}
   if(choice===entry.config.source_id&&name===entry.config.name){showToast(t("Keine Änderungen.","No changes."));return;}
-  await saveCalibrationStep(record,entry,{step:"source",name,source_id:choice},t("Kamerazuordnung gespeichert.","Camera assignment saved."));
+  const assignment=choice!==entry.config.source_id?{source_id:choice,source_revision:selectedSourceRevision(record)}:{};
+  await saveCalibrationStep(record,entry,{step:"source",name,...assignment},t("Kamerazuordnung gespeichert.","Camera assignment saved."));
 }
 const IMAGE_LIMIT=5*1024*1024;
 const cameraErrors=new Set(["camera_timeout","camera_busy","camera_connection","camera_auth","camera_http","camera_redirect","image_type","image_invalid","image_size","image_dimensions","image_orientation","invalid_source"]);
@@ -433,7 +473,7 @@ function cameraConfiguration(record) {
   const choice=sourceChoice(record),source=cameraState.sources.find(s=>s.id===choice);
   const testing=!!(source&&cameraState.capture?.key===captureKey(record,source)&&cameraState.capture.pending);
   const picker=element("select",{id:"camera-source",disabled:state.mutation||cameraState.loading||!cameraState.loaded||!!cameraState.editor,onChange:event=>{
-    if(state.page==="wizard"){state.wizard.source_id=event.target.value||null;state.wizard.confirmGeometry=false;}else {cameraState.choices.set(record.id,event.target.value||null);calibrationEntry(record.id).dirty.source=true;}cameraState.capture=null;state.formError=null;render();
+    pinSource(record,event.target.value||null);cameraState.capture=null;state.formError=null;render();
   }},element("option",{value:""},t("Keine Kamera (Demo)","No camera (demo)")),cameraState.sources.map(s=>element("option",{value:s.id},s.name)));
   if(choice&&!source)picker.append(element("option",{value:choice,disabled:true},t("Nicht verfügbare Quelle","Unavailable source")));
   picker.value=choice??"";
@@ -444,9 +484,10 @@ function cameraConfiguration(record) {
       cameraState.loading?paragraph(t("Kameraquellen werden geladen…","Loading camera sources…"),"muted"):null,
       cameraState.error?element("div",{className:"notice"},paragraph(t("Kameraquellen konnten nicht geladen werden.","Unable to load camera sources.")),button(t("Erneut versuchen","Retry"),loadSources)):null,
       element("div",{className:"field"},element("label",{for:"camera-source"},t("Kameraquelle","Camera source")),picker),
-      source?paragraph(source.has_credentials?t("Anmeldedaten gespeichert.","Credentials stored."):t("Keine Anmeldedaten gespeichert.","No credentials stored."),"muted small"):null,
+      source?paragraph(source.url,"muted small"):null,source?paragraph(source.has_credentials?t("Anmeldedaten gespeichert.","Credentials stored."):t("Keine Anmeldedaten gespeichert.","No credentials stored."),"muted small"):null,
+      sourceNeedsReview(record)?element("div",{className:"notice"},paragraph(t("Die gewählte Kamera hat sich geändert. Prüfe sie erneut, bevor du fortfährst.","The selected camera changed. Review it again before continuing.")),button(t("Gewählte Kamera prüfen","Review selected camera"),()=>reviewSelectedCamera(record),{disabled:state.mutation||cameraState.loading||!cameraState.loaded||!!cameraState.editor||!!(choice&&!source)})):null,
       element("div",{className:"source-actions"},
-        state.page==="wizard"?null:button(t("Zuordnung speichern","Save assignment"),()=>saveAssignment(record),{className:"primary",disabled:state.mutation||!cameraState.loaded||!calibrationEntry(record.id).loaded||!!cameraState.editor||testing||state.uncertainSaves.has(record.id)}),
+        state.page==="wizard"?null:button(t("Zuordnung speichern","Save assignment"),()=>saveAssignment(record),{className:"primary",disabled:state.mutation||!cameraState.loaded||!calibrationEntry(record.id).loaded||sourceNeedsReview(record)||!!cameraState.editor||testing||state.uncertainSaves.has(record.id)}),
         button(t("Neue Kameraquelle","New camera source"),()=>editSource(),{disabled:state.mutation||!cameraState.loaded||!!cameraState.editor||testing}),
         source?button(t("Kameraquelle bearbeiten","Edit camera source"),()=>editSource(source),{disabled:state.mutation||!!cameraState.editor||testing}):null),
       cameraState.editor?sourceEditorView(cameraState.editor):null),
@@ -483,10 +524,11 @@ function draftRegionsValid(geometry,kind,frame){
     ids.size===geometry.digits.length+geometry.dials.length&&
     regions.every(r=>regionValid(r,kind,frame))&&new Set(regions.map(r=>r.exponent)).size===regions.length;
 }
+function geometryInPadding(geometry,frame){return !!frame&&[...geometry.digits,...geometry.dials].some(r=>!regionInsideSource(r,frame));}
 function completeGeometryValid(geometry,frame){
   const all=[...geometry.digits,...geometry.dials];
   if(!geometry.digits.length||!draftRegionsValid(geometry,"digits",frame)||!draftRegionsValid(geometry,"dials",frame))return false;
-  if(all.some((r,i)=>i>0&&r.exponent!==all[i-1].exponent-1))return false;
+  if(geometryInPadding(geometry,frame))return false;if(all.some((r,i)=>i>0&&r.exponent!==all[i-1].exponent-1))return false;
   let max=0n;
   for(let i=0;i<all.length;i++){
     max+=9n*10n**BigInt(all[i].exponent+6);
@@ -499,7 +541,7 @@ function completeGeometryValid(geometry,frame){
 }
 function configurationRecord(value,id){
   if(!value||typeof value!=="object"||!isId(value.id)||(id&&value.id!==id)||typeof value.name!=="string"||
-    !(value.source_id===null||isId(value.source_id))||!Number.isSafeInteger(value.revision)||value.revision<0||
+    !(value.source_id===null||isId(value.source_id))||!(value.source_id===null?value.source_revision===null:Number.isSafeInteger(value.source_revision)&&value.source_revision>=0)||!Number.isSafeInteger(value.revision)||value.revision<0||
     !Number.isSafeInteger(value.geometry_revision)||value.geometry_revision<0||
     !(value.confirmed_geometry_revision===null||Number.isSafeInteger(value.confirmed_geometry_revision))||
     !["unconfigured","needs_confirmation","confirmed"].includes(value.calibration_status)||
@@ -536,7 +578,7 @@ function applyCalibration(entry,config,changed=null){
   if(changed==="reference"){delete entry.dirty.digits;delete entry.dirty.dials;}
   if(!config.reference||old?.reference?.digest!==config.reference.digest)entry.image=null;
   entry.config=config;entry.referenceError=null;entry.loaded=true;
-  if(!keep("source"))cameraState.choices.set(config.id,config.source_id);
+  if(!keep("source")){cameraState.choices.set(config.id,config.source_id);entry.sourceRevision=config.source_revision;entry.sourceReviewRequired=false;}
   if(state.selectedId===config.id)replaceRecord(configToMeter(config));
 }
 async function loadBoundReference(entry,force=false){
@@ -549,12 +591,12 @@ async function loadBoundReference(entry,force=false){
     entry.image=img;entry.referenceError=null;return true;
   }catch{entry.image=null;entry.referenceError="reference_readback";return false;}
 }
-async function loadCalibration(record){
+async function loadCalibration(record,preserveDrafts=false){
   const entry=calibrationEntry(record.id);if(entry.loading)return;
   entry.loading=true;entry.loaded=false;entry.error=null;if(activeConfiguration(record.id))render();
   try{
     const config=configurationRecord(await request(configurationUrl(record.id)),record.id);
-    applyCalibration(entry,config);await loadBoundReference(entry,true);
+    if(preserveDrafts&&entry.config&&Object.values(entry.dirty).some(Boolean)){const old=entry.config;const operationChanged=Object.keys(defaultOperation()).filter(k=>k!=="confirmBaseline").some(k=>config.operation[k]!==old.operation[k]);if((entry.dirty.operation&&operationChanged)||(entry.dirty.source&&(config.source_id!==old.source_id||config.name!==old.name))||config.reference?.digest!==old.reference?.digest||!sameOrientation(config.orientation,old.orientation)||!sameRegions(config.digits,old.digits)||!sameRegions(config.dials,old.dials)){state.uncertainSaves.add(record.id);state.formError="uncertain";return;}applyCalibration(entry,config,"source-review");}else applyCalibration(entry,config);await loadBoundReference(entry,true);
   }catch{entry.error="calibration_load";entry.loaded=false;}
   finally{entry.loading=false;if(activeConfiguration(record.id))render();}
 }
@@ -564,7 +606,7 @@ async function saveCalibrationStep(record,entry,body,message){
   try{
     const update=configurationRecord(await request(configurationUrl(record.id),"PATCH",{expected_revision:entry.config.revision,...body}),record.id);
     if(update.revision<entry.config.revision)throw new Error("configuration revision did not advance");
-    if(body.step==="source"&&(update.name!==body.name||update.source_id!==body.source_id))throw new Error("source not confirmed");
+    if(body.step==="source"&&(update.name!==body.name||("source_id" in body&&(update.source_id!==body.source_id||update.source_revision!==body.source_revision))))throw new Error("source not confirmed");
     if(body.step==="reference"&&!sameOrientation(update.orientation,body.orientation))throw new Error("orientation not confirmed");
     if(["digits","dials"].includes(body.step)&&!sameRegions(update[body.step],body[body.step]))throw new Error("regions not confirmed");
     if(body.step==="operation"&&(Object.entries(body.operation).some(([k,v])=>update.operation[k]!==v)||
@@ -575,7 +617,9 @@ async function saveCalibrationStep(record,entry,body,message){
     }
     showToast(message);return true;
   }catch(error){
-    if(error.status&&error.status<500&&error.status!==409)state.formError="calibration_invalid";
+    if(error.status===409&&body.step==="source"){
+      entry.sourceReviewRequired=true;entry.sourceConfigConflict=true;state.formError="source_conflict";loadSources();
+    }else if(error.status&&error.status<500&&error.status!==409)state.formError="calibration_invalid";
     else {state.formError="uncertain";state.uncertainSaves.add(record.id);}
     return false;
   }finally{state.mutation=false;render();}
@@ -597,15 +641,28 @@ function currentFrame(entry){
   const img=currentImage(entry);
   return img?orientationFrame(img,entry.orientation):null;
 }
+function hasDirtyRegions(entry){return !!(entry.config&&(entry.dirty.digits||entry.dirty.dials));}
 function markReferenceDraft(entry,img){
+  if(hasDirtyRegions(entry)){entry.referenceError="save_regions_first";return;}
   const same=currentImage(entry)?.dataUrl===img.dataUrl;
-  entry.pendingImage=img;entry.referenceError=null;entry.orientation=same&&entry.config?clone(entry.config.orientation):defaultOrientation();
+  if(same){entry.referenceError=null;return;}
+  entry.pendingImage=img;entry.referenceError=null;entry.orientation=defaultOrientation();
   entry.rotationAnchor=null;entry.tentative=null;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;
   if(entry.dirty)entry.dirty.reference=true;
-  else if(!same){entry.geometry=emptyGeometry();entry.selection={};}
+  else{entry.geometry=emptyGeometry();entry.selection={};}
+}
+function discardReferenceDraft(entry){
+  if(!entry.config||state.mutation||entry.referenceLoading)return;
+  entry.pendingImage=null;entry.orientation=clone(entry.config.orientation);entry.tentative=null;entry.rotationPreviewUnavailable=false;
+  entry.referenceError=null;delete entry.dirty.reference;render();
+}
+function discardRegionDraft(entry,kind){
+  if(!entry.config||state.mutation)return;
+  entry.geometry[kind]=clone(entry.config[kind]);entry.selection[kind]=entry.geometry[kind][0]?.id;
+  delete entry.dirty[kind];entry.confirmGeometry=false;render();
 }
 async function localReference(entry,file){
-  if(!file)return;
+  if(!file||hasDirtyRegions(entry))return;
   entry.referenceError=null;
   if(file.type!=="image/jpeg"){entry.referenceError="upload_type";render();return;}
   if(!file.size||file.size>IMAGE_LIMIT){entry.referenceError=file.size?"image_size":"image_invalid";render();return;}
@@ -622,23 +679,27 @@ async function localReference(entry,file){
 }
 async function captureReference(entry,record){
   const sourceId=state.page==="wizard"?entry.source_id:entry.config?.source_id;
-  if(!sourceId||entry.referenceLoading||state.mutation)return;
+  if(!sourceId||entry.referenceLoading||state.mutation||hasDirtyRegions(entry))return;
   entry.referenceLoading=true;entry.referenceError=null;render();
   try{const img=await imageExchange(sourceUrl(sourceId)+"/capture",{method:"POST",body:"{}",headers:{"Content-Type":"application/json"}});markReferenceDraft(entry,img);}
   catch(error){entry.referenceError=error.code||"camera_connection";}
   finally{entry.referenceLoading=false;if(state.wizard===entry||activeConfiguration(record.id))render();}
 }
 function rotateDraft(entry,quarter,fine){
-  if(!Number.isInteger(fine)||Math.abs(fine)>45000||!currentImage(entry))return false;
+  if(!Number.isInteger(fine)||Math.abs(fine)>45000||!currentImage(entry)||hasDirtyRegions(entry))return false;
   const next={quarter_turns:(quarter+4)%4,fine_millidegrees:fine};
-  if(sameOrientation(next,entry.orientation))return true;
+  if(sameOrientation(next,entry.orientation)){
+    entry.referenceError=null;
+    if(entry.config&&!entry.pendingImage&&sameOrientation(next,entry.config.orientation)){delete entry.dirty.reference;entry.tentative=null;entry.rotationPreviewUnavailable=false;}
+    return true;
+  }
   const img=currentImage(entry);
   try{
     const nextFrame=orientationFrame(img,next);
     if(entry.config){
       const same=!entry.pendingImage||entry.pendingImage.dataUrl===entry.image?.dataUrl;
       entry.rotationPreviewUnavailable=false;try{entry.tentative=same?reprojectGeometry(entry.config,orientationFrame(img,entry.config.orientation),nextFrame):{geometry:emptyGeometry(),tentative:{}};}catch{entry.tentative={geometry:emptyGeometry(),tentative:{}};entry.rotationPreviewUnavailable=true;}
-      entry.dirty.reference=true;
+      if(!entry.pendingImage&&sameOrientation(next,entry.config.orientation)){delete entry.dirty.reference;entry.tentative=null;entry.rotationPreviewUnavailable=false;}else entry.dirty.reference=true;
     }else{
       const anchor=entry.rotationAnchor||{geometry:clone(entry.geometry),frame:currentFrame(entry)};
       const rotated=reprojectGeometry(anchor.geometry,anchor.frame,nextFrame);
@@ -737,36 +798,36 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
     paragraph(frame.width+" × "+frame.height+" px · "+t("Keine Messung","Not a reading"),"muted small"));
 }
 function referenceView(record,entry){
-  const wizard=state.page==="wizard",img=currentImage(entry),sourceId=wizard?entry.source_id:entry.config.source_id;
+  const wizard=state.page==="wizard",img=currentImage(entry),sourceId=wizard?entry.source_id:entry.config.source_id,blocked=hasDirtyRegions(entry);
   const refresh=()=>{
     const old=document.querySelector("[data-calibration-preview]");if(old)old.replaceChildren(canvasGeometry(entry,{reference:true}));
     const status=document.querySelector("#rotation-warning");if(status)status.textContent=entry.referenceError?calibrationErrorMessage(entry.referenceError):entry.rotationPreviewUnavailable?t("Vorschau nicht möglich. Beim Speichern werden die Originalbereiche serverseitig geprüft.","Preview unavailable. Saving validates the original regions on the server."):t("Geometrie nach Drehung erneut prüfen.","Review geometry again after rotation.");
-    const save=document.querySelector("#save-reference");if(save)save.disabled=state.mutation||!!entry.referenceError||(!entry.pendingImage&&sameOrientation(entry.orientation,entry.config.orientation));
+    const save=document.querySelector("#save-reference");if(save)save.disabled=state.mutation||blocked||!!entry.referenceError||(!entry.pendingImage&&sameOrientation(entry.orientation,entry.config.orientation));
     const fine=document.querySelector("#fine-angle");if(fine)fine.setAttribute("aria-invalid",String(!!entry.referenceError));
   };
   return element("div",{className:"source-workspace reference-workspace"},
     element("div",{"data-calibration-preview":""},canvasGeometry(entry,{reference:true})),
     element("div",{className:"source-main"},
       element("h2",{},t("Referenz & Ausrichtung","Reference & alignment")),
-      paragraph(t("Das unveränderte JPEG bleibt erhalten. Gedrehte Vorschau ist vorläufig; gespeicherte Originalbereiche werden neu berechnet und müssen erneut geprüft und bestätigt werden.","The original JPEG is retained. The rotated preview is tentative; saved original regions are recalculated and must be reviewed and confirmed again."),"muted small"),
+      blocked?paragraph(t("Speichere oder verwirf zuerst die ungespeicherten Ziffern- oder Zeigerbereiche.","Save or discard unsaved digit or dial regions first."),"notice"):null,paragraph(t("Das unveränderte JPEG bleibt erhalten. Gedrehte Vorschau ist vorläufig; gespeicherte Originalbereiche werden neu berechnet und müssen erneut geprüft und bestätigt werden.","The original JPEG is retained. The rotated preview is tentative; saved original regions are recalculated and must be reviewed and confirmed again."),"muted small"),
       element("div",{className:"field"},element("label",{for:"reference-file"},t("JPEG-Referenz hochladen","Upload JPEG reference")),
-        element("input",{id:"reference-file",type:"file",accept:"image/jpeg,.jpg,.jpeg",disabled:state.mutation||entry.referenceLoading,onChange:e=>localReference(entry,e.target.files?.[0])})),
+        element("input",{id:"reference-file",type:"file",accept:"image/jpeg,.jpg,.jpeg",disabled:state.mutation||entry.referenceLoading||blocked,onChange:e=>localReference(entry,e.target.files?.[0])})),
       entry.pendingImage?.name?paragraph(t("Ausgewählt: ","Selected: ")+entry.pendingImage.name,"muted small"):null,entry.config?.reference&&entry.pendingImage&&entry.pendingImage.dataUrl!==entry.image?.dataUrl?paragraph(t("Beim Speichern einer anderen Referenz werden die bisherigen Bereiche entfernt.","Storing a different reference removes the previous regions."),"notice"):null,
       paragraph(t("Maximal 5 MiB, 4096 Pixel je Seite und 4 Megapixel.","Maximum 5 MiB, 4096 pixels per side and 4 megapixels."),"muted small"),
-      button(t("Kamerabild als Referenz laden","Capture reference image"),()=>captureReference(entry,record),{disabled:!sourceId||state.mutation||entry.referenceLoading}),
+      button(t("Kamerabild als Referenz laden","Capture reference image"),()=>captureReference(entry,record),{disabled:!sourceId||state.mutation||entry.referenceLoading||blocked}),
       wizard&&cameraState.capture?.image&&cameraState.capture.key.endsWith(":"+sourceId)?button(t("Kamera-Testbild verwenden","Use camera test image"),()=>{markReferenceDraft(entry,cameraState.capture.image);render();}):null,
       element("div",{className:"source-actions"},
-        button("↶ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns-1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad gegen den Uhrzeigersinn","Rotate 90 degrees counterclockwise"),disabled:!img||state.mutation||entry.referenceLoading}),
-        button("↷ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns+1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad im Uhrzeigersinn","Rotate 90 degrees clockwise"),disabled:!img||state.mutation||entry.referenceLoading}),
-        button(t("Drehung zurücksetzen","Reset rotation"),()=>{rotateDraft(entry,0,0);render();},{disabled:!img||state.mutation||entry.referenceLoading})),
+        button("↶ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns-1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad gegen den Uhrzeigersinn","Rotate 90 degrees counterclockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked}),
+        button("↷ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns+1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad im Uhrzeigersinn","Rotate 90 degrees clockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked}),
+        button(t("Drehung zurücksetzen","Reset rotation"),()=>{rotateDraft(entry,0,0);render();},{disabled:!img||state.mutation||entry.referenceLoading||blocked})),
       element("div",{className:"field"},element("label",{for:"fine-angle"},t("Feinwinkel (°)","Fine angle (°)")),
-        element("input",{id:"fine-angle",type:"number",min:"-45",max:"45",step:"0.001",value:entry.orientation.fine_millidegrees/1000,disabled:!img||state.mutation||entry.referenceLoading,
+        element("input",{id:"fine-angle",type:"number",min:"-45",max:"45",step:"0.001",value:entry.orientation.fine_millidegrees/1000,disabled:!img||state.mutation||entry.referenceLoading||blocked,
           onInput:event=>{const el=event.target;if(el.value!==""&&el.validity.valid){rotateDraft(entry,entry.orientation.quarter_turns,Math.round(Number(el.value)*1000));}else entry.referenceError="fine_angle";refresh();}})),
       paragraph(entry.referenceError?calibrationErrorMessage(entry.referenceError):entry.referenceLoading?t("Bild wird geladen…","Loading image…"):entry.rotationPreviewUnavailable?t("Vorschau nicht möglich. Beim Speichern werden die Originalbereiche serverseitig geprüft.","Preview unavailable. Saving validates the original regions on the server."):t("Geometrie nach Drehung erneut prüfen.","Review geometry again after rotation."),"muted small"),
       element("p",{id:"rotation-warning",className:"source-error","aria-live":"polite"}),
       wizard?null:element("div",{className:"source-actions"},
-        button(entry.pendingImage?t("Referenz speichern","Store reference"):t("Drehung speichern","Save rotation"),()=>saveReference(record,entry),{id:"save-reference",className:"primary",disabled:!img||state.mutation||entry.referenceLoading||!!entry.referenceError||(!entry.pendingImage&&sameOrientation(entry.orientation,entry.config.orientation))||state.uncertainSaves.has(record.id)}),
-        button(t("Neu laden","Reload reference"),()=>loadCalibration(record),{disabled:state.mutation||entry.referenceLoading}))));
+        button(entry.pendingImage?t("Referenz speichern","Store reference"):t("Drehung speichern","Save rotation"),()=>saveReference(record,entry),{id:"save-reference",className:"primary",disabled:!img||state.mutation||entry.referenceLoading||blocked||!!entry.referenceError||(!entry.pendingImage&&sameOrientation(entry.orientation,entry.config.orientation))||state.uncertainSaves.has(record.id)}),
+        button(t("Änderungen verwerfen","Discard reference changes"),()=>discardReferenceDraft(entry),{disabled:state.mutation||entry.referenceLoading||!entry.dirty.reference}),button(t("Neu laden","Reload reference"),()=>loadCalibration(record),{disabled:state.mutation||entry.referenceLoading||blocked}))));
 }
 function idForRegion(){
   if(crypto.randomUUID)return crypto.randomUUID();
@@ -790,7 +851,7 @@ function newRegion(entry,kind){
 }
 function regionEditor(entry,kind){
   const frame=currentFrame(entry),list=entry.geometry[kind];
-  if(!frame||(!state.wizard&&entry.dirty.reference))return element("div",{},paragraph(t("Zuerst Referenz und Drehung speichern.","Store the reference and rotation first."),"notice"));
+  if(!frame||(!state.wizard&&(entry.dirty.reference||entry.referenceLoading)))return element("div",{},paragraph(t("Zuerst Referenz und Drehung speichern.","Store the reference and rotation first."),"notice"));
   if(!list.some(r=>r.id===entry.selection[kind]))entry.selection[kind]=list[0]?.id;
   const selected=()=>entry.geometry[kind].find(r=>r.id===entry.selection[kind]);
   function edit(value){
@@ -837,13 +898,14 @@ function regionEditor(entry,kind){
 }
 function calibrationErrorMessage(code){
   const messages={
+    geometry_padding:t("Bereiche im leeren Rotationsrand verschieben. Alle Bereiche müssen vollständig im Originalbild liegen.","Move regions out of blank rotation padding. Every region must lie inside the original image."),source_conflict:t("Die gewählte Kamera hat sich geändert. Prüfe sie erneut, bevor du fortfährst.","The selected camera changed. Review it again before continuing."),
     calibration_load:t("Konfiguration konnte nicht geladen werden.","Unable to load configuration."),
     calibration_invalid:t("Ungültige Kalibrierung. Prüfe Bereiche, Reihenfolge und Werte.","Invalid calibration. Check regions, order and values."),
     reference_required:t("Wähle ein gültiges Referenzbild.","Choose a valid reference image."),
     rotation_bounds:t("Drehung würde einen Bereich abschneiden. Passe die Bereiche zuerst an.","Rotation would clip a region. Adjust the regions first."),
     save_regions_first:t("Speichere zuerst die Änderungen der Bereiche.","Save region changes first."),
     geometry_review:t("Prüfe alle Bereiche und bestätige die Geometrie ausdrücklich.","Review all regions and explicitly confirm geometry."),
-    baseline_missing:t("Ein bestätigter Ausgangswert ist erforderlich.","A confirmed baseline is required."),
+    baseline_geometry_incomplete:t("Der Ausgangswert ist erst nach vollständiger Geometrie erneut bestätigbar.","The baseline requires complete geometry before confirmation."),baseline_source_changed:t("Die Bildquelle hat sich geändert. Bestätige den Ausgangswert erneut.","The image source changed. Confirm the baseline again."),baseline_missing:t("Ein bestätigter Ausgangswert ist erforderlich.","A confirmed baseline is required."),
     baseline_resolution:t("Der Ausgangswert passt nicht zur konfigurierten Auflösung.","The baseline does not match the configured resolution."),
     baseline_range:t("Der Ausgangswert liegt außerhalb des darstellbaren Bereichs.","The baseline is outside the configured display range."),
     fine_angle:t("Feinwinkel zwischen −45° und 45° eingeben.","Enter a fine angle between −45° and 45°."),
@@ -888,7 +950,7 @@ function operationView(entry,wizard=false){
     fieldFor(t("Manueller Demo-Ausgangswert (m³)","Manual demo baseline (m³)"),"baseline_m3",{inputmode:"decimal",maxlength:32}),
     paragraph(t("Exakter manueller Wert, keine automatische Messung.","Exact manual value, not an automatic reading."),"muted small"),
     checkbox(t("Ausgangswert bestätigen","Confirm baseline"),"confirm-baseline",o.confirmBaseline,v=>change("confirmBaseline",v),!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)),
-    !wizard&&entry.config.operation.baseline_confirmed?paragraph(t("Gespeicherter Ausgangswert bestätigt.","Stored baseline confirmed."),"muted small"):null,!wizard&&entry.config.operation.baseline_confirmation_error?paragraph(calibrationErrorMessage(entry.config.operation.baseline_confirmation_error),"source-error"):null,
+    !wizard&&entry.config.operation.baseline_m3!==null?paragraph(entry.config.operation.baseline_confirmed&&!entry.config.operation.baseline_confirmation_error&&completeGeometryValid(entry.config,entry.image?orientationFrame(entry.image,entry.config.orientation):null)?t("Gespeicherter Ausgangswert bestätigt.","Stored baseline confirmed."):t("Manueller Ausgangswert gespeichert, für die aktuelle Kalibrierung nicht bestätigt.","Manual baseline stored, not confirmed for the current calibration."),"muted small"):null,!wizard&&entry.config.operation.baseline_confirmation_error?paragraph(calibrationErrorMessage(entry.config.operation.baseline_confirmation_error),"source-error"):null,
     element("div",{className:"calibration-fields"},
       fieldFor(t("Intervall (s)","Interval (s)"),"interval_seconds",{type:"number",min:30,max:86400,step:1}),
       fieldFor(t("Maximaler Durchfluss (m³/h)","Maximum rate (m³/h)"),"max_rate_m3_per_hour",{inputmode:"decimal",maxlength:32}),
@@ -911,11 +973,11 @@ async function confirmGeometry(record,entry){
   finally{state.mutation=false;render();}
 }
 function geometryReview(entry,wizard,record){
-  const valid=completeGeometryValid(entry.geometry,currentFrame(entry)),dirty=entry.dirty&&(entry.dirty.reference||entry.dirty.digits||entry.dirty.dials);
+  const frame=currentFrame(entry),padding=geometryInPadding(entry.geometry,frame);const valid=completeGeometryValid(entry.geometry,frame),dirty=entry.dirty&&(entry.dirty.reference||entry.dirty.digits||entry.dirty.dials);
   return element("div",{className:"section geometry-review"},
     element("h2",{},t("Kalibrierung prüfen","Review calibration")),
-    canvasGeometry(entry),paragraph(valid?t("Prüfe alle Ziffern- und Zeigerbereiche im Referenzbild.","Review every digit and dial region in the reference image."):
-      t("Geometrie unvollständig oder ungültig. Ziffern und Zeiger müssen aufeinanderfolgende Stellen ohne Überlappung haben.","Geometry is incomplete or invalid. Digits and dials must have consecutive places without overlap."),"muted small"),
+    canvasGeometry(entry),paragraph(padding?t("Bereiche im leeren Rotationsrand verschieben. Alle Bereiche müssen vollständig im Originalbild liegen.","Move regions out of blank rotation padding. Every region must lie inside the original image."):valid?t("Prüfe alle Ziffern- und Zeigerbereiche im Referenzbild.","Review every digit and dial region in the reference image."):
+      t("Geometrie unvollständig oder ungültig. Ziffern und Zeiger müssen aufeinanderfolgende Stellen ohne Überlappung im Originalbild haben.","Geometry is incomplete or invalid. Digits and dials must have consecutive places without overlap inside the original image."),"muted small"),
     wizard?checkbox(t("Geometrie bestätigen","Confirm geometry"),"confirm-geometry",entry.confirmGeometry,v=>{entry.confirmGeometry=v;},!valid):
       element("div",{className:"source-actions"},paragraph(dirty?t("Speichere zuerst alle Geometrieänderungen.","Save all geometry changes first."):
         entry.config.calibration_status==="confirmed"?t("Geometrie bestätigt.","Geometry confirmed."):t("Geometrie noch nicht bestätigt.","Geometry not yet confirmed."),"muted small"),
@@ -939,8 +1001,8 @@ function configView(record){
   else if(step===1)content=referenceView(record,entry);
   else if(step===2||step===3){
     const kind=step===2?"digits":"dials";
-    content=[regionEditor(entry,kind),saveButton(()=>{
-      if(!draftRegionsValid(entry.geometry,kind,currentFrame(entry))||entry.dirty.reference){state.formError="calibration_invalid";render();return;}
+    content=[regionEditor(entry,kind),button(t("Änderungen verwerfen","Discard changes"),()=>discardRegionDraft(entry,kind),{disabled:state.mutation||!entry.dirty[kind]}),saveButton(()=>{
+      if(!draftRegionsValid(entry.geometry,kind,currentFrame(entry))||entry.dirty.reference||entry.referenceLoading){state.formError="calibration_invalid";render();return;}
       if(!entry.dirty[kind]){showToast(t("Keine Änderungen.","No changes."));return;}
       saveCalibrationStep(record,entry,{step:kind,[kind]:entry.geometry[kind]},t("Änderungen gespeichert.","Changes saved."));
     })];
@@ -987,11 +1049,11 @@ function detailView() {
 function openWizard(){
   if(state.loading||state.error||state.mutation)return;
   cameraState.editor=null;cameraState.capture=null;
-  state.wizard={id:"wizard",step:0,name:"",source_id:null,image:null,pendingImage:null,
+  state.wizard={id:"wizard",step:0,name:"",source_id:null,sourceRevision:null,sourceReviewRequired:false,image:null,pendingImage:null,
     orientation:defaultOrientation(),geometry:emptyGeometry(),operation:defaultOperation(),selection:{},confirmGeometry:false,
     previousPage:state.page,previousTab:state.tab,uncertain:false};
   state.page="wizard";state.formError=null;render();
-  if(!cameraState.loaded&&!cameraState.loading)loadSources();
+  if(!cameraState.loading)loadSources();
 }
 function cancelWizard(){
   if(state.mutation||!state.wizard)return;
@@ -1008,14 +1070,14 @@ function wizardStepError(draft,index){
   if(index===0){
     const name=draft.name.trim();
     if(!name||Array.from(name).length>100||/[\p{Cc}\p{Cs}]/u.test(name))return "name";
-    if(cameraState.editor)return "camera_save";
+    if(cameraState.editor)return "camera_save";if(sourceNeedsReview(draft))return "source_conflict";
     if(draft.source_id&&!cameraState.sources.some(s=>s.id===draft.source_id))return "camera_save";
   }else if(index===1){
     if(!currentImage(draft)||draft.referenceLoading||draft.referenceError)return "reference_required";
   }else if(index===2){
     if(!draft.geometry.digits.length||!draftRegionsValid(draft.geometry,"digits",currentFrame(draft)))return "calibration_invalid";
   }else if(index===3){
-    if(!completeGeometryValid(draft.geometry,currentFrame(draft)))return "calibration_invalid";
+    const frame=currentFrame(draft);if(!draftRegionsValid(draft.geometry,"digits",frame)||!draftRegionsValid(draft.geometry,"dials",frame))return "calibration_invalid";if(geometryInPadding(draft.geometry,frame))return "geometry_padding";if(!completeGeometryValid(draft.geometry,frame))return "calibration_invalid";
   }
   return null;
 }
@@ -1026,15 +1088,15 @@ async function advanceWizard(){
   if(error){state.formError=error;render();return;}
   if(draft.step<4){draft.name=draft.name.trim();draft.step++;state.formError=null;cameraState.editor=null;render();return;}
   const invalid=[0,1,2,3].map(i=>wizardStepError(draft,i)).find(Boolean);
-  if(invalid||!draft.confirmGeometry){state.formError=invalid||"geometry_review";render();return;}
+  if(invalid||!draft.confirmGeometry){if(invalid==="source_conflict"){draft.step=0;draft.confirmGeometry=false;draft.operation.confirmBaseline=false;}state.formError=invalid||"geometry_review";render();return;}
   const operation=operationData(draft,true);
   if(operation.error){state.formError=operation.error;render();return;}
-  const desired={name:draft.name,source_id:draft.source_id,reference_jpeg_base64:base64Image(currentImage(draft)),
+  const desired={name:draft.name,source_id:draft.source_id,source_revision:draft.sourceRevision,reference_jpeg_base64:base64Image(currentImage(draft)),
     orientation:draft.orientation,digits:draft.geometry.digits,dials:draft.geometry.dials,operation:operation.operation,confirm_calibration:true,confirm_baseline:true};
   state.mutation=true;state.formError=null;render();
   try{
     const confirmed=configurationRecord(await request(API+"/setup","POST",desired));
-    if(confirmed.name!==desired.name||confirmed.source_id!==desired.source_id||!sameOrientation(confirmed.orientation,desired.orientation)||
+    if(confirmed.name!==desired.name||confirmed.source_id!==desired.source_id||confirmed.source_revision!==desired.source_revision||!sameOrientation(confirmed.orientation,desired.orientation)||
       !sameRegions(confirmed.digits,desired.digits)||!sameRegions(confirmed.dials,desired.dials)||
       Object.entries(desired.operation).some(([k,v])=>confirmed.operation[k]!==v)||
       confirmed.calibration_status!=="confirmed"||confirmed.confirmed_geometry_revision!==confirmed.geometry_revision||
@@ -1043,7 +1105,10 @@ async function advanceWizard(){
     state.page="meter";state.tab="overview";state.configStep=4;state.wizard=null;cameraState.capture=null;
     showToast(t("Demo-Zähler hinzugefügt.","Demo meter added."));
   }catch(error){
-    if(error.status&&error.status<500)state.formError="create";
+    if(error.status===409&&draft.source_id!==null){
+      draft.sourceReviewRequired=true;draft.confirmGeometry=false;draft.operation.confirmBaseline=false;
+      draft.step=0;state.formError="source_conflict";loadSources();
+    }else if(error.status&&error.status<500)state.formError="create";
     else {state.formError="create_uncertain";draft.uncertain=true;}
   }finally{state.mutation=false;render();}
 }
