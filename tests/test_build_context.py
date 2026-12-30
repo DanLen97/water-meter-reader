@@ -19,6 +19,8 @@ PUBLIC_BUILD_FILES = {
     "reader/store.py",
     "reader/consensus.py",
     "reader/reading_store.py",
+    "reader/scheduler.py",
+    "reader/scheduler_runtime.py",
     "reader/volume.py",
     "web/index.html",
     "web/reading-history.mjs",

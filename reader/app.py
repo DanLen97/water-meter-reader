@@ -1,4 +1,4 @@
-"""Local HTTP entry point. This slice is exclusively synthetic demo mode."""
+"""Local HTTP entry point with explicitly enabled scheduled acquisition."""
 from contextlib import asynccontextmanager
 import asyncio
 import logging
@@ -26,6 +26,7 @@ from .tesseract_roller import TesseractDigitEngine
 from .wheel_phase import WheelPhaseEngine
 from .onnx_wheel_phase import OnnxWheelPhaseEngine
 from .configuration import ConfigurationConflict
+from .scheduler_runtime import AcquisitionRuntime, LocalVision, system_sample
 
 
 # Match ECMAScript String.prototype.trim() exactly, not Python str.strip()
@@ -141,7 +142,9 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                proposal_timeout_seconds: float = 8,
                digit_engine: DigitEngine | None = None,
                phase_engine: WheelPhaseEngine | None = None,
-               recognition_timeout_seconds: float = 10) -> FastAPI:
+               recognition_timeout_seconds: float = 10,
+               start_scheduler: bool = True, scheduled_capture=None,
+               scheduled_recognize=None, scheduled_sample=system_sample) -> FastAPI:
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
@@ -169,11 +172,55 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         request.scope["wmr_image_release"] = image_slots.release
 
     explicit_hosts = configured_hosts(os.environ.get("WMR_ALLOWED_HOSTS", ""))
+    runtime=None
+
+    async def scheduled_camera(source):
+        return await fetch_jpeg(source,camera_policy,timeout_seconds=camera_timeout_seconds)
+
+    async def refresh_runtime():
+        if runtime is None:return
+        try:
+            await runtime.refresh()
+        except Exception:
+            # Persisted configuration has already committed. Do not turn a
+            # successful save into an ambiguous failure or log private data.
+            # Runtime.refresh clears stale plans on refresh failure.
+            logging.getLogger(__name__).warning("Scheduled acquisition registry unavailable")
+
+    async def reconcile_periodically():
+        # A disconnected mutation request or a transient DB failure must not
+        # strand this process with a stale plan registry. No catch-up queue.
+        while True:
+            await asyncio.sleep(30)
+            await refresh_runtime()
 
     @asynccontextmanager
     async def lifespan(_app):
+        nonlocal runtime
         await run_in_threadpool(store.initialize)
-        yield
+        task=None;reconcile_task=None
+        if start_scheduler:
+            runtime=AcquisitionRuntime(store,readings,
+                capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
+                recognize=scheduled_recognize if scheduled_recognize is not None else LocalVision(recognition_engine),
+                sample=scheduled_sample,image_slots=image_slots,vision_slots=proposal_slots)
+            await refresh_runtime()
+            task=asyncio.create_task(runtime.scheduler.run())
+            reconcile_task=asyncio.create_task(reconcile_periodically())
+        try:
+            yield
+        finally:
+            if runtime is not None:
+                current=runtime;runtime=None
+                if reconcile_task is not None:
+                    reconcile_task.cancel()
+                    await asyncio.gather(reconcile_task,return_exceptions=True)
+                # The scheduler retains its lease and resources until actual
+                # canceled native work returns; no detached camera/CPU worker.
+                if not await current.scheduler.close():
+                    await current.scheduler.wait_idle()
+                if task is not None:
+                    await task
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -261,7 +308,9 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     async def create_meter(request: Request):
         changes = validate_changes(await json_body(request), create=True)
         try:
-            return await run_in_threadpool(store.create, str(uuid4()), **changes)
+            row=await run_in_threadpool(store.create, str(uuid4()), **changes)
+            await refresh_runtime()
+            return row
         except OverflowError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -272,6 +321,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         row = await run_in_threadpool(store.update, meter_id, changes)
         if row is None:
             raise HTTPException(404, "Meter not found")
+        await refresh_runtime()
         return row
 
     @app.get("/api/v1/sources")
@@ -301,6 +351,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         row = await run_in_threadpool(store.update_source, source_id, changes)
         if row is None:
             raise HTTPException(404, "Camera source not found")
+        await refresh_runtime()
         return row
 
     @app.post("/api/v1/sources/{source_id}/capture")
@@ -353,6 +404,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         image = await run_in_threadpool(verify_jpeg, data)
         if not await run_in_threadpool(store.put_reference, meter_id, image):
             raise HTTPException(404, "Meter not found")
+        await refresh_runtime()
         return Response(status_code=204, headers=image.headers)
 
     @app.get("/api/v1/meters/{meter_id}/configuration")
@@ -414,6 +466,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             raise HTTPException(404,"Meter not found")
         await run_in_threadpool(readings.confirm_resume,meter_id,data["expected_revision"],data["reference_digest"],
                                 data["manual_event_id"],data["previous_observation_id"])
+        await refresh_runtime()
         return await run_in_threadpool(readings.overview,meter_id)
 
     async def calibration_body(request: Request, *, reserve_image=False):
@@ -532,8 +585,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             raise CalibrationError("Invalid camera source ID")
         image=await run_in_threadpool(decode_reference_base64, data["reference_jpeg_base64"])
         try:
-            return await run_in_threadpool(store.create_setup, str(uuid4()), name, data["source_id"], data["source_revision"],
+            result=await run_in_threadpool(store.create_setup, str(uuid4()), name, data["source_id"], data["source_revision"],
                                            image, data["orientation"], data["digits"], data["dials"], data["operation"])
+            await refresh_runtime()
+            return result
         except OverflowError as exc:
             raise HTTPException(409, str(exc)) from exc
 
@@ -575,6 +630,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         result = await run_in_threadpool(store.patch_configuration, meter_id, expected, step, changes, image)
         if result is None:
             raise HTTPException(404, "Meter not found")
+        await refresh_runtime()
         return result
 
     @app.post("/api/v1/meters/{meter_id}/configuration/confirm")
@@ -589,6 +645,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                                          data["expected_revision"], data["reference_digest"])
         if result is None:
             raise HTTPException(404, "Meter not found")
+        await refresh_runtime()
         return result
 
 
