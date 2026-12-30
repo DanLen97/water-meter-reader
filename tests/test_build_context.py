@@ -8,6 +8,8 @@ PUBLIC_BUILD_FILES = {
     "requirements.txt",
     "reader/__init__.py",
     "reader/app.py",
+    "reader/camera.py",
+    "reader/images.py",
     "reader/security.py",
     "reader/store.py",
     "reader/volume.py",

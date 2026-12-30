@@ -1,5 +1,7 @@
 """Local HTTP entry point. This slice is exclusively synthetic demo mode."""
 from contextlib import asynccontextmanager
+import asyncio
+import logging
 import os
 import re
 import unicodedata
@@ -7,12 +9,14 @@ from uuid import uuid4
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .store import Store
 from .volume import parse_m3
-from .security import check_request, configured_hosts, json_body
+from .security import check_request, configured_hosts, json_body, read_bounded_body
+from .camera import CameraError, CameraPolicy, credentials_from, fetch_jpeg, invalid_source
+from .images import ImageError, MAX_IMAGE_BYTES, verify_jpeg
 
 
 # Match ECMAScript String.prototype.trim() exactly, not Python str.strip()
@@ -25,39 +29,89 @@ _BROWSER_TRIM = (
 )
 
 
+def valid_id(value: object) -> bool:
+    return isinstance(value, str) and bool(re.fullmatch(
+        r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", value))
+
+
 def check_meter_id(meter_id: str) -> None:
-    if not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", meter_id):
+    if not valid_id(meter_id):
         raise HTTPException(404, "Meter not found")
 
 
+def check_source_id(source_id: str) -> None:
+    if not valid_id(source_id):
+        raise HTTPException(404, "Camera source not found")
+
+
+def normalize_name(name: object) -> str:
+    if (not isinstance(name, str)
+            or any(unicodedata.category(char) in {"Cc", "Cs"} for char in name)):
+        raise HTTPException(422, "Name must contain 1–100 characters without control characters")
+    name = name.strip(_BROWSER_TRIM)
+    if not 1 <= len(name) <= 100:
+        raise HTTPException(422, "Name must contain 1–100 characters without control characters")
+    return name
+
+
 def validate_changes(data: object, *, create: bool) -> dict:
-    allowed = {"name", "baseline_m3"}
+    required = {"name", "baseline_m3"}
+    allowed = required | {"source_id"}
     if (not isinstance(data, dict) or not data or data.keys() - allowed
-            or (create and data.keys() != allowed)):
+            or (create and not required <= data.keys())):
         raise HTTPException(422, "Expected name and baseline_m3 fields")
     changes = {}
     if "name" in data:
-        name = data["name"]
-        if (not isinstance(name, str)
-                or any(unicodedata.category(char) in {"Cc", "Cs"} for char in name)):
-            raise HTTPException(422, "Name must contain 1–100 characters without control characters")
-        name = name.strip(_BROWSER_TRIM)
-        if not 1 <= len(name) <= 100:
-            raise HTTPException(422, "Name must contain 1–100 characters without control characters")
-        changes["name"] = name
+        changes["name"] = normalize_name(data["name"])
     if "baseline_m3" in data:
         try:
             changes["baseline_ml"] = parse_m3(data["baseline_m3"])
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from exc
+    if "source_id" in data:
+        if data["source_id"] is not None and not valid_id(data["source_id"]):
+            raise invalid_source("Invalid camera source ID")
+        changes["source_id"] = data["source_id"]
     return changes
 
 
-def create_app(database: Path | str | None = None, *, web_dir: Path | None = None) -> FastAPI:
+def validate_source_changes(data: object, *, create: bool, policy: CameraPolicy) -> dict:
+    allowed = {"name", "url", "username", "password"}
+    if (not isinstance(data, dict) or not data or data.keys() - allowed
+            or (create and not {"name", "url"} <= data.keys())):
+        raise invalid_source("Expected camera name, URL and optional credential fields")
+    changes = {}
+    if "name" in data:
+        changes["name"] = normalize_name(data["name"])
+    if "url" in data:
+        changes["url"] = policy.normalize_url(data["url"])
+    changes.update(credentials_from(data))
+    return changes
+
+
+def create_app(database: Path | str | None = None, *, web_dir: Path | None = None,
+               camera_policy: CameraPolicy | None = None,
+               camera_timeout_seconds: float = 8) -> FastAPI:
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
     web = web_dir if web_dir is not None else Path(__file__).resolve().parents[1] / 'web'
+    camera_policy = camera_policy if camera_policy is not None else CameraPolicy()
+    # Never include configured camera endpoints in normal client logs.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
+    image_slots = asyncio.Semaphore(2)
+
+    @asynccontextmanager
+    async def image_slot():
+        if image_slots.locked():
+            raise CameraError("camera_busy", "Image processing is busy; try again", 429)
+        await image_slots.acquire()
+        try:
+            yield
+        finally:
+            image_slots.release()
+
     explicit_hosts = configured_hosts(os.environ.get("WMR_ALLOWED_HOSTS", ""))
 
     @asynccontextmanager
@@ -66,6 +120,11 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         yield
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+
+    @app.exception_handler(CameraError)
+    @app.exception_handler(ImageError)
+    async def camera_error(_request, exc: CameraError):
+        return JSONResponse({"detail": exc.detail, "code": exc.code}, status_code=exc.status)
 
     @app.middleware("http")
     async def private_network(request: Request, call_next):
@@ -135,6 +194,87 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if row is None:
             raise HTTPException(404, "Meter not found")
         return row
+
+    @app.get("/api/v1/sources")
+    def sources():
+        return {"sources": store.sources()}
+
+    @app.get("/api/v1/sources/{source_id}")
+    def source(source_id: str):
+        check_source_id(source_id)
+        row = store.get_source(source_id)
+        if row is None:
+            raise HTTPException(404, "Camera source not found")
+        return row
+
+    @app.post("/api/v1/sources", status_code=201)
+    async def create_source(request: Request):
+        changes = validate_source_changes(await json_body(request), create=True, policy=camera_policy)
+        try:
+            return await run_in_threadpool(store.create_source, str(uuid4()), **changes)
+        except OverflowError as exc:
+            raise HTTPException(409, str(exc)) from exc
+
+    @app.patch("/api/v1/sources/{source_id}")
+    async def update_source(source_id: str, request: Request):
+        check_source_id(source_id)
+        changes = validate_source_changes(await json_body(request), create=False, policy=camera_policy)
+        row = await run_in_threadpool(store.update_source, source_id, changes)
+        if row is None:
+            raise HTTPException(404, "Camera source not found")
+        return row
+
+    @app.post("/api/v1/sources/{source_id}/capture")
+    async def capture_source(source_id: str, request: Request):
+        check_source_id(source_id)
+        if await json_body(request) != {}:
+            raise invalid_source("Capture request must be an empty JSON object")
+        source = await run_in_threadpool(store.private_source, source_id)
+        if source is None:
+            raise HTTPException(404, "Camera source not found")
+        async with image_slot():
+            image = await fetch_jpeg(source, camera_policy, timeout_seconds=camera_timeout_seconds)
+            if await run_in_threadpool(store.private_source, source_id) != source:
+                raise CameraError("invalid_source", "Camera settings changed; capture again", 409)
+            return Response(image.data, media_type="image/jpeg", headers=image.headers)
+
+    @app.get("/api/v1/meters/{meter_id}/reference")
+    async def get_reference(meter_id: str):
+        check_meter_id(meter_id)
+        async with image_slot():
+            image = await run_in_threadpool(store.get_reference, meter_id)
+            if image is None:
+                raise HTTPException(404, "Reference image not found")
+            return Response(image.data, media_type="image/jpeg", headers=image.headers)
+
+    @app.post("/api/v1/meters/{meter_id}/reference", status_code=204)
+    async def upload_reference(meter_id: str, request: Request):
+        check_meter_id(meter_id)
+        # A browser cannot send this custom header cross-origin without a
+        # preflight; the global Origin check independently rejects foreign origins.
+        if request.headers.getlist("x-wmr-upload") != ["1"]:
+            raise HTTPException(403, "Reference upload requires X-WMR-Upload: 1")
+        types = request.headers.getlist("content-type")
+        encodings = request.headers.getlist("content-encoding")
+        if (len(types) != 1 or types[0].split(";", 1)[0].strip().lower() != "image/jpeg"
+                or (encodings and [v.strip().lower() for v in encodings] != ["identity"])):
+            raise ImageError("image_type", "Upload a raw image/jpeg reference", 415)
+        if await run_in_threadpool(store.get, meter_id) is None:
+            raise HTTPException(404, "Meter not found")
+        async with image_slot():
+            try:
+                async with asyncio.timeout(10):
+                    data = await read_bounded_body(request, MAX_IMAGE_BYTES)
+            except TimeoutError:
+                raise ImageError("image_timeout", "Reference upload timed out", 408) from None
+            except HTTPException as exc:
+                if exc.status_code == 413:
+                    raise ImageError("image_size", "JPEG exceeds the 5 MiB limit", 413) from None
+                raise
+            image = await run_in_threadpool(verify_jpeg, data)
+            if not await run_in_threadpool(store.put_reference, meter_id, image):
+                raise HTTPException(404, "Meter not found")
+            return Response(status_code=204, headers=image.headers)
 
     return app
 
