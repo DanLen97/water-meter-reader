@@ -48,7 +48,19 @@ jobs:
           curl --fail --silent --show-error http://127.0.0.1:8080/app.js >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/styles.css >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/calibration-geometry.mjs >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/recognition-diagnostic.mjs >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/api/v1/meters
+      - name: Verify bundled stock OCR against a synthetic digit
+        run: |
+          test -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf || (sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core)
+          python - <<'PY' | docker compose exec -T reader python -c 'from pathlib import Path; import sys; from PIL import Image; from reader.roller import RollerPolicy, recognize_roller; from reader.tesseract_roller import TesseractDigitEngine; image=Image.open(sys.stdin.buffer).convert("RGB"); result=recognize_roller(image,"dark_on_light",TesseractDigitEngine(Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata")),RollerPolicy(min_confidence=90),alignment_valid=True); assert result.candidate == 7 and result.status == "settled_candidate", result; print("Bundled local stock OCR returned a candidate only")'
+          import sys
+          from PIL import Image, ImageDraw, ImageFont
+          image = Image.new("RGB", (32, 48), "white")
+          font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 34)
+          ImageDraw.Draw(image).text((16,24), "7", font=font, anchor="mm", fill="black")
+          image.save(sys.stdout.buffer, "PNG")
+          PY
       - name: Container logs
         if: failure()
         run: docker compose logs
