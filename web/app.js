@@ -536,7 +536,8 @@ function chooseReferenceFile(entry,file) {
 }
 async function uploadReference(record,entry) {
   if(!activeReferenceView(record.id)||record.mode!=="demo"||!entry.loaded||entry.pending||entry.uncertain||!entry.file)return;
-  const file=entry.file;entry.pending=true;entry.error=null;render();
+  const file=entry.file;entry.pending=true;entry.error=null;
+  clearTimeout(toastTimer);toast.classList.remove("show");toast.textContent="";render();
   try{
     const accepted=await imageExchange(meterUrl(record.id)+"/reference",{method:"POST",body:file,
       headers:{"Content-Type":"image/jpeg","X-WMR-Upload":"1"},expectNoContent:true});
@@ -564,7 +565,7 @@ function referenceView(record) {
         button(t("Referenz speichern","Store reference"),()=>uploadReference(record,entry),{className:"primary",disabled:!entry.file||!entry.loaded||entry.pending||entry.uncertain||state.mutation}),
         button(t("Neu laden","Reload reference"),()=>loadReference(record),{disabled:entry.pending||state.mutation})),
       entry.error?paragraph(entry.error==="upload_type"?t("Wähle ein JPEG-Bild aus.","Select a JPEG image."):cameraErrorText(entry.error),"source-error"):null,
-      entry.uncertain?paragraph(t("Speichern konnte nicht bestätigt werden. Lade das gespeicherte Referenzbild vor einem weiteren Upload neu.","Upload could not be confirmed. Reload the stored reference before another upload."),"notice"):null),
+      entry.uncertain&&entry.error!=="reference_readback"?paragraph(t("Speichern konnte nicht bestätigt werden. Lade das gespeicherte Referenzbild vor einem weiteren Upload neu.","Upload could not be confirmed. Reload the stored reference before another upload."),"notice"):null),
     element("div",{className:"source-preview"},
       element("h2",{},t("Gespeicherte Referenz","Stored reference")),
       element("div",{className:"image-panel"},

@@ -201,6 +201,7 @@ test("real local camera API and browser persist source and independent reference
     await page.getByLabel("Upload JPEG reference").setInputFiles({name:"independent-synthetic.jpg",mimeType:"image/jpeg",buffer:reference});
     assert.equal((await fetch(service.origin+refPath)).status,404,"selection is not storage");
     await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    await page.getByText("Reference image stored.",{exact:true}).waitFor();
     const stored=page.getByRole("img",{name:"Stored reference image"});await stored.waitFor();
     assert.equal(await stored.evaluate(img=>img.naturalWidth),4);
     const verifyReference=async()=>{
