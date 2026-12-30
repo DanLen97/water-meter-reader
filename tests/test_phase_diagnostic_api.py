@@ -127,12 +127,12 @@ class PhaseDiagnosticApiTests(unittest.TestCase):
         async def run():
             async def body():
                 yield b'{"expected_revision":'
-                await asyncio.sleep(.2)
-                yield b'0}'
+                # Never complete the body, even if a loaded loop wakes late.
+                await asyncio.Event().wait()
             app=create_app(calibration_read_timeout_seconds=.02)
             async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app),
                                           base_url="http://localhost") as client:
-                response=await client.post("/api/v1/meters/00000000-0000-4000-8000-000000000001/proposals",
-                    headers={"Content-Type":"application/json"},content=body())
+                response=await asyncio.wait_for(client.post("/api/v1/meters/00000000-0000-4000-8000-000000000001/proposals",
+                    headers={"Content-Type":"application/json"},content=body()),3)
                 self.assertEqual(response.status_code,408,response.text)
         asyncio.run(run())

@@ -149,7 +149,7 @@ class CameraApiTests(unittest.TestCase):
                 if self.path == "/redirect":
                     return self.reply(b"",status=302,headers={"Location":"/redirect-target"})
                 if self.path == "/slow":
-                    time.sleep(2)
+                    time.sleep(4.5)
                 if self.path == "/trickle":
                     self.send_response(200)
                     self.send_header("Content-Type","image/jpeg")
@@ -159,7 +159,7 @@ class CameraApiTests(unittest.TestCase):
                         for start in range(0,len(image),32):
                             self.wfile.write(image[start:start+32])
                             self.wfile.flush()
-                            time.sleep(.10)
+                            time.sleep(.25)
                     except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
                         pass
                     return
@@ -257,9 +257,9 @@ class CameraApiTests(unittest.TestCase):
                     self.assertNotIn(origin,response.text)
                     self.assertNotIn("private response content",response.text)
         # Separate intentional deadline failures from ordinary response parsing.
-        # Both endpoints deliberately take longer than the one-second total
+        # Both endpoints deliberately take longer than the three-second total
         # capture deadline, and the fixture must actually receive each request.
-        with self.client(camera_policy=CameraPolicy(allow_loopback_for_tests=True),camera_timeout_seconds=1) as client:
+        with self.client(camera_policy=CameraPolicy(allow_loopback_for_tests=True),camera_timeout_seconds=3) as client:
             for endpoint in ("/slow","/trickle"):
                 with self.subTest(endpoint=endpoint):
                     self.assertEqual(client.patch(path,json={"url":origin+endpoint}).status_code,200)
