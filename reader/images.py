@@ -1,11 +1,14 @@
 """Decode and validate bounded JPEG input without modifying the original bytes."""
 from dataclasses import dataclass
 import hashlib
+import base64
+import binascii
 import io
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
+MAX_BASE64_JPEG_CHARS = 4 * ((MAX_IMAGE_BYTES + 2) // 3)
 MAX_IMAGE_DIMENSION = 4096
 MAX_IMAGE_PIXELS = 4_000_000
 
@@ -59,3 +62,17 @@ def verify_jpeg(data: bytes) -> VerifiedJpeg:
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
         raise ImageError("image_invalid", "JPEG could not be decoded", 422) from None
     return VerifiedJpeg(data, hashlib.sha256(data).hexdigest(), width, height)
+
+def decode_reference_base64(value) -> VerifiedJpeg:
+    """Bound encoded and decoded bytes independently before image decoding."""
+    if not isinstance(value, str) or not value:
+        raise ImageError("image_invalid", "Reference must be raw JPEG base64", 422)
+    if len(value) > MAX_BASE64_JPEG_CHARS:
+        raise ImageError("image_size", "JPEG exceeds the 5 MiB limit", 413)
+    if not value.isascii() or len(value) % 4:
+        raise ImageError("image_invalid", "Reference must be valid JPEG base64", 422)
+    try:
+        data = base64.b64decode(value, validate=True)
+    except (ValueError, binascii.Error):
+        raise ImageError("image_invalid", "Reference must be valid JPEG base64", 422) from None
+    return verify_jpeg(data)

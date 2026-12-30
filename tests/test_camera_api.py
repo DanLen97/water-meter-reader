@@ -278,7 +278,13 @@ class CameraApiTests(unittest.TestCase):
                 futures=[executor.submit(capture,first),executor.submit(capture,second)]
                 try:
                     self.assertTrue(arrived.wait(3))
-                    self.assertEqual(client.get("/api/v1/meters").status_code,200)
+                    listing=client.get("/api/v1/meters")
+                    self.assertEqual(listing.status_code,200)
+                    meter_id=listing.json()["meters"][0]["id"]
+                    config_path=f"/api/v1/meters/{meter_id}/configuration"
+                    revision=client.get(config_path).json()["revision"]
+                    self.assertEqual(client.patch(config_path,json={"expected_revision":revision,
+                        "step":"source","name":"Edited during camera capture"}).status_code,200)
                     busy=capture(third)
                     self.assertEqual((busy.status_code,busy.json()["code"]),(429,"camera_busy"))
                 finally:
