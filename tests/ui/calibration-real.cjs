@@ -39,12 +39,16 @@ async function startService(database) {
   // bypasses the browser's capture-route block. Incoming Uvicorn sockets
   // are unaffected; its HTTP server binds/listens on loopback only.
   const launcher=[
-    "import socket, uvicorn",
+    "import asyncio, socket, uvicorn",
     "def deny_outbound(*args, **kwargs):",
     "    raise PermissionError('outbound connections forbidden in calibration test')",
-    "socket.socket.connect = deny_outbound",
-    "socket.socket.connect_ex = deny_outbound",
-    "uvicorn.run('reader.app:app', host='127.0.0.1', port=0, proxy_headers=False, access_log=False)"
+    "with asyncio.Runner() as runner:",
+    "    # Windows initializes its private loopback self-pipe on loop creation.",
+    "    # Install the outbound guard before loading the application.",
+    "    socket.socket.connect = deny_outbound",
+    "    socket.socket.connect_ex = deny_outbound",
+    "    server = uvicorn.Server(uvicorn.Config('reader.app:app', host='127.0.0.1', port=0, proxy_headers=False, access_log=False))",
+    "    runner.run(server.serve())"
   ].join("\n");
   const child=spawn(python,["-c",launcher],{
     cwd:root,env:{...process.env,WMR_DATABASE:database,WMR_ALLOWED_HOSTS:""},stdio:["ignore","pipe","pipe"]

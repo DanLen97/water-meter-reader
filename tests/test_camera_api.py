@@ -412,9 +412,13 @@ class CameraApiTests(unittest.TestCase):
                 await app(scope,receive,send)
                 return next(m["status"] for m in messages if m["type"]=="http.response.start")
 
-            tasks=[asyncio.create_task(request(reference,index=0)),asyncio.create_task(request(capture,"POST",index=1))]
+            # Wait for the slower actual camera response before starting the
+            # reference send lease; both must be blocked before its deadline.
+            tasks=[asyncio.create_task(request(capture,"POST",index=1))]
             try:
-                await asyncio.wait_for(asyncio.gather(*(event.wait() for event in started)),3)
+                await asyncio.wait_for(started[1].wait(),3)
+                tasks.insert(0,asyncio.create_task(request(reference,index=0)))
+                await asyncio.wait_for(started[0].wait(),1)
                 # The real outer send is now blocked for both image responses,
                 # not merely their internal Response objects.
                 self.assertEqual(await asyncio.wait_for(request(reference),2),429)
