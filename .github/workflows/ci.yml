@@ -61,6 +61,61 @@ jobs:
           ImageDraw.Draw(image).text((16,24), "7", font=font, anchor="mm", fill="black")
           image.save(sys.stdout.buffer, "PNG")
           PY
+      - name: Verify non-root CPU runtime loads exact bundled model
+        run: |
+          docker compose exec -T reader python - <<'PY'
+          import hashlib
+          from pathlib import Path
+          import numpy as np
+          import onnxruntime as ort
+          path = Path("/opt/wmr-models/wheels-v2.onnx")
+          raw = path.read_bytes()
+          assert len(raw) == 6102872
+          assert hashlib.sha256(raw).hexdigest() == "5644705e1f0e684b30bf3c7a6cb23e7eb1ddda616cd16b5321423f45bf7fd8b6"
+          options = ort.SessionOptions()
+          options.intra_op_num_threads = 1
+          options.inter_op_num_threads = 1
+          session = ort.InferenceSession(raw, sess_options=options, providers=["CPUExecutionProvider"])
+          assert session.get_providers() == ["CPUExecutionProvider"]
+          assert {item.name:tuple(item.shape[1:]) for item in session.get_inputs()} == {"cells":(1,48,32),"context":(1,48,64)}
+          assert {item.name:tuple(item.shape[1:]) for item in session.get_outputs()} == {"logits":(100,),"embedding":(512,)}
+          logits = session.run(["logits"], {"cells":np.zeros((1,1,48,32),dtype=np.float32),"context":np.zeros((1,1,48,64),dtype=np.float32)})[0]
+          assert logits.shape == (1,100) and np.isfinite(logits).all()
+          print("Non-root CPU runtime loaded and evaluated exact bundled model")
+          PY
+      - name: Verify bundled pinned phase model through saved-reference diagnostic
+        run: |
+          python - <<'PY'
+          import base64, io, json, urllib.request
+          from PIL import Image, ImageDraw
+          base = "http://127.0.0.1:8080/api/v1"
+          def post(path, body):
+              request = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                  headers={"Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(request, timeout=15) as response:
+                  return json.load(response)
+          image = Image.new("RGB", (200, 120), "white")
+          ImageDraw.Draw(image).line([(27,35), (44,35), (33,60)], fill="black", width=5)
+          payload = io.BytesIO()
+          image.save(payload, "JPEG", quality=95)
+          config = post("/meters/setup", {
+              "name": "Synthetic phase CI", "source_id": None, "source_revision": None,
+              "reference_jpeg_base64": base64.b64encode(payload.getvalue()).decode(),
+              "orientation": {"quarter_turns":0,"fine_millidegrees":0},
+              "digits": [{"id":"digit-one","rect":{"x":100000,"y":200000,
+                  "width":160000,"height":400000},"exponent":0}], "dials": [],
+              "operation": {"interval_seconds":300,"frames_per_attempt":3,
+                  "retry_count":2,"max_rate_m3_per_hour":"1","baseline_m3":"0","ha_included":False},
+              "confirm_calibration":True,"confirm_baseline":True})
+          result = post("/meters/" + config["id"] + "/configuration/test-recognition",
+              {"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]})
+          row = result["regions"][0]
+          phase = row["phase"]
+          assert result["engine"] == "phase" and result["revision"] == config["revision"], result
+          assert phase["raw_phase_tenth"] in (69,70,71) and len(phase["masses"]) == 100, phase
+          assert 0 <= phase["missing_mass"] <= 1 and row["candidate"] in (None,7), row
+          print("Bundled local phase model returned diagnostic optical evidence only")
+          PY
       - name: Container logs
         if: failure()
         run: docker compose logs
