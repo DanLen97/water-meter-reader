@@ -84,6 +84,7 @@ class ApiTests(unittest.TestCase):
         (web / "index.html").write_text("<html>workspace</html>", encoding="utf-8")
         (web / "app.js").write_text("console.log('workspace')", encoding="utf-8")
         (web / "styles.css").write_text("body {}", encoding="utf-8")
+        (web / "calibration-geometry.mjs").write_text("export const geometry = 1;", encoding="utf-8")
         (web / "private.txt").write_text("not public", encoding="utf-8")
         with TestClient(create_app(self.database, web_dir=web), base_url="http://localhost") as client:
             response = client.get("/")
@@ -93,6 +94,9 @@ class ApiTests(unittest.TestCase):
             self.assertEqual(response.headers["cache-control"], "no-store")
             self.assertEqual(client.get("/app.js").status_code, 200)
             self.assertEqual(client.get("/styles.css").status_code, 200)
+            geometry=client.get("/calibration-geometry.mjs")
+            self.assertEqual(geometry.status_code,200)
+            self.assertIn("application/javascript",geometry.headers["content-type"])
             self.assertEqual(client.get("/private.txt").status_code, 404)
             self.assertEqual(client.get("/data/reader.sqlite3").status_code, 404)
 

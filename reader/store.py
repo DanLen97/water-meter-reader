@@ -4,9 +4,14 @@ from pathlib import Path
 import sqlite3
 import os
 
-from .volume import ML_PER_M3
+from .volume import ML_PER_M3, parse_m3
 from .camera import invalid_source, source_origin
 from .images import VerifiedJpeg
+from .calibration import (CalibrationError, validate_orientation, orientation_frame, validate_geometry,
+                          geometry_anchors, project_anchored_geometry, validate_operation, require_compatible_baseline)
+from .configuration import (default_state, encode_state, load_state, insert_state, save_state,
+                            reference_meta, reference_dimensions, configuration_record, bump, record_manual_baseline,
+                            require_revision, ConfigurationConflict, baseline_issue)
 
 SEED_ID = "00000000-0000-4000-8000-000000000001"
 
@@ -89,8 +94,29 @@ class Store:
                         height INTEGER NOT NULL
                     )
                 """)
-                db.execute("PRAGMA user_version = 2")
-            elif version != 2:
+                version = 2
+            if version == 2:
+                db.execute("""
+                    CREATE TABLE meter_configuration (
+                        meter_id TEXT PRIMARY KEY REFERENCES meters(id) ON DELETE CASCADE,
+                        document TEXT NOT NULL
+                    )
+                """)
+                db.execute("INSERT INTO meter_configuration (meter_id, document) SELECT id, ? FROM meters",
+                           (encode_state(default_state()),))
+                db.execute("""
+                    CREATE TABLE manual_baseline_events (
+                        id INTEGER PRIMARY KEY,
+                        meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+                        baseline_ml INTEGER,
+                        confirmed INTEGER NOT NULL CHECK(confirmed IN (0,1)),
+                        recorded_at TEXT NOT NULL,
+                        reason TEXT
+                    )
+                """)
+                db.execute("CREATE INDEX manual_baseline_meter ON manual_baseline_events(meter_id,id)")
+                db.execute("PRAGMA user_version = 3")
+            elif version != 3:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):
@@ -111,6 +137,9 @@ class Store:
             self.check_source(db, source_id)
             db.execute("INSERT INTO meters (id, name, baseline_ml, source_id) VALUES (?, ?, ?, ?)",
                        (meter_id, name, baseline_ml, source_id))
+            insert_state(db, meter_id)
+            if baseline_ml is not None:
+                record_manual_baseline(db, meter_id, baseline_ml, False)
             return record(db.execute("SELECT * FROM meters WHERE id = ?", (meter_id,)).fetchone())
 
     def update(self, meter_id: str, changes: dict):
@@ -121,9 +150,20 @@ class Store:
                 return None
             source_id = changes.get("source_id", original["source_id"])
             self.check_source(db, source_id)
+            name = changes.get("name", original["name"])
+            baseline = changes.get("baseline_ml", original["baseline_ml"])
+            geometry_changed = source_id != original["source_id"]
+            baseline_changed = baseline != original["baseline_ml"]
+            if geometry_changed or baseline_changed or name != original["name"]:
+                state = load_state(db, meter_id)
+                if baseline_changed:
+                    state["baseline_confirmed"] = False
+                    record_manual_baseline(db, meter_id, baseline, False,
+                                           baseline_issue(state, reference_meta(db,meter_id),baseline))
+                bump(state, geometry=geometry_changed)
+                save_state(db, meter_id, state)
             db.execute("UPDATE meters SET name = ?, baseline_ml = ?, source_id = ? WHERE id = ?",
-                       (changes.get("name", original["name"]),
-                        changes.get("baseline_ml", original["baseline_ml"]), source_id, meter_id))
+                       (name, baseline, source_id, meter_id))
             return record(db.execute("SELECT * FROM meters WHERE id = ?", (meter_id,)).fetchone())
 
     @staticmethod
@@ -167,6 +207,11 @@ class Store:
                        (changes.get("name", previous["name"]), url,
                         changes.get("username", previous["username"]),
                         changes.get("password", previous["password"]), source_id))
+            if url != previous["url"]:
+                for linked in db.execute("SELECT id FROM meters WHERE source_id=?", (source_id,)).fetchall():
+                    state = load_state(db, linked["id"])
+                    bump(state, geometry=True)
+                    save_state(db, linked["id"], state)
             return source_record(db.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone())
 
     def put_reference(self, meter_id: str, image: VerifiedJpeg) -> bool:
@@ -174,12 +219,13 @@ class Store:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT id FROM meters WHERE id = ?", (meter_id,)).fetchone() is None:
                 return False
-            db.execute("""
-                INSERT INTO meter_references (meter_id, image, digest, width, height)
-                VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(meter_id) DO UPDATE SET image=excluded.image,
-                    digest=excluded.digest,width=excluded.width,height=excluded.height
-            """, (meter_id, image.data, image.digest, image.width, image.height))
+            existing = reference_meta(db, meter_id)
+            if existing is None or existing["digest"] != image.digest:
+                self._write_reference(db, meter_id, image)
+                state = load_state(db, meter_id)
+                state.update(digits=[], dials=[], anchors={})
+                bump(state, geometry=True)
+                save_state(db, meter_id, state)
             return True
 
     def get_reference(self, meter_id: str) -> VerifiedJpeg | None:
@@ -187,3 +233,148 @@ class Store:
             row = db.execute("SELECT image, digest, width, height FROM meter_references WHERE meter_id = ?",
                              (meter_id,)).fetchone()
             return None if row is None else VerifiedJpeg(row["image"], row["digest"], row["width"], row["height"])
+
+    def get_configuration(self, meter_id):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            meter = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
+            if meter is None:
+                return None
+            return configuration_record(meter, load_state(db, meter_id), reference_meta(db, meter_id))
+
+    @staticmethod
+    def _write_reference(db, meter_id, image):
+        db.execute("""
+            INSERT INTO meter_references (meter_id, image, digest, width, height)
+            VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(meter_id) DO UPDATE SET image=excluded.image,
+                digest=excluded.digest,width=excluded.width,height=excluded.height
+        """, (meter_id, image.data, image.digest, image.width, image.height))
+
+    def create_setup(self, meter_id, name, source_id, image, orientation, digits, dials, operation):
+        orientation = validate_orientation(orientation)
+        frame = orientation_frame({"width":image.width,"height":image.height}, orientation)
+        geometry = validate_geometry(digits, dials, frame, complete=True)
+        operation = validate_operation(operation, complete=True)
+        baseline = parse_m3(operation["baseline_m3"])
+        require_compatible_baseline(geometry, frame, baseline)
+        state = default_state()
+        state.update(orientation=orientation, **geometry, anchors=geometry_anchors(geometry, frame),
+                     operation={k:v for k,v in operation.items() if k != "baseline_m3"},
+                     baseline_confirmed=True)
+        bump(state, geometry=True)
+        state.update(confirmed_geometry_revision=state["geometry_revision"],
+                     confirmed_reference_digest=image.digest, confirmed_source_id=source_id)
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT COUNT(*) FROM meters").fetchone()[0] >= 1000:
+                raise OverflowError("Demo meter limit reached")
+            self.check_source(db, source_id)
+            db.execute("INSERT INTO meters (id,name,baseline_ml,source_id) VALUES (?,?,?,?)",
+                       (meter_id, name, baseline, source_id))
+            self._write_reference(db, meter_id, image)
+            insert_state(db, meter_id, state)
+            record_manual_baseline(db, meter_id, baseline, True)
+            meter = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
+            return configuration_record(meter, state, reference_meta(db, meter_id))
+
+    def patch_configuration(self, meter_id, expected_revision, step, changes, image=None):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            meter = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
+            if meter is None:
+                return None
+            state = load_state(db, meter_id)
+            require_revision(state, expected_revision)
+            reference = reference_meta(db, meter_id)
+            before = encode_state(state)
+            name, source_id, baseline = meter["name"], meter["source_id"], meter["baseline_ml"]
+            geometry_changed = False
+
+            if step == "source":
+                name = changes.get("name", name)
+                source_id = changes.get("source_id", source_id)
+                self.check_source(db, source_id)
+                geometry_changed = source_id != meter["source_id"]
+            elif step == "reference":
+                orientation = validate_orientation(changes["orientation"])
+                if image is not None and (reference is None or reference["digest"] != image.digest):
+                    self._write_reference(db, meter_id, image)
+                    reference = reference_meta(db, meter_id)
+                    # A different raw reference must never inherit calibrated geometry.
+                    state.update(digits=[], dials=[], anchors={})
+                    geometry_changed = True
+                dimensions = reference_dimensions(reference)
+                if orientation != state["orientation"]:
+                    old_frame = orientation_frame(dimensions, state["orientation"])
+                    next_frame = orientation_frame(dimensions, orientation)
+                    if state["digits"] or state["dials"]:
+                        projected = project_anchored_geometry(
+                            state, state["anchors"], old_frame, next_frame)
+                        state.update(projected)
+                    state["orientation"] = orientation
+                    geometry_changed = True
+            elif step in {"digits", "dials"}:
+                frame = orientation_frame(reference_dimensions(reference), state["orientation"])
+                old = {"digits":state["digits"], "dials":state["dials"]}
+                chosen = dict(old)
+                chosen[step] = changes[step]
+                validated = validate_geometry(chosen["digits"], chosen["dials"], frame)
+                if validated != old:
+                    anchors = geometry_anchors(validated, frame,
+                                               previous_geometry=old, previous_anchors=state["anchors"])
+                    state.update(**validated, anchors=anchors)
+                    geometry_changed = True
+            elif step == "operation":
+                operation = validate_operation(changes["operation"])
+                baseline = parse_m3(operation["baseline_m3"])
+                explicit = changes["confirm_baseline"]
+                if explicit:
+                    frame = orientation_frame(reference_dimensions(reference), state["orientation"])
+                    require_compatible_baseline(state, frame, baseline)
+                old_confirmation = state["baseline_confirmed"]
+                issue = baseline_issue(state, reference, baseline)
+                state["baseline_confirmed"] = (True if explicit else
+                                               old_confirmation and baseline == meter["baseline_ml"] and issue is None)
+                if baseline != meter["baseline_ml"] or state["baseline_confirmed"] != old_confirmation:
+                    record_manual_baseline(db, meter_id, baseline, state["baseline_confirmed"], issue)
+                state["operation"] = {key:value for key,value in operation.items() if key != "baseline_m3"}
+            else:
+                raise CalibrationError("Unknown configuration step")
+
+            if geometry_changed and state["baseline_confirmed"]:
+                issue = baseline_issue(state, reference, baseline)
+                if issue is not None:
+                    state["baseline_confirmed"] = False
+                    record_manual_baseline(db, meter_id, baseline, False, issue)
+
+            if (geometry_changed or before != encode_state(state) or name != meter["name"]
+                    or source_id != meter["source_id"] or baseline != meter["baseline_ml"]):
+                bump(state, geometry=geometry_changed)
+                db.execute("UPDATE meters SET name=?, source_id=?, baseline_ml=? WHERE id=?",
+                           (name,source_id,baseline,meter_id))
+                save_state(db, meter_id, state)
+            current = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
+            return configuration_record(current, state, reference)
+
+    def confirm_configuration(self, meter_id, expected_revision, digest):
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            meter = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
+            if meter is None:
+                return None
+            state = load_state(db, meter_id)
+            require_revision(state, expected_revision)
+            reference = reference_meta(db, meter_id)
+            if reference is None or reference["digest"] != digest:
+                raise ConfigurationConflict("Reference changed; reload before confirming")
+            frame = orientation_frame(reference_dimensions(reference), state["orientation"])
+            validate_geometry(state["digits"],state["dials"],frame,complete=True)
+            if (state["confirmed_geometry_revision"] != state["geometry_revision"]
+                    or state["confirmed_reference_digest"] != digest
+                    or state["confirmed_source_id"] != meter["source_id"]):
+                state.update(confirmed_geometry_revision=state["geometry_revision"],
+                             confirmed_reference_digest=digest, confirmed_source_id=meter["source_id"])
+                bump(state)
+                save_state(db, meter_id, state)
+            return configuration_record(meter, state, reference)
