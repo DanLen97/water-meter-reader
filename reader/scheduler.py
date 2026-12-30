@@ -18,6 +18,7 @@ import asyncio
 import math
 import re
 import time
+import threading
 from dataclasses import dataclass, replace
 from typing import Any, Awaitable, Callable, Iterable, Literal, Protocol
 
@@ -275,6 +276,18 @@ async def _bounded(awaitable: Awaitable[Any], seconds: float) -> Any:
     return child.result()
 
 
+class GuardedLease:
+    """Callable freshness check with a short, shared commit/revocation gate."""
+    def __init__(self,check,lock):
+        self._check,self._lock=check,lock
+
+    def __call__(self):
+        with self._lock:return bool(self._check())
+
+    def guard(self):
+        return self._lock
+
+
 class Scheduler:
     """Single-event-loop bounded scheduler.
 
@@ -304,6 +317,7 @@ class Scheduler:
         self._attempt_id = 0
         self._wake = asyncio.Event()
         self._closed = False
+        self._lease_lock = threading.RLock()
         self._runner_active = False
         self._last_now: float | None = None
 
@@ -318,8 +332,6 @@ class Scheduler:
 
     def configure(self, plans: Iterable[MeterPlan]) -> None:
         """Atomically replace the bounded configured plan set; no I/O."""
-        if self._closed:
-            raise RuntimeError("scheduler is closed")
         incoming: dict[str, MeterPlan] = {}
         for plan in plans:
             if not isinstance(plan, MeterPlan) or plan.meter_id in incoming:
@@ -327,21 +339,23 @@ class Scheduler:
             if len(incoming) >= self._limits.max_meters:
                 raise ValueError("meter capacity exceeded")
             incoming[plan.meter_id] = plan
-        now = self._now()
-        for meter_id in tuple(self._slots):
-            if meter_id not in incoming:
-                del self._slots[meter_id]
+        with self._lease_lock:
+            if self._closed:raise RuntimeError("scheduler is closed")
+            now = self._now()
+            for meter_id in tuple(self._slots):
+                if meter_id not in incoming:
+                    del self._slots[meter_id]
+                    if meter_id in self._running:
+                        self._running[meter_id].task.cancel()
+            for meter_id, plan in incoming.items():
+                current = self._slots.get(meter_id)
+                if current is not None and current.plan == plan:
+                    continue
+                self._epoch += 1
+                self._slots[meter_id] = _Slot(plan, self._epoch, now if plan.eligible else None)
                 if meter_id in self._running:
                     self._running[meter_id].task.cancel()
-        for meter_id, plan in incoming.items():
-            current = self._slots.get(meter_id)
-            if current is not None and current.plan == plan:
-                continue
-            self._epoch += 1
-            self._slots[meter_id] = _Slot(plan, self._epoch, now if plan.eligible else None)
-            if meter_id in self._running:
-                self._running[meter_id].task.cancel()
-        self._wake.set()
+            self._wake.set()
 
     def status(self) -> dict[str, MeterStatus]:
         """Ephemeral scheduler state, not the persisted reading history."""
@@ -350,8 +364,9 @@ class Scheduler:
                 for meter_id, slot in self._slots.items()}
 
     def _current(self, meter_id: str, epoch: int) -> bool:
-        slot = self._slots.get(meter_id)
-        return bool(not self._closed and slot and slot.epoch == epoch and slot.plan.eligible)
+        with self._lease_lock:
+            slot = self._slots.get(meter_id)
+            return bool(not self._closed and slot and slot.epoch == epoch and slot.plan.eligible)
 
     def next_due_at(self) -> float | None:
         """Only report runnable due times; full capacity waits for completion."""
@@ -396,7 +411,7 @@ class Scheduler:
 
     async def _execute(self, context: AttemptContext, epoch: int, provisional: Any) -> None:
         meter_id = context.plan.meter_id
-        current = lambda: self._current(meter_id, epoch)
+        current = GuardedLease(lambda: self._current(meter_id, epoch),self._lease_lock)
         frames: list[CapturedFrame] = []
         total_bytes = 0
         evaluation = None
@@ -531,11 +546,12 @@ class Scheduler:
     async def close(self, grace_seconds: float = 5.0) -> bool:
         """Stop permanently; return False if a callback did not exit in time."""
         _seconds(grace_seconds, 0.0, 60.0, "shutdown grace")
-        self._closed = True
-        self._wake.set()
-        tasks = tuple(active.task for active in self._running.values())
-        for task in tasks:
-            task.cancel()
+        with self._lease_lock:
+            self._closed = True
+            self._wake.set()
+            tasks = tuple(active.task for active in self._running.values())
+            for task in tasks:
+                task.cancel()
         if not tasks:
             return True
         _, pending = await asyncio.wait(tasks, timeout=grace_seconds)

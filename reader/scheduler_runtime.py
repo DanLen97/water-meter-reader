@@ -12,20 +12,22 @@ import io
 import json
 import math
 import time
+import threading
+import logging
 from dataclasses import dataclass
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager, ExitStack
 from typing import Callable
 
 from PIL import Image, ImageDraw, ImageOps
 
 from .camera import CameraError, CameraPolicy, fetch_jpeg
-from .consensus import Attempt, Decision, Frame, Policy, Reason, RegionEvidence, Status, evaluate_burst
+from .consensus import Attempt, Decision, Frame, Policy, Provisional, Reason, RegionEvidence, Status, evaluate_burst
 from .dial_calibration import recognize_calibrated_dials
 from .digit_calibration import recognize_calibrated_digits
 from .images import ImageError, VerifiedJpeg, verify_jpeg
 from .reading_store import AttemptFence, DiagnosticPair, ReadingConflict, ReadingStore
 from .roller import EngineUnavailable, RollerPolicy
-from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
+from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, GuardedLease, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
 from .vision import align_observation
 from .phase_runtime import PhaseVision
 from .volume import parse_m3, MAX_VOLUME_ML
@@ -77,12 +79,36 @@ class _Observation:
     sequence: int
 
 
+class _CompositeLease:
+    """Fixed-order gate collection; optional ungated checks share held gates."""
+    def __init__(self,*leases,checks=()):
+        self.leases,self.checks=leases,checks
+
+    def __call__(self):
+        return all(check() for check in (*self.leases,*self.checks))
+
+    @contextmanager
+    def guard(self):
+        with ExitStack() as stack:
+            for lease in self.leases:
+                guard=getattr(lease,"guard",None)
+                if callable(guard):stack.enter_context(guard())
+            yield
+
+
+@dataclass(frozen=True)
+class _BoundProvisional:
+    evidence: Provisional
+    lease: Callable[[],bool]
+    digests: tuple[str,...]
+
+
 @dataclass(frozen=True)
 class _Evaluated:
     decision: Decision
     completed: ClockSample
     diagnostic: DiagnosticPair | None
-    qualification_lease: Callable[[],bool] | None = None
+    adapter_lease: Callable[[],bool] | None = None
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -190,13 +216,25 @@ class AcquisitionRuntime:
     def __init__(self,store,readings:ReadingStore,*,capture,recognize,clock:Clock|None=None,sample=system_sample,
                  image_slots:asyncio.Semaphore|None=None,vision_slots:asyncio.Semaphore|None=None,
                  limits:SchedulerLimits|None=None):
-        self.store,self.readings,self.capture_adapter,self.recognize=store,readings,capture,recognize
+        self.store,self.readings,self.capture_adapter=store,readings,capture
+        self._recognize_lock=threading.RLock()
+        self._recognize,self._recognize_epoch=recognize,0
         self.clock=clock or MonotonicClock();self.sample=sample
         self.image_slots=image_slots;self.vision_slots=vision_slots
         self.refresh_lock=asyncio.Lock()
         self.limits=limits or SchedulerLimits()
         self.scheduler=Scheduler(prepare=self.prepare,capture=self.capture,evaluate=self.evaluate,record=self.record,
                                  clock=self.clock,limits=self.limits)
+
+    @property
+    def recognize(self):
+        with self._recognize_lock:return self._recognize
+
+    @recognize.setter
+    def recognize(self,value):
+        with self._recognize_lock:
+            self._recognize=value
+            self._recognize_epoch+=1
 
     def _plan(self,config):
         overview=self.readings.overview(config["id"])
@@ -212,11 +250,18 @@ class AcquisitionRuntime:
         """Re-read persisted plans, replace the bounded scheduler registry."""
         def load():
             plans=[]
-            meters=self.store.meters()
-            if len(meters)>self.limits.max_meters:raise ValueError("Meter capacity exceeded")
-            for meter in meters:
+            # Store order is stable (oldest meter row first). Count only
+            # runnable configured meters, never the many disabled records.
+            # Legacy excess remains safely unadmitted without stopping peers.
+            for meter in self.store.meters():
                 config=self.store.get_configuration(meter["id"])
-                if config is not None:plans.append(self._plan(config))
+                if config is None or config["operation"].get("enabled") is not True:continue
+                plan=self._plan(config)
+                if not plan.eligible:continue
+                if len(plans)>=self.limits.max_meters:
+                    logging.getLogger(__name__).warning("Scheduled acquisition capacity reached; excess meters not admitted")
+                    break
+                plans.append(plan)
             return plans
         async with self.refresh_lock:
             try:
@@ -291,7 +336,10 @@ class AcquisitionRuntime:
     async def evaluate(self,context,frames,provisional):
         prepared=self._prepared(context);fence=prepared.fence;config=prepared.config
         observations=tuple(f.payload for f in frames)
-        adapter=self.recognize
+        with self._recognize_lock:
+            adapter,adapter_epoch=self._recognize,self._recognize_epoch
+        runtime_lease=GuardedLease(lambda:self._recognize is adapter and self._recognize_epoch==adapter_epoch,
+                                   self._recognize_lock)
         phase_mode=isinstance(adapter,PhaseVision)
         def process():
             self._check(prepared,read_source=False)
@@ -322,31 +370,42 @@ class AcquisitionRuntime:
             async with self.image_slots if self.image_slots is not None else nullcontext():
                 converted,diagnostic=await _blocking(process)
         completed=self.sample()
-        qualification_lease=None
-        if len({o.image.digest for o in observations})!=len(observations):
-            # Identical bytes might be a camera cache. Do not count as separate
-            # evidence in one burst even when distinct GET requests succeeded.
+        commit_lease=None
+        digests=tuple(o.image.digest for o in observations)
+        previous=provisional if isinstance(provisional,_BoundProvisional) else None
+        prior=previous.evidence if previous is not None and previous.lease() else None
+        if len(set(digests))!=len(digests) or (previous is not None and set(previous.digests).intersection(digests)):
+            # New persistent capture IDs cannot make previously observed bytes
+            # independent corroboration, even after qualification changes.
             decision=Decision(Status.REJECTED,Reason.REPLAY,fence.snapshot.watermark)
         else:
             clock_ok=_clock_continuous((prepared.started,*(o.sample for o in observations),completed))
             if phase_mode:
                 resolution=adapter.resolve(fence,converted,prepared.policy,
                     started_at_ms=prepared.started.utc_ms,completed_at_ms=completed.utc_ms,
-                    clock_verified=clock_ok,provisional=provisional)
+                    clock_verified=clock_ok,provisional=prior)
                 decision=resolution.decision
                 if decision.status in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):
-                    adapter_lease=adapter.qualification_lease(fence,converted)
-                    # This closure contains just a small revocation/identity
-                    # fence, never captured images or observed frame buffers.
-                    qualification_lease=lambda: self.recognize is adapter and adapter_lease()
+                    phase_lease=adapter.qualification_lease(fence,converted)
+                    commit_lease=_CompositeLease(runtime_lease,phase_lease)
             else:
                 attempt=Attempt(converted,prepared.started.utc_ms,completed.utc_ms,clock_ok)
-                decision=evaluate_burst(fence.snapshot,fence.layout,attempt,prepared.policy,provisional)
-        result=_Evaluated(decision,completed,diagnostic if decision.status!=Status.ACCEPTED else None,qualification_lease)
+                decision=evaluate_burst(fence.snapshot,fence.layout,attempt,prepared.policy,prior)
+                if decision.status in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):
+                    commit_lease=runtime_lease
+            # A prior result used to corroborate must remain qualified through
+            # commit as well. A new provisional replaces old evidence instead
+            # of growing an unbounded chain of prior leases. Current guards
+            # already hold the same runtime/phase locks if prior is still valid.
+            if decision.status==Status.ACCEPTED and prior is not None and commit_lease is not None:
+                commit_lease=_CompositeLease(commit_lease,checks=(previous.lease,))
+        result=_Evaluated(decision,completed,diagnostic if decision.status!=Status.ACCEPTED else None,commit_lease)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
-        if decision.status==Status.CORROBORATION_REQUIRED:return Evaluation("provisional",decision.reason.value,result,decision.provisional)
+        if decision.status==Status.CORROBORATION_REQUIRED:
+            if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
+            bound=_BoundProvisional(decision.provisional,commit_lease,digests)
+            return Evaluation("provisional",decision.reason.value,result,bound)
         return Evaluation("rejected",decision.reason.value,result,retryable=True)
-
     async def record(self,outcome:AttemptOutcome,lease_check):
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
@@ -354,9 +413,11 @@ class AcquisitionRuntime:
         effective_lease=lease_check
         if isinstance(evaluation,_Evaluated):
             completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None
-            if evaluation.qualification_lease is not None:
-                phase_lease=evaluation.qualification_lease
-                effective_lease=lambda: lease_check() and phase_lease()
+            if evaluation.adapter_lease is not None:
+                # Lock order is scheduler lifetime -> runtime adapter -> phase
+                # qualification. ReadingStore holds these only for final SQLite
+                # lease check and commit; no optical/network work under them.
+                effective_lease=_CompositeLease(lease_check,evaluation.adapter_lease)
         else:
             completed=self.sample();decision=None;diagnostic=None;failed=outcome.reason
             if outcome.frames:
