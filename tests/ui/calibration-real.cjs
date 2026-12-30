@@ -160,8 +160,13 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     await field(page,"Meter name",meterName);
     await next(page,"2 Reference");
     await chooseImage(page,image);
+    const preview=page.getByRole("img",{name:"Reference image",exact:true});
+    await preview.waitFor();
+    assert.equal(await preview.getAttribute("viewBox"),"0 0 480 640");
     await action(page,"Rotate 90 degrees clockwise").click();
+    assert.equal(await preview.getAttribute("viewBox"),"0 0 640 480");
     await action(page,"Rotate 90 degrees counterclockwise").click();
+    assert.equal(await preview.getAttribute("viewBox"),"0 0 480 640");
     await next(page,"3 Roller digits");
     await blockedNext(page,"3 Roller digits");
     await action(page,"Add digit").click();
@@ -258,6 +263,8 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     await page.getByRole("tab",{name:"Configuration"}).click();
     await action(page,"2 Reference").click();
     await activeStep(page,"2 Reference");
+    await preview.waitFor();
+    assert.equal(await preview.getAttribute("viewBox"),"0 0 640 480");
     const restored=await get(configPath(meter.id));
     assert.deepEqual(restored.orientation,config.orientation);
     assert.deepEqual(restored.digits,config.digits);
@@ -266,12 +273,30 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     assert.equal(restored.calibration_status,"needs_confirmation");
     await verifyRaw();
     await action(page,"3 Roller digits").click();
-    await page.getByRole("button",{name:/^Digit 1/}).click();
+    await page.locator(".region-list").getByRole("button",{name:"Digit 1",exact:true}).click();
     assert.equal(Number(await page.getByLabel("X (%)",{exact:true}).inputValue()),65);
     assert.equal(Number(await page.getByLabel("Y (%)",{exact:true}).inputValue()),10);
-    // Move and resize by precise controls, save this step only, and keep the baseline untouched.
+    // Exercise both real pointer hit targets on the rotated image, then use
+    // exact fields for the literal stored geometry (mouse pixels are discrete).
+    const moving=page.locator('.calibration-canvas [data-gesture="move"][aria-label="Digit 1"]');
+    await moving.scrollIntoViewIfNeeded();
+    let box=await moving.boundingBox();assert(box&&box.width>15);
+    await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+    await page.mouse.down();
+    await page.mouse.move(box.x+box.width/2-8,box.y+box.height/2,{steps:4});
+    await page.mouse.up();
+    assert(Number(await page.getByLabel("X (%)",{exact:true}).inputValue())<65);
+    const resize=page.locator('.calibration-canvas [data-gesture="resize"]');
+    await resize.scrollIntoViewIfNeeded();box=await resize.boundingBox();assert(box);
+    await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
+    await page.mouse.down();
+    await page.mouse.move(box.x+box.width/2-8,box.y+box.height/2,{steps:4});
+    await page.mouse.up();
+    assert(Number(await page.getByLabel("Width (%)",{exact:true}).inputValue())<20);
     await field(page,"X (%)",64);
+    await field(page,"Y (%)",10);
     await field(page,"Width (%)",19);
+    await field(page,"Height (%)",15);
     await action(page,"Save").click();
     await activeStep(page,"3 Roller digits");
     await page.waitForFunction(async id=>(await(await fetch("/api/v1/meters/"+id+"/configuration")).json()).digits[0].rect.x===640000,meter.id);
@@ -280,7 +305,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     assert.equal(config.operation.baseline_m3,baseline);
     assert.equal(config.calibration_status,"needs_confirmation");
     await action(page,"4 Analog dials").click();
-    await page.getByRole("button",{name:/^Dial 1/}).click();
+    await page.locator(".region-list").getByRole("button",{name:"Dial 1",exact:true}).click();
     await field(page,"Direction","ccw");
     await action(page,"Save").click();
     await activeStep(page,"4 Analog dials");
@@ -311,7 +336,21 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     await page.getByRole("tab",{name:"Configuration"}).click();
     await action(page,"2 Reference").click();
     assert.equal(Number(await page.getByLabel("Fine angle (°)",{exact:true}).inputValue()),17);
+    await preview.waitFor();
+    assert.equal(await preview.getAttribute("viewBox"),"0 0 753 647");
     assert.deepEqual((await get(configPath(meter.id))).orientation,config.orientation);
+    await verifyRaw();
+    // The source step is also independently saveable, without assigning a
+    // real camera or forcing navigation. Only rename this synthetic meter.
+    await action(page,"1 Image source").click();
+    await field(page,"Meter name",meterName+" renamed");
+    await action(page,"Save assignment").click();
+    await activeStep(page,"1 Image source");
+    await page.getByRole("heading",{name:meterName+" renamed",exact:true}).waitFor();
+    const renamed=await get(configPath(meter.id));
+    assert.equal(renamed.name,meterName+" renamed");
+    assert.equal(renamed.source_id,null);
+    assert.equal(renamed.operation.baseline_m3,baseline);
     await verifyRaw();
     await overflow();
   });
