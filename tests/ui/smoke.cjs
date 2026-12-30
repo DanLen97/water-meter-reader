@@ -27,7 +27,7 @@ async function fixture(options={}) {
   const syncMeter=c=>meterRecords.set(c.id,{id:c.id,name:c.name,source_id:c.source_id,baseline_m3:c.operation.baseline_m3,mode:"demo"});
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
-  const calls = []; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const calls = [],proposalCalls=[];let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
@@ -49,6 +49,21 @@ async function fixture(options={}) {
       const record={...previous,...(body.name!==undefined?{name:body.name}:{}),...(body.url!==undefined?{url:body.url}:{}),...("username" in body?{has_credentials:typeof body.username==="string"}:{}),revision:previous.revision+1};sourceRecords.set(id,record);return reply(200,record);
     }
     if (url.pathname.startsWith("/api/v1/sources/") && req.method === "GET"){const r=sourceRecords.get(url.pathname.split('/').at(-1));return r?reply(200,r):reply(404,{detail:"not found"});}
+    if(req.method==="POST"&&(url.pathname==="/api/v1/proposals"||/^\/api\/v1\/meters\/[^/]+\/proposals$/.test(url.pathname))){
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const id=url.pathname==="/api/v1/proposals"?null:url.pathname.split("/")[4],config=id?configFor(id):null;
+      const bytes=id?references.get(id):Buffer.from(body.reference_jpeg_base64,"base64"),digest=createHash("sha256").update(bytes).digest("hex");
+      proposalCalls.push({path:url.pathname,body});
+      if(config&&(body.expected_revision!==config.revision||body.reference_digest!==digest))return reply(409,{code:"configuration_conflict"});
+      const mode=proposalMode,mismatch=proposalMismatch;proposalMismatch=false;if(proposalDelay){const wait=proposalDelay;proposalDelay=0;await new Promise(resolve=>setTimeout(resolve,wait));}
+      if(proposalError){const status=proposalError;proposalError=0;return reply(status,{code:"proposal_busy"});}
+      const regions=mode==="manual"?[]:[
+        {kind:"digit",rect:{x:100000,y:150000,width:400000,height:400000},center:null,structure_score:8000,confirmed:false},
+        {kind:"dial",rect:{x:550000,y:100000,width:450000,height:800000},center:{x:775000,y:500000},structure_score:7000,confirmed:false}
+      ];
+      return reply(200,{reference:{raw_digest:digest,upright_digest:digest,orientation:mismatch?{quarter_turns:(body.orientation.quarter_turns+1)%4,fine_millidegrees:body.orientation.fine_millidegrees}:body.orientation,revision:config?.revision??null,geometry_revision:config?.geometry_revision??null},
+        regions,status:mode,reasons:mode==="manual"?["too_small"]:["layout_not_verified"]});
+    }
     if(url.pathname==="/api/v1/meters/setup"&&req.method==="POST"){
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));
       calls.push({method:req.method,body});
@@ -116,7 +131,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,proposalCalls,setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -655,4 +670,144 @@ test("replacing a reference keeps the historical manual value but visibly invali
     assert.equal(await page.getByText("Stored baseline confirmed.",{exact:true}).count(),0);
     assert.equal(calls.length,2);
   });
+});
+
+test("first local image automatically proposes tentative regions, adopting one changes only its draft and requires explicit significance",async()=>{
+  await withPage(320,"en-US",async({page,calls,proposalCalls})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Synthetic proposals");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByText("2 tentative suggestions. Review every region.",{exact:true}).waitFor();
+    assert.equal(proposalCalls.length,1);assert.equal(proposalCalls[0].path,"/api/v1/proposals");
+    assert.equal(proposalCalls[0].body.reference_jpeg_base64,testJpeg.toString("base64"));
+    assert.deepEqual(proposalCalls[0].body.orientation,{quarter_turns:0,fine_millidegrees:0});
+    assert.equal(calls.length,0);
+    assert.equal(await page.locator("svg [data-proposal-kind]").count(),2);
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    assert.equal(await page.locator("svg .roi-box").count(),0);
+    await page.getByRole("button",{name:"Add digit suggestion 1",exact:true}).click();
+    assert.equal(await page.locator("svg .roi-box").count(),1);
+    assert.equal(await page.getByLabel("Decimal exponent").inputValue(),"");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByText("Invalid calibration. Check regions, order and values.",{exact:true}).waitFor();
+    await page.getByLabel("Decimal exponent").fill("0");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Add dial suggestion 1",exact:true}).click();
+    assert.equal(await page.getByLabel("Direction").inputValue(),"");
+    assert.equal(await page.getByLabel("Decimal exponent").inputValue(),"");
+    assert.equal(calls.length,0);
+  },{proposals:true});
+});
+test("late proposal from an old orientation is discarded and explicit retry uses the current orientation",async()=>{
+  await withPage(320,"en-US",async({page,calls,proposalCalls,setProposalDelay})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Rotated proposal fixture");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    setProposalDelay(800);
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByText("Analyzing image locally…",{exact:true}).waitFor();
+    await page.getByLabel("Rotate 90 degrees clockwise").click();
+    assert.equal(await page.getByRole("img",{name:"Reference image"}).getAttribute("viewBox"),"0 0 3 4");
+    await page.waitForTimeout(1000);
+    assert.equal(proposalCalls.length,1);assert.equal(await page.locator("svg [data-proposal-kind]").count(),0);
+    await page.getByRole("button",{name:"Suggest regions",exact:true}).click();
+    await page.getByText("2 tentative suggestions. Review every region.",{exact:true}).waitFor();
+    assert.equal(proposalCalls.length,2);
+    assert.deepEqual(proposalCalls[1].body.orientation,{quarter_turns:1,fine_millidegrees:0});
+    assert.equal(await page.locator("svg [data-proposal-kind]").count(),2);
+    assert.equal(calls.length,0);
+  },{proposals:true});
+});
+
+test("stored reference suggestions use revision and digest, never replace confirmed geometry or persist on adoption",async()=>{
+  await withPage(1200,"en-US",async({page,calls,proposalCalls,setProposalMode})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Confirmed proposal fixture");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await completeWizardGeometry(page);
+    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
+    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("heading",{name:"Confirmed proposal fixture",exact:true}).waitFor();
+    const original=calls[0].body.digits[0];
+    setProposalMode("provisional");
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByRole("button",{name:"Suggest regions",exact:true}).click();
+    await page.getByText("2 tentative suggestions. Review every region.",{exact:true}).waitFor();
+    assert.equal(proposalCalls.at(-1).path,"/api/v1/meters/22222222-2222-4222-8222-222222222222/proposals");
+    assert.deepEqual(proposalCalls.at(-1).body,{expected_revision:1,reference_digest:createHash("sha256").update(testJpeg).digest("hex"),orientation:{quarter_turns:0,fine_millidegrees:0}});
+    await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    assert.equal(await page.locator("svg .roi-box").count(),1);
+    assert.equal(await page.locator("svg .roi-box").getAttribute("data-region-id"),original.id);
+    await page.getByRole("button",{name:"Add digit suggestion 1",exact:true}).click();
+    assert.equal(await page.locator("svg .roi-box").count(),2);
+    assert.equal(await page.getByLabel("Decimal exponent").inputValue(),"");
+    await page.getByRole("button",{name:"Remove region",exact:true}).click();
+    assert.equal(await page.locator("svg .roi-box").count(),1);
+    assert.equal(await page.locator("svg .roi-box").getAttribute("data-region-id"),original.id);
+    assert.equal(calls.length,1);
+    await page.reload();await page.getByLabel("Select water meter").count().then(async n=>{if(n&&await page.getByLabel("Select water meter").isVisible())await page.getByLabel("Select water meter").selectOption("22222222-2222-4222-8222-222222222222");else await page.getByRole("button",{name:/Confirmed proposal fixture/}).click();});
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
+    assert.equal(await page.locator("svg .roi-box").count(),1);
+    assert.equal(calls.length,1);
+  });
+});
+
+test("manual fallback remains usable after empty and busy proposal responses without shifting status controls",async()=>{
+  await withPage(320,"de-DE",async({page,calls,setProposalError})=>{
+    await page.getByRole("button",{name:"Neuer Zähler",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Zählername").fill("Manuell");
+    await page.getByRole("button",{name:"Weiter",exact:true}).click();
+    await page.getByLabel("JPEG-Referenz hochladen").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByText("Keine verlässlichen Vorschläge. Bereiche manuell hinzufügen.",{exact:true}).waitFor();
+    const next=page.getByRole("button",{name:"Weiter",exact:true});
+    await next.scrollIntoViewIfNeeded();
+    const before=await next.boundingBox();
+    setProposalError(429);await page.getByRole("button",{name:"Vorschläge",exact:true}).click();
+    await page.getByText("Bildanalyse ausgelastet. Erneut versuchen oder manuell markieren.",{exact:true}).waitFor();
+    await next.scrollIntoViewIfNeeded();
+    assert.deepEqual(await next.boundingBox(),before);
+    await next.click();
+    await page.getByRole("button",{name:"Ziffer hinzufügen",exact:true}).click();
+    assert.equal(await page.locator("svg .roi-box").count(),1);
+    assert.equal(calls.length,0);
+  });
+});
+
+
+
+test("late proposals for replaced raw image and malformed orientation metadata cannot paint the current draft",async()=>{
+  await withPage(320,"en-US",async({page,calls,proposalCalls,setProposalMode,setProposalDelay,setProposalMismatch})=>{
+    await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
+    await page.getByLabel("Meter name").fill("Replaced proposal fixture");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    setProposalDelay(850);
+    const file=page.getByLabel("Upload JPEG reference");
+    await file.setInputFiles({name:"old.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    await page.getByText("Analyzing image locally…",{exact:true}).waitFor();
+    await page.waitForTimeout(100);
+    const raw=await page.evaluate(()=>{const c=document.createElement("canvas");c.width=4;c.height=3;const ctx=c.getContext("2d");ctx.fillStyle="#854270";ctx.fillRect(0,0,4,3);return c.toDataURL("image/jpeg").split(",")[1];});
+    setProposalMode("manual");
+    await file.setInputFiles({name:"new.jpg",mimeType:"image/jpeg",buffer:Buffer.from(raw,"base64")});
+    await page.getByText("No reliable suggestions. Add regions manually.",{exact:true}).waitFor();
+    await page.waitForTimeout(900);
+    assert.equal(proposalCalls.length,2);
+    assert.equal(proposalCalls[1].body.reference_jpeg_base64,raw);
+    assert.equal(await page.locator("svg [data-proposal-kind]").count(),0);
+    setProposalMode("provisional");setProposalMismatch();
+    await page.getByRole("button",{name:"Suggest regions",exact:true}).click();
+    await page.getByText("Unable to generate suggestions. Add regions manually.",{exact:true}).waitFor();
+    assert.equal(await page.locator("svg [data-proposal-kind]").count(),0);
+    assert.equal(calls.length,0);
+  },{proposals:true});
 });
