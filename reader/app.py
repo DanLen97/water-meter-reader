@@ -23,8 +23,7 @@ from .vision import build_proposal
 from .recognition_diagnostic import build_recognition_diagnostic
 from .roller import DigitEngine
 from .tesseract_roller import TesseractDigitEngine
-from .wheel_phase import WheelPhaseEngine
-from .onnx_wheel_phase import OnnxWheelPhaseEngine
+from .wheel_phase import WheelPhaseEngine, UnavailableWheelPhaseEngine
 from .configuration import ConfigurationConflict
 from .scheduler_runtime import AcquisitionRuntime, LocalVision, system_sample
 
@@ -160,8 +159,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     proposal_slots = asyncio.Semaphore(1)
     recognition_engine = digit_engine if digit_engine is not None else TesseractDigitEngine(
         Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata"))
-    wheel_engine = phase_engine if phase_engine is not None else OnnxWheelPhaseEngine(
-        Path("/opt/wmr-models/wheels-v2.onnx"))
+    wheel_engine = phase_engine if phase_engine is not None else UnavailableWheelPhaseEngine()
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
