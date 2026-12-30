@@ -104,3 +104,12 @@ test("orientation change cannot silently clip a region placed in the previous ro
   const to=orientationFrame(dimensions,{quarter_turns:0,fine_millidegrees:0});
   assert.throws(()=>reprojectGeometry({digits:[{id:"bad",rect:{x:0,y:0,width:50000,height:50000},exponent:0}],dials:[]},from,to),RangeError);
 });
+
+import {regionInsideSource} from "../web/calibration-geometry.mjs";
+test("final confirmation rejects an ROI in blank rotation padding while accepting actual source pixels",()=>{
+  const frame=orientationFrame({width:801,height:499},{quarter_turns:0,fine_millidegrees:45000});
+  assert.equal(regionInsideSource({rect:{x:0,y:0,width:100000,height:100000}},frame),false);
+  assert.equal(regionInsideSource({rect:{x:450000,y:450000,width:100000,height:100000}},frame),true);
+  const quarter=orientationFrame({width:801,height:499},{quarter_turns:1,fine_millidegrees:0});
+  assert.equal(regionInsideSource({rect:{x:0,y:0,width:1000000,height:1000000}},quarter),true);
+});

@@ -16,7 +16,7 @@ export function orientationFrame(dimensions, orientation) {
   const ty = height/2 - s*w/2 - c*h/2;
   const matrix = [c,s,-s || 0,c,tx,ty];
   return {
-    width,height,matrix,
+    width,height,rawWidth:w,rawHeight:h,matrix,
     rawToCanvas:({x,y})=>({x:c*x-s*y+tx,y:s*x+c*y+ty}),
     canvasToRaw:({x,y})=>({x:c*(x-tx)+s*(y-ty),y:-s*(x-tx)+c*(y-ty)})
   };
@@ -139,4 +139,16 @@ export function dialAngle(dial,pointer,frame) {
   if(!Number.isFinite(p.x)||!Number.isFinite(p.y)||(p.x===c.x&&p.y===c.y))return null;
   const delta=(Math.atan2(p.y-c.y,p.x-c.x)-Math.atan2(z.y-c.y,z.x-c.x))*180/Math.PI;
   return ((dial.direction==="ccw"?-delta:delta)%360+360)%360;
+}
+
+// Final-calibration footprint test, in the same raw pixel-edge convention
+// as the backend. The expanded canvas can contain blank corner triangles.
+export function regionInsideSource(region,frame){
+  const tolerance=2*Math.max(frame.width,frame.height)/coordinateUnit+1e-8;
+  const points=[...rectCorners(region.rect),...(region.center?[region.center,region.zero]:[])];
+  return points.every(point=>{
+    if(!point||!Number.isFinite(point.x)||!Number.isFinite(point.y))return false;
+    const raw=frame.canvasToRaw(canvasPoint(frame,point));
+    return raw.x>=-tolerance&&raw.y>=-tolerance&&raw.x<=frame.rawWidth+tolerance&&raw.y<=frame.rawHeight+tolerance;
+  });
 }
