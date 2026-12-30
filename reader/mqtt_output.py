@@ -221,13 +221,12 @@ class MqttReconciler:
                     ids.add(meter.meter_id)
                     if any(type(v) is not bool for v in (meter.included,meter.calibrated,meter.demo,meter.publication_allowed)):
                         raise ValueError("Invalid inclusion flags")
-                    if not meter.included or meter.demo:
+                    if not meter.included:
                         continue
-                    if not meter.publication_allowed:
-                        blocked.append(meter.meter_id)
+                    if meter.demo or not meter.calibrated or not meter.publication_allowed:
+                        if not meter.demo and not meter.publication_allowed:
+                            blocked.append(meter.meter_id)
                         protected.update(self._topic(meter.meter_id,k,c) for k in KINDS for c in (False,True))
-                        continue
-                    if not meter.calibrated:
                         continue
                     if (not isinstance(meter.name,str) or not 1<=len(meter.name)<=160 or
                         meter.status not in _STATUSES or meter.quality not in _QUALITIES or

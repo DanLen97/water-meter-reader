@@ -192,3 +192,24 @@ HA, private credentials, camera or physical reliability claim.
 ### Mounted application checks
 
 The application mounts this route and owns a separate stock MqttRuntime task next to acquisition. Startup initializes private settings after Store; shutdown stops and drains MQTT independently. Tests cover actual create_app default off, explicit global opt-in and credentials redaction, restart, blocked stock qualification without connection, and disable. Windows exact package suite: 54 MQTT tests (one TLS certificate test skipped because openssl unavailable; same TLS test passed on Linux). No real broker or HA verification.
+
+### Send-start ordering and publication capacity
+
+The worker reserves its owned-topic journal before attempting a send. Immediately
+before Paho sends a retained packet, the current private settings, inclusion,
+configuration revision and durable accepted event are re-read inside a short
+SQLite `BEGIN IMMEDIATE` transaction against the same database used by settings,
+configuration and reading commits. This orders send-start against committed
+revocation or newer observations without a separate lock hierarchy. Only the
+nonblocking Paho publish invocation is inside that gate; connection establishment,
+network/ACK waits and journal ACK recording are outside. An unexpected queued
+remainder aborts the connection rather than letting an old packet drain later.
+A packet already submitted before a mutation commits cannot be recalled; a lost
+ACK remains uncertain until fresh reconciliation. No broker receives a new value
+while the stock qualification policy remains unselected/unqualified.
+
+Only currently eligible accepted-output meters consume the 256-meter publish
+capacity. Other included records, including unlinked sources and paused or
+uncalibrated meters, preserve any owned retained topics without publishing new
+state. The cleanup path remains available even when more disabled/demo meters
+exist; explicit exclusion, deletion or global disable can authorize cleanup.

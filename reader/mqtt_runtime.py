@@ -9,6 +9,7 @@ still works with explicit disable/exclusion authorization.
 from __future__ import annotations
 
 import asyncio
+from contextlib import contextmanager, nullcontext
 from datetime import datetime,timedelta,timezone
 from threading import Event,Lock
 import time
@@ -34,21 +35,25 @@ class _Superseded(Exception):
     pass
 
 def publication_snapshot(settings_store:MqttSettingsStore,
-                         qualified:Callable[[dict],bool]=_not_qualified) -> tuple[PrivateMqttSnapshot,OutputSnapshot]:
+                         qualified:Callable[[dict],bool]=_not_qualified, *, connection=None) -> tuple[PrivateMqttSnapshot,OutputSnapshot]:
     """Consistent read transaction over private settings/config/accepted rows.
 
     Current #8 acquisition identity is checked by its own exact read-only
     context helper. No history, baseline or diagnostic can be a measurement.
     """
-    with settings_store.connect() as db:
-        db.execute("BEGIN")
+    with (settings_store.connect() if connection is None else nullcontext(connection)) as db:
+        if connection is None:
+            db.execute("BEGIN")
         private=settings_store.private_snapshot(db)
         settings=private.settings
         meters=[]
         if settings.enabled and private.broker_key is not None:
-            rows=db.execute("SELECT * FROM meters ORDER BY id LIMIT ?",(_MAX_METERS+1,)).fetchall()
-            if len(rows)>_MAX_METERS:
-                raise ValueError("MQTT meter capacity exceeded")
+            # Only included records are relevant; all included records retain
+            # protection of previously owned topics even if no longer eligible.
+            # Disabled/demo/unqualified meters do not consume publication capacity.
+            rows=db.execute("""SELECT m.* FROM meters m JOIN meter_configuration c ON c.meter_id=m.id
+                               WHERE json_extract(c.document, '$.operation.ha_included')=1 ORDER BY m.id""")
+            eligible_count=0
             for meter in rows:
                 meter_id=meter["id"]
                 state=load_state(db,meter_id);reference=reference_meta(db,meter_id)
@@ -90,6 +95,11 @@ def publication_snapshot(settings_store:MqttSettingsStore,
                         # Invalid current policy/evidence abstains. Never use
                         # a stale accepted event or prior manual baseline.
                         allowed=False;event=None
+                if allowed:
+                    if eligible_count>=_MAX_METERS:
+                        allowed=False;event=None
+                    else:
+                        eligible_count+=1
                 meters.append(MeterOutput(meter_id,config["name"],included,calibrated,demo,
                     event,status,quality,errors,publication_allowed=allowed,
                     configuration_revision=config["revision"],source_revision=config["source_revision"],
@@ -149,6 +159,18 @@ class MqttRuntime:
                     if current!=private:
                         raise _Superseded
                     return value
+                @contextmanager
+                def send_gate(expected):
+                    # All settings, configuration and accepted-reading commits
+                    # use this same database writer lock. Revalidate on the very
+                    # same transaction, then start the bounded nonblocking send.
+                    # No journal writes, connect, network wait or ACK wait here.
+                    with self.settings.connect() as db:
+                        db.execute("BEGIN IMMEDIATE")
+                        current,value=publication_snapshot(self.settings,self.qualified,connection=db)
+                        if self._stop.is_set() or current!=private or value!=expected:
+                            raise _Superseded
+                        yield True
                 broker_revision=(private.broker_key,private.revision)
                 if self._broker_revision!=broker_revision:
                     self._broker_revision=broker_revision
@@ -161,7 +183,7 @@ class MqttRuntime:
                     journal.invalidate_acknowledgements(private.installation_id,private.broker_key)
                     self._refreshing=True
                 result=reconcile_local(private.settings,reconciler,load,policy=self.settings.policy,
-                                       timeout=self.timeout,budget=self.budget)
+                                       timeout=self.timeout,budget=self.budget,send_gate=send_gate)
                 if result.status in ("ready","blocked","disabled"):
                     if self._refreshing:
                         self._last_refresh=time.monotonic()

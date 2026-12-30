@@ -321,3 +321,19 @@ class TestTransportProtocol(unittest.TestCase):
             finally:
                 server.shutdown();server.server_close();worker.join(timeout=1)
             self.assertEqual(server.errors,[])
+
+    def test_nonblocking_publish_remainder_aborts_without_draining(self):
+        from unittest.mock import patch
+        with fixture() as server:
+            with PahoTransport(config(server),"test-installation",lambda:True,policy=POLICY,timeout=.3,budget=2) as transport:
+                self.assertTrue(transport.connect(),transport.failure)
+                client=transport._client
+                # The first nonblocking socket write makes no progress. The
+                # library has queued the PUBLISH but must never flush it later.
+                with patch.object(client,"_sock_send",side_effect=BlockingIOError) as send:
+                    self.assertFalse(transport.publish(TOPIC,"12.0",qos=1,retain=True))
+                    self.assertEqual(send.call_count,1)
+                    self.assertEqual(transport.failure,"delivery_uncertain")
+                self.assertFalse(transport.publish(TOPIC,"13.0",qos=1,retain=True))
+            self.assertEqual(server.messages,[])
+            self.assertEqual(server.retained,{})

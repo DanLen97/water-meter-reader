@@ -200,3 +200,117 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(server.messages[count:],[])
             self.assertEqual(server.connections,connections)
             self.assertEqual(server.retained,previous)
+
+    def test_revocation_after_transport_check_before_send_never_publishes(self):
+        from unittest.mock import patch
+        from reader.mqtt_transport import PahoTransport
+        original=PahoTransport.publish
+        for change in ("global", "exclude", "new_event"):
+            with self.subTest(change=change), fixture() as server:
+                self.enable(server)
+                if self.readings.last_accepted(METER) is None:self.accepted()
+                runtime=MqttRuntime(self.settings,qualified=lambda config:True)
+                def intercept(transport,*args,**kwargs):
+                    checked=transport._allowed
+                    def revoke():
+                        ok=checked()
+                        transport._allowed=checked
+                        if ok:
+                            if change=="global":
+                                self.settings.patch(self.settings.private_snapshot().revision,{"enabled":False})
+                            elif change=="exclude":
+                                config=self.store.get_configuration(METER)
+                                self.store.patch_configuration(METER,config["revision"],"operation",
+                                   {"operation":{**OPERATION,"max_rate_m3_per_hour":"360","enabled":True,"ha_included":False},"confirm_baseline":False},None)
+                            else:self.accepted(2_500_000)
+                        return ok
+                    transport._allowed=revoke
+                    return original(transport,*args,**kwargs)
+                # Re-enable inclusion in this synthetic meter for subsequent subtests.
+                config=self.store.get_configuration(METER)
+                if not config["operation"]["ha_included"]:
+                    self.store.patch_configuration(METER,config["revision"],"operation",
+                         {"operation":{**OPERATION,"max_rate_m3_per_hour":"360","enabled":True,"ha_included":True},"confirm_baseline":False},None)
+                    self.accepted(2_400_000)
+                with patch.object(PahoTransport,"publish",intercept):
+                    result=runtime.tick()
+                self.assertEqual(result.status,"superseded")
+                self.assertEqual(server.messages,[])
+
+    def test_commit_waits_for_nonblocking_send_start_but_not_ack(self):
+        from threading import Event,Thread
+        from unittest.mock import patch
+        from paho.mqtt.client import Client
+        for change in ("new_event", "global"):
+            with self.subTest(change=change), fixture() as server:
+                self.enable(server)
+                if self.readings.last_accepted(METER) is None:self.accepted()
+                runtime=MqttRuntime(self.settings,qualified=lambda config:True)
+                entered=Event();committed=Event();errors=[];writers=[]
+                orig=Client.publish
+                def change_state():
+                    entered.set()
+                    try:
+                        if change=="global":self.settings.patch(self.settings.private_snapshot().revision,{"enabled":False})
+                        else:self.accepted(2_500_000)
+                    except Exception as exc:errors.append(exc)
+                    finally:committed.set()
+                def overlap(client,*args,**kwargs):
+                    if not writers:
+                        writer=Thread(target=change_state);writers.append(writer);writer.start()
+                        self.assertTrue(entered.wait(1))
+                        self.assertFalse(committed.wait(.15),"mutation committed while send gate owned writer lock")
+                    return orig(client,*args,**kwargs)
+                def before_ack(*_args):
+                    server.after_publish=None
+                    # Waiting for the mutation here would deadlock if the worker
+                    # held its DB writer gate while waiting for the PUBACK.
+                    if not committed.wait(2):errors.append("commit blocked by ACK wait")
+                server.after_publish=before_ack
+                with patch.object(Client,"publish",overlap):
+                    result=runtime.tick()
+                for writer in writers:writer.join(3)
+                self.assertEqual(errors,[])
+                self.assertTrue(committed.is_set())
+                self.assertIn(result.status,("superseded","delivery_uncertain"))
+                self.assertEqual(len(server.messages),1)
+                self.assertTrue(server.messages[0][0].endswith("/config"))
+                runtime.tick()
+                if change=="global":self.assertEqual(server.retained,{})
+                else:
+                    self.assertEqual([payload for topic,payload in server.messages if topic.endswith("/water")], ["2.500000"])
+
+    def test_disabled_demo_population_does_not_consume_publish_capacity_or_cleanup(self):
+        from reader.configuration import default_state,insert_state
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            for i in range(260):
+                meter_id=f"synthetic-demo-{i:03d}"
+                db.execute("INSERT INTO meters (id,name,baseline_ml,source_id) VALUES (?,?,NULL,NULL)",(meter_id,"Demo"))
+                state=default_state()
+                if i%2==0:state["operation"]["ha_included"]=True
+                insert_state(db,meter_id,state)
+        with fixture() as server:
+            self.enable(server);self.accepted()
+            runtime=MqttRuntime(self.settings,qualified=lambda config:True)
+            result=runtime.tick()
+            self.assertEqual(result.status,"ready",result)
+            self.assertEqual(len(server.retained),10)
+            self.settings.patch(self.settings.private_snapshot().revision,{"enabled":False})
+            self.assertEqual(runtime.tick().cleanup_pending,0)
+            self.assertEqual(server.retained,{})
+
+    def test_source_unlink_keeps_owned_topics_until_explicit_disable(self):
+        with fixture() as server:
+            self.enable(server);self.accepted()
+            runtime=MqttRuntime(self.settings,qualified=lambda config:True)
+            self.assertEqual(runtime.tick().status,"ready")
+            previous=dict(server.retained);count=len(server.messages)
+            self.store.update(METER,{"source_id":None})
+            self.assertTrue(self.store.get_configuration(METER)["operation"]["ha_included"])
+            runtime.tick()
+            self.assertEqual(server.messages[count:],[])
+            self.assertEqual(server.retained,previous)
+            self.settings.patch(self.settings.private_snapshot().revision,{"enabled":False})
+            self.assertEqual(runtime.tick().cleanup_pending,0)
+            self.assertEqual(server.retained,{})

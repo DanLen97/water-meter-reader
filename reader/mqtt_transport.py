@@ -6,6 +6,7 @@ No actual client or credential is shared with the HTTP/browser interface.
 """
 from __future__ import annotations
 
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from hashlib import sha256
 import ipaddress
@@ -140,7 +141,7 @@ class PahoTransport:
 
     def __init__(self,settings: BrokerSettings,installation_id: str,authorized: Callable[[],bool],*,
                  cleanup: bool=False,policy: BrokerPolicy=BrokerPolicy(),timeout: float=3,
-                 budget: float=15):
+                 budget: float=15,send_gate=None):
         if not _ID.fullmatch(installation_id) or not 0<timeout<=10 or not timeout<=budget<=60:
             raise ValueError("Invalid bounded MQTT transport configuration")
         valid=apply_broker_settings(BrokerSettings(),{"enabled":settings.enabled,"url":settings.url,
@@ -151,6 +152,7 @@ class PahoTransport:
         self.broker_key=self.endpoint.key
         self._settings=valid
         self._authorized=authorized
+        self._send_gate=send_gate if send_gate is not None else lambda: nullcontext(True)
         self._cleanup=cleanup
         self._timeout=timeout
         self._budget=budget
@@ -278,9 +280,20 @@ class PahoTransport:
             time.monotonic()>=self._deadline or (not self._settings.enabled and payload!="")):
             return self._stop("unauthorized_or_expired")
         try:
-            self._acks.clear()
-            info=self._client.publish(topic,payload,qos=1,retain=True)
-            if info.rc!=0 or not self._loop_until(lambda:info.mid in self._acks):
+            # Paho 2.2.0 without a thread or external-loop callback calls
+            # loop_write inline from publish. Its connected socket must be
+            # nonblocking. If the packet cannot be fully handed off, abort;
+            # never drain a remaining old-generation packet after this gate.
+            sent=False
+            with self._send_gate() as authorized:
+                sock=self._client.socket()
+                if (authorized is True and not self._closed and self._connected and
+                    sock is not None and sock.gettimeout()==0.0 and not self._client.want_write() and
+                    time.monotonic()<self._deadline):
+                    self._acks.clear()
+                    info=self._client.publish(topic,payload,qos=1,retain=True)
+                    sent=info.rc==0 and not self._client.want_write()
+            if not sent or not self._loop_until(lambda:info.mid in self._acks):
                 return self._stop("delivery_uncertain")
             if self._acks[info.mid] is not True or not info.is_published():
                 return self._stop("publish_rejected")
@@ -289,7 +302,7 @@ class PahoTransport:
             return self._stop("delivery_uncertain")
 
 def reconcile_local(settings:BrokerSettings,reconciler:MqttReconciler,load:Callable[[],OutputSnapshot],*,
-                    refresh:bool=False,policy:BrokerPolicy=BrokerPolicy(),timeout:float=3,budget:float=15) -> ReconcileResult:
+                    refresh:bool=False,policy:BrokerPolicy=BrokerPolicy(),timeout:float=3,budget:float=15,send_gate=None) -> ReconcileResult:
     """Worker-only entry point: lazy client, explicit opt-in/current authorization.
 
     Reconciler independently checks eligible meters or exact pending cleanup
@@ -306,5 +319,6 @@ def reconcile_local(settings:BrokerSettings,reconciler:MqttReconciler,load:Calla
     def authorized():
         return load()==snapshot
     with PahoTransport(settings,reconciler.installation,authorized,cleanup=snapshot.cleanup_authorized,
-                       policy=policy,timeout=timeout,budget=budget) as transport:
+                       policy=policy,timeout=timeout,budget=budget,
+                       send_gate=(lambda:send_gate(snapshot)) if send_gate is not None else None) as transport:
         return reconciler.reconcile(transport,load,refresh=refresh)
