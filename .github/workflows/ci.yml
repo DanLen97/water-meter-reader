@@ -98,12 +98,53 @@ jobs:
           assert phase["missing_mass"] is None and phase["adjacent"] is None, phase
           print("No selected phase model: explicit unavailable evidence, no automatic fallback")
           PY
+      - name: Synthetic acquisition and MQTT lifecycle inside the built image
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          image=$(docker compose images -q reader)
+          test -n "$image"
+          fixture_dir=$(mktemp -d)
+          trap 'rm -rf -- "$fixture_dir"' EXIT
+          chmod 755 "$fixture_dir"
+          # Export only three exact committed public test files; never mount
+          # the checkout, an existing database or private image directory.
+          for file in test_mvp_end_to_end.py test_calibration_api.py test_mqtt_transport.py; do
+            git show "HEAD:tests/$file" > "$fixture_dir/$file"
+            chmod 644 "$fixture_dir/$file"
+          done
+          # No network route outside this disposable container. The protocol
+          # fixture uses only its own loopback, and SQLite lives in tmpfs.
+          docker run --rm -i --network none --read-only --no-healthcheck \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --memory 512m --pids-limit 128 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
+            --mount "type=bind,src=$fixture_dir,dst=/qualification,readonly" \
+            --env PYTHONPATH=/app:/qualification \
+            --env WMR_DATABASE=/tmp/unused-default.sqlite3 \
+            --entrypoint python "$image" - <<'PY'
+          import os, socket, sys, unittest
+          assert {name for _, name in socket.if_nameindex()} == {"lo"}, "External interface present"
+          assert os.access("/tmp", os.W_OK), "Synthetic tmpfs is not writable"
+          assert not any(os.access(path, os.W_OK) for path in ("/data", "/app", "/qualification"))
+          assert not os.path.exists("/opt/wmr-models"), "Unexpected selected model"
+          suite = unittest.defaultTestLoader.discover("/qualification", pattern="test_mvp_end_to_end.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(not result.wasSuccessful())
+          PY
       - name: Container logs
         if: failure()
         run: docker compose logs
       - name: Stop test containers
         if: always()
         run: docker compose down --volumes
+      - name: Bounded isolated no-model resource qualification (synthetic only)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf || (sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core)
+          python -u tests/release/qualify.py --requests 6 --interval 2 --memory-mib 512 \
+            | tee "$RUNNER_TEMP/wmr-resource-qualification.json"
   frontend:
     runs-on: ubuntu-latest
     steps:

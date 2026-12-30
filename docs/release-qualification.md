@@ -39,7 +39,7 @@ Origin rejection, public camera address rejection,
 credential redaction, no-store response headers, stale revision refusal and
 persistence across a real container restart. Results contain aggregate status
 counts and no diagnostic image payloads. Docker/HTTP failures stop the test;
-no automatic acceptance or MQTT publishing is exercised by this prep script.
+no automatic acceptance or MQTT publishing is exercised by this resource script. The separate end-to-end synthetic integration test covers that lifecycle.
 
 ## Resource evidence
 
@@ -56,24 +56,38 @@ cold explicit stock OCR latency, median/max repeated HTTP timing, request throug
 steady memory and actual cgroup memory limit. Cgroup memory includes all reader
 processes, cache, and small `docker exec` measurement overhead; RSS alone is
 not a container total. `memory.peak` includes startup and cold inference.
-A missing resource counter, process failure, timeout or OOM invalidates the run.
+A missing resource counter, mismatch with the requested cgroup memory cap, unexpected container restart, process failure, timeout or OOM invalidates the run.
 A peak above 250 MiB is reported, not silently hidden. A single passing smoke
 is not sufficient to claim the 150–250 MB target at production cadence.
 
-Record the exact git revision, Docker build identity and exact installed classical OCR dependency versions, hardware CPU/arch,
-limits, cadence, sample count, actual measurements and any failures. The
-sequence needs repeated idle/steady/cold and recovery measurements on the
-intended Linux host after the scheduler and MQTT integration are present.
+The aggregate report includes the exact git revision, Docker image identity, Python and selected dependency versions, installed stock OCR version, architecture and logical CPU count,
+limits, cadence, sample count, actual measurements and any failures. The sequence needs repeated idle/steady/cold and recovery measurements on the intended Linux host with the intended qualified recognition path, capture cadence and actual deployment limits.
 Do not treat synthetic subset accuracy or model scores as hardware acceptance.
 
+## CI synthetic qualification
+
+The backend workflow has two separately bounded Docker steps. The first runs
+the exact built reader image with network mode none, read-only root filesystem,
+a 512 MiB/128-process cap and temporary writable memory-backed storage. Only
+three exact committed public test files are mounted read-only. The synthetic
+application lifespan test injects a controlled clock, generated images,
+recognition qualification and a loopback-only fake MQTT broker. It checks
+explicit enablement, accepted reading, rejection without a new water value,
+broker outage with two durable accepted advances, latest-only recovery,
+application-lifespan restart inside the disposable container and subsequent cumulative continuity. The resource harness separately restarts the actual reader container and verifies saved calibration persistence.
+This is synthetic test qualification only and cannot enable production output.
+
+The second launches the above isolated resource harness using six explicit
+stock diagnostics at two-second spacing and a verified 512 MiB cgroup cap.
+The JSON aggregate is printed in hosted CI logs. The 250 MiB peak comparison
+is a warning flag, not a passed production resource target. No AI model is
+loaded; a future selected model and real scheduled inference may change the
+resource profile substantially. Hosted measurements are pending the exact
+workflow run; a Windows or remote Docker endpoint does not count as this
+Linux cgroup measurement.
 ## Gates before release
 
-1. Full actual Docker end-to-end scheduler flow with synthetic camera, known
-   valid and rejected measurements, independent captures, deterministic retry
-   and recovery, persistence, offline/reconnect and fake MQTT Discovery. Verify
-   no baseline, diagnostic, rejected or stale value is published. Capture,
-   scheduler and MQTT paths must be tested separately from this reference-only
-   diagnostic preflight; adapt the harness once the final public API is merged.
+1. Verify the hosted Docker synthetic acquisition/MQTT lifecycle and camera/upload/calibration/resource checks above against the exact release candidate. Keep synthetic qualification separate from physical evidence; production publication remains blocked.
 2. Desktop and mobile real-service UI in DE/EN, light/dark, restart, calibration,
    history and settings; no hidden network/device actions in diagnostics.
 3. Independently labeled local real target-meter samples: use an owner-confirmed

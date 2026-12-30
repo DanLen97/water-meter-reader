@@ -43,6 +43,39 @@ VmRSS: 51200 kB
         with self.assertRaises(RuntimeError):q.parse_counters(data.replace("memory.peak","missing"))
         self.assertIsNone(q.parse_counters(data.replace("262144000","max"))["memory.max"])
 
+    def test_requested_memory_limit_must_be_actual_cgroup_cap(self):
+        q.verify_memory_limit({"memory.max":512*1024**2},512)
+        q.verify_memory_limit({"memory.max":None},None)
+        for counters in ({},{"memory.max":None},{"memory.max":1024**3}):
+            with self.assertRaises(RuntimeError):
+                q.verify_memory_limit(counters,512)
+
+    def test_runtime_versions_reads_only_bounded_aggregate_metadata(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            deployment=q.Deployment(Path(temporary),31337,512)
+            deployment.reader_id="synthetic-reader"
+            aggregate={"python":"3.12.16","architecture":"x86_64","logical_cpus":2,
+                       "packages":{"pillow":"13.0.0"},"stock_ocr":"tesseract 5.5.0"}
+            with patch.object(deployment,"command",return_value=json.dumps(aggregate).encode()) as command:
+                self.assertEqual(deployment.runtime_versions(),aggregate)
+            arguments=command.call_args.args[0]
+            self.assertEqual(arguments[:5],["docker","--context","default","exec","synthetic-reader"])
+            self.assertIn("importlib.metadata",arguments[-1])
+            self.assertNotIn("os.environ",arguments[-1])
+
+    def test_runtime_restart_invalidates_resource_evidence(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            deployment=q.Deployment(Path(temporary),31337,512)
+            deployment.reader_id="synthetic-reader"
+            deployment.start_identity=("first-start",0)
+            reader={"Config":{"Labels":{"com.docker.compose.project":deployment.project}},
+                    "State":{"Running":True,"OOMKilled":False,"StartedAt":"first-start"},"RestartCount":0}
+            with patch.object(deployment,"command",return_value=json.dumps([reader]).encode()):
+                deployment.verify_steady()
+            reader["RestartCount"]=1
+            with patch.object(deployment,"command",return_value=json.dumps([reader]).encode()):
+                with self.assertRaises(RuntimeError):deployment.verify_steady()
+
     def test_inherited_remote_and_live_settings_discarded(self):
         with patch.dict(os.environ,{"DOCKER_HOST":"tcp://remote.invalid:2376",
             "DOCKER_CONTEXT":"remote","COMPOSE_FILE":"/other/compose.yml",

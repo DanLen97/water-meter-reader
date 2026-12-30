@@ -159,6 +159,7 @@ class Deployment:
         self.local_verified=False
         self.reader_id=None
         self.camera_id=None
+        self.start_identity=None
 
     def command(self,args,*,timeout=120):
         return run(args,cwd=self.root,env=self.env,timeout=timeout)
@@ -182,6 +183,9 @@ class Deployment:
         if (not info["HostConfig"]["ReadonlyRootfs"] or "ALL" not in info["HostConfig"]["CapDrop"]
                 or info["Config"]["User"] in {"","0","root"}):
             raise RuntimeError("Reader did not preserve non-root read-only deployment settings")
+        if not info["State"]["Running"] or info["State"]["OOMKilled"]:
+            raise RuntimeError("Reader did not start in a healthy process state")
+        self.start_identity=(info["State"]["StartedAt"],info["RestartCount"])
         return info["Image"]
 
     def start_camera(self, image_id: str, jpeg: bytes) -> str:
@@ -202,12 +206,29 @@ class Deployment:
             raise RuntimeError("Synthetic camera must be on the new private Docker network")
         return f"http://{address}:8090/snapshot.jpg"
 
+    def verify_steady(self):
+        info=json.loads(self.command(self.docker+["inspect",self.reader_id]))[0]
+        if (info["Config"]["Labels"].get("com.docker.compose.project")!=self.project
+                or not info["State"]["Running"] or info["State"]["OOMKilled"]
+                or self.start_identity!=(info["State"]["StartedAt"],info["RestartCount"])):
+            raise RuntimeError("Reader restarted or stopped during resource measurement")
+
     def restart(self):
         self.command(self.compose+["restart","reader"])
         self.command(self.compose+["up","--wait","--wait-timeout","120","--no-build"],timeout=150)
 
     def resources(self):
         return parse_counters(self.command(self.docker+["exec",self.reader_id,"/bin/sh","-c",COUNTER_COMMAND]).decode())
+
+    def runtime_versions(self):
+        # Aggregate non-identifying runtime details; no container environment,
+        # credential files, image bytes, hostnames or model names.
+        command = ("import importlib.metadata as m,json,os,platform,subprocess;"
+                   "print(json.dumps({'python':platform.python_version(),"
+                   "'architecture':platform.machine(),'logical_cpus':os.cpu_count(),"
+                   "'packages':{n:m.version(n) for n in ('fastapi','uvicorn','pillow','httpx','paho-mqtt')},"
+                   "'stock_ocr':subprocess.check_output(['tesseract','--version'],text=True).splitlines()[0]}))")
+        return json.loads(self.command(self.docker+["exec",self.reader_id,"python","-c",command]))
 
     def close(self):
         if not self.local_verified:return
@@ -261,6 +282,11 @@ def summarize_samples(samples: list[dict], elapsed: float, latencies: list[float
             "latency_ms_max":round(max(latencies)*1000,2)}
 
 
+def verify_memory_limit(counters: dict, requested_mib: int | None):
+    """The reported cgroup limit must match the requested isolation cap."""
+    if requested_mib is not None and counters.get("memory.max") != requested_mib*1024**2:
+        raise RuntimeError("Reader memory limit does not match the requested qualification cap")
+
 def diagnostics(http, config, engine, *, expect_no_model=False):
     path=f"/api/v1/meters/{config['id']}/configuration"
     body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]}
@@ -311,6 +337,8 @@ def qualify(args):
                 "Synthetic panel is not representative labeled target-meter evidence."]}
         try:
             image_id=deployment.start();http=LocalHttp(deployment.port)
+            report["container_image_id"]=image_id
+            report["runtime_versions"]=deployment.runtime_versions()
             camera=deployment.start_camera(image_id,jpeg)
             time.sleep(.5)
             source=http.request("/api/v1/sources",{"name":"Synthetic camera","url":camera},status=201)
@@ -334,7 +362,8 @@ def qualify(args):
             path=f"/api/v1/meters/{config['id']}/configuration"
             http.request(path+"/test-recognition",{"expected_revision":config["revision"]+1,"reference_digest":config["reference"]["digest"]},status=409)
             report["security_smoke"]="passed (synthetic Host, Origin, public camera address, credential redaction, no-store)"
-            initial=deployment.resources();report["idle_before_vision"]=initial
+            initial=deployment.resources();verify_memory_limit(initial,args.memory_mib)
+            report["idle_before_vision"]=initial
             report["default_no_model_counts"]=diagnostics(http,config,"phase",expect_no_model=True)
             cold=time.monotonic();report["stock_cold_counts"]=diagnostics(http,config,"stock")
             report["stock_cold_ms"]=round((time.monotonic()-cold)*1000,2)
@@ -357,6 +386,10 @@ def qualify(args):
                 stop.set();thread.join()
             samples.append(deployment.resources());elapsed=time.monotonic()-start
             if errors:raise RuntimeError(errors[0])
+            deployment.verify_steady()
+            for sample in [initial,*samples]:
+                verify_memory_limit(sample,args.memory_mib)
+                if sample["memory.oom_kill"]:raise RuntimeError("Reader OOM during qualification")
             report["resources"]=summarize_samples(samples,elapsed,latencies)
             if report["resources"]["oom_kill_delta"]:raise RuntimeError("Reader OOM during measurement")
             report["over_250_mib_cgroup_peak"]=report["resources"]["cgroup_peak_mib"]>250
