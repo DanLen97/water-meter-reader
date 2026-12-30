@@ -1,6 +1,5 @@
 """Optional phase diagnostic HTTP entry point, synthetic saved reference only."""
 import math
-import os
 from pathlib import Path
 import tempfile
 import unittest
@@ -8,7 +7,6 @@ import unittest
 from fastapi.testclient import TestClient
 
 from reader.app import create_app
-from reader.onnx_wheel_phase import OnnxWheelPhaseEngine
 from reader.wheel_phase import PhaseEngineUnavailable
 from test_recognition_diagnostic_api import CandidateEngine, setup_body
 
@@ -95,30 +93,31 @@ class PhaseDiagnosticApiTests(unittest.TestCase):
                 self.assertIsNotNone(row["crop_jpeg_base64"])
                 self.assertEqual(phase.calls,0);self.assertEqual(stock.calls,0)
 
-    def test_actual_local_pinned_onnx_in_http_diagnostic(self):
-        directory=os.environ.get("WMR_WHEEL_TEST_MODEL_DIR")
-        if not directory:
-            self.skipTest("No explicit local model fixture directory")
-        model=Path(directory).resolve()/"wheels-v2.onnx"
-        if not model.is_file():
-            self.skipTest("Pinned model not installed")
+    def test_default_no_selected_model_is_unavailable_without_stock_fallback(self):
         with tempfile.TemporaryDirectory() as tmp:
             stock=CandidateEngine()
-            with TestClient(create_app(Path(tmp)/"db.sqlite3",digit_engine=stock,
-                                      phase_engine=OnnxWheelPhaseEngine(model)),
+            with TestClient(create_app(Path(tmp)/"db.sqlite3",digit_engine=stock),
                             base_url="http://localhost") as client:
                 config=client.post("/api/v1/meters/setup",json=setup_body()).json()
                 path=f"/api/v1/meters/{config['id']}/configuration"
-                r=client.post(path+"/test-recognition",json={"expected_revision":config["revision"],
-                    "reference_digest":config["reference"]["digest"]})
-                self.assertEqual(r.status_code,200,r.text)
-                row=r.json()["regions"][0]
-                self.assertEqual(r.json()["engine"],"phase")
-                self.assertIsNotNone(row["phase"]["raw_phase_tenth"])
-                self.assertEqual(len(row["phase"]["masses"]),100)
-                self.assertTrue(0<=row["phase"]["missing_mass"]<=1)
+                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]}
+                response=client.post(path+"/test-recognition",json=body)
+                self.assertEqual(response.status_code,200,response.text)
+                row=response.json()["regions"][0]
+                self.assertEqual(response.json()["engine"],"phase")
+                self.assertEqual(row["status"],"unreadable")
+                self.assertEqual(row["reason"],"phase_engine_unavailable")
+                self.assertIsNone(row["candidate"])
+                self.assertIsNone(row["confidence"])
+                self.assertIsNone(row["phase"]["raw_phase_tenth"])
+                self.assertIsNone(row["phase"]["masses"])
+                self.assertIsNone(row["phase"]["missing_mass"])
                 self.assertEqual(stock.calls,0)
                 self.assertEqual(client.get(path).json(),config)
+                explicit=client.post(path+"/test-recognition",json={**body,"engine":"stock"})
+                self.assertEqual(explicit.status_code,200)
+                self.assertEqual(explicit.json()["regions"][0]["candidate"],7)
+                self.assertEqual(stock.calls,1)
 
     def test_slow_stored_proposal_body_obeys_same_read_deadline(self):
         import asyncio

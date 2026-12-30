@@ -61,30 +61,9 @@ jobs:
           ImageDraw.Draw(image).text((16,24), "7", font=font, anchor="mm", fill="black")
           image.save(sys.stdout.buffer, "PNG")
           PY
-      - name: Verify non-root CPU runtime loads exact bundled model
+      - name: Verify no selected phase model through saved-reference diagnostic
         run: |
-          docker compose exec -T reader python - <<'PY'
-          import hashlib
-          from pathlib import Path
-          import numpy as np
-          import onnxruntime as ort
-          path = Path("/opt/wmr-models/wheels-v2.onnx")
-          raw = path.read_bytes()
-          assert len(raw) == 6102872
-          assert hashlib.sha256(raw).hexdigest() == "5644705e1f0e684b30bf3c7a6cb23e7eb1ddda616cd16b5321423f45bf7fd8b6"
-          options = ort.SessionOptions()
-          options.intra_op_num_threads = 1
-          options.inter_op_num_threads = 1
-          session = ort.InferenceSession(raw, sess_options=options, providers=["CPUExecutionProvider"])
-          assert session.get_providers() == ["CPUExecutionProvider"]
-          assert {item.name:tuple(item.shape[1:]) for item in session.get_inputs()} == {"cells":(1,48,32),"context":(1,48,64)}
-          assert {item.name:tuple(item.shape[1:]) for item in session.get_outputs()} == {"logits":(100,),"embedding":(512,)}
-          logits = session.run(["logits"], {"cells":np.zeros((1,1,48,32),dtype=np.float32),"context":np.zeros((1,1,48,64),dtype=np.float32)})[0]
-          assert logits.shape == (1,100) and np.isfinite(logits).all()
-          print("Non-root CPU runtime loaded and evaluated exact bundled model")
-          PY
-      - name: Verify bundled pinned phase model through saved-reference diagnostic
-        run: |
+          docker compose exec -T reader sh -c 'test ! -e /opt/wmr-models'
           python - <<'PY'
           import base64, io, json, urllib.request
           from PIL import Image, ImageDraw
@@ -112,9 +91,11 @@ jobs:
           row = result["regions"][0]
           phase = row["phase"]
           assert result["engine"] == "phase" and result["revision"] == config["revision"], result
-          assert phase["raw_phase_tenth"] in (69,70,71) and len(phase["masses"]) == 100, phase
-          assert 0 <= phase["missing_mass"] <= 1 and row["candidate"] in (None,7), row
-          print("Bundled local phase model returned diagnostic optical evidence only")
+          assert row["status"] == "unreadable" and row["reason"] == "phase_engine_unavailable", row
+          assert row["candidate"] is None and row["confidence"] is None, row
+          assert phase["raw_phase_tenth"] is None and phase["masses"] is None, phase
+          assert phase["missing_mass"] is None and phase["adjacent"] is None, phase
+          print("No selected phase model: explicit unavailable evidence, no automatic fallback")
           PY
       - name: Container logs
         if: failure()
