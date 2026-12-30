@@ -150,3 +150,23 @@ input,select {width:100%;min-width:0;padding:8px}
 .configuration-navigation {display:flex;gap:6px;margin-top:12px}
 #rotation-warning:empty {display:none}
 @media(max-width:620px){.calibration-canvas{max-height:420px}.calibration-fields{gap:0 8px}}
+
+/* Suggestions are visually separate, never interactive on the image itself. */
+.proposal-overlay {pointer-events:none}
+.proposal-box {fill:#f4c75420;stroke:#e6b442;stroke-width:2;stroke-dasharray:6 4;vector-effect:non-scaling-stroke;pointer-events:none}
+.proposal-center {fill:#f4c754;stroke:#7b581b;stroke-width:1;vector-effect:non-scaling-stroke;pointer-events:none}
+.proposal-panel {margin:10px 0;border-top:1px solid var(--line);padding-top:8px;min-height:84px;min-width:0}
+.proposal-status {height:60px;padding-top:5px;overflow:auto;overflow-wrap:anywhere}
+.proposal-region-panel .proposal-list {height:118px;overflow:auto;display:flex;flex-direction:column;align-items:stretch;gap:4px;padding-right:2px}
+.proposal-row {display:flex;align-items:center;justify-content:space-between;gap:4px}
+.proposal-row button {font-size:12px;padding:4px 7px;text-align:left}
+.proposal-row .quiet {flex-shrink:0}
+
+/* Reference-only recognition diagnostics: compact rows, not a reading or editor. */
+.recognition-diagnostic {max-width:620px;border-top:1px solid var(--line);margin:18px 0;padding-top:12px;min-width:0}
+.recognition-diagnostic>button {margin:8px 0}
+.recognition-results {min-width:0;overflow-wrap:anywhere}
+.recognition-region {border-top:1px solid var(--line);padding:10px 0;min-width:0}
+.recognition-region h3 {margin:0 0 5px;font-size:14px}
+.recognition-region p {margin:3px 0}
+.recognition-region img {display:block;width:auto;max-width:min(100%,128px);max-height:128px;object-fit:contain;margin:6px 0;background:var(--rail)}

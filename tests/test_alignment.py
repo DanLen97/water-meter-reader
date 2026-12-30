@@ -1,0 +1,80 @@
+"""Synthetic static texture and independently transformed observation."""
+import random
+import unittest
+from PIL import Image,ImageDraw
+from reader.alignment import align_reference
+
+def frame(seed=111):
+    rng=random.Random(seed)
+    im=Image.new("RGB",(640,480),(180,181,178));d=ImageDraw.Draw(im)
+    for i in range(90):
+        x,y=rng.randint(35,585),rng.randint(35,430)
+        r=rng.randint(4,17);tone=rng.randint(30,145)
+        d.rectangle((x,y,x+r*2,y+r),fill=(tone,tone,tone))
+        d.line((x,y,x+r,y+r*2),fill=(tone,tone,tone),width=2)
+    d.rectangle((240,170,399,309),fill=(30,30,30))
+    return im
+
+VARIABLE=(375000,354167,250000,291667) # x=240,y=170,w=160,h=140 (normalized)
+
+def moved(ref,dx=0,dy=0,angle=0):
+    # Pillow rotate positive CCW, contract positive clockwise.
+    im=ref.rotate(-angle,resample=Image.Resampling.BILINEAR,expand=False,fillcolor=(180,181,178))
+    return im.transform(im.size,Image.Transform.AFFINE,(1,0,-dx,0,1,-dy),
+                        resample=Image.Resampling.BILINEAR,fillcolor=(180,181,178))
+
+class AlignmentTests(unittest.TestCase):
+    def test_small_translation_recovers_reference_transform(self):
+        ref=frame()
+        result=align_reference(ref,moved(ref,dx=5,dy=-3),variable_rects=(VARIABLE,))
+        self.assertTrue(result.accepted,result)
+        self.assertAlmostEqual(result.dx,5,delta=2)
+        self.assertAlmostEqual(result.dy,-3,delta=2)
+        self.assertAlmostEqual(result.clockwise_degrees,0,delta=1)
+
+    def test_small_clockwise_rotation_and_variable_content(self):
+        ref=frame()
+        current=ref.copy();ImageDraw.Draw(current).rectangle((240,170,399,309),fill=(230,75,25))
+        result=align_reference(ref,moved(current,dx=-4,dy=2,angle=1.5),variable_rects=(VARIABLE,))
+        self.assertTrue(result.accepted,result)
+        self.assertAlmostEqual(result.dx,-4,delta=2)
+        self.assertAlmostEqual(result.dy,2,delta=2)
+        self.assertAlmostEqual(result.clockwise_degrees,1.5,delta=.75)
+        self.assertEqual(ref.getpixel((250,180)),(30,30,30))
+
+    def test_excessive_translation_and_rotation_rejected(self):
+        ref=frame()
+        for candidate in (moved(ref,dx=20,dy=0),moved(ref,angle=4),moved(ref,dx=100)):
+            with self.subTest(candidate=candidate):
+                result=align_reference(ref,candidate,variable_rects=(VARIABLE,))
+                self.assertFalse(result.accepted,result)
+
+    def test_flat_and_wrong_camera_rejected(self):
+        ref=frame()
+        flat=Image.new("RGB",ref.size,(180,180,180))
+        self.assertFalse(align_reference(flat,flat,variable_rects=(VARIABLE,)).accepted)
+        self.assertFalse(align_reference(ref,frame(222),variable_rects=(VARIABLE,)).accepted)
+
+    def test_repeated_pattern_has_ambiguous_motion(self):
+        ref=Image.new("RGB",(640,480),"white");d=ImageDraw.Draw(ref)
+        for x in range(0,640,12):
+            for y in range(0,480,12):
+                d.rectangle((x,y,x+5,y+5),fill="black")
+        result=align_reference(ref,ref.copy(),variable_rects=(VARIABLE,))
+        self.assertFalse(result.accepted,result)
+
+    def test_glare_and_missing_overlap_fail(self):
+        ref=frame();observation=ref.copy()
+        ImageDraw.Draw(observation).rectangle((0,0,320,480),fill="white")
+        self.assertFalse(align_reference(ref,observation,variable_rects=(VARIABLE,)).accepted)
+        self.assertFalse(align_reference(ref,ref,variable_rects=((0,0,120000,100000),)).accepted)
+
+    def test_no_mask_and_canvas_mismatch(self):
+        ref=frame()
+        self.assertFalse(align_reference(ref,ref,variable_rects=()).accepted)
+        self.assertFalse(align_reference(ref,ref.resize((641,480)),variable_rects=(VARIABLE,)).accepted)
+
+    def test_partial_localized_glare_rejected(self):
+        ref=frame()
+        current=ref.copy();ImageDraw.Draw(current).rectangle((345,305,635,475),fill=(255,255,255))
+        self.assertFalse(align_reference(ref,current,variable_rects=(VARIABLE,)).accepted)

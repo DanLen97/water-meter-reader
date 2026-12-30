@@ -5,6 +5,9 @@
 !requirements.txt
 !reader/__init__.py
 !reader/app.py
+!reader/alignment.py
+!reader/proposals.py
+!reader/vision.py
 !reader/camera.py
 !reader/calibration.py
 !reader/configuration.py
@@ -16,3 +19,17 @@
 !web/app.js
 !web/styles.css
 !web/calibration-geometry.mjs
+!reader/roller.py
+!reader/tesseract_roller.py
+!reader/digit_calibration.py
+!reader/recognition_diagnostic.py
+!reader/region_crop.py
+!reader/dials.py
+!reader/dial_calibration.py
+!web/recognition-diagnostic.mjs
+!requirements-phase.txt
+!reader/wheel_phase.py
+!reader/onnx_wheel_phase.py
+!reader/wheel_phase_calibration.py
+!licenses/VisionState-wheel-reader-LICENSE
+!docs/wheel-phase-model.md

@@ -1,0 +1,171 @@
+// A diagnostic presentation only. Never derives a complete reading or mutates a meter.
+const reasonLabels={
+  phase_engine_unavailable:['Lokales Phasenmodell nicht verfügbar','Local phase model unavailable'],
+  insufficient_contrast:['Zu wenig Kontrast','Insufficient contrast'],
+  occlusion_or_unreadable:['Verdeckt oder nicht lesbar','Occluded or unreadable'],
+  glare_or_occlusion:['Spiegelung oder Verdeckung','Glare or occlusion'],
+  blur_or_low_detail:['Unscharf oder zu wenig Details','Blur or low detail'],
+  invalid_phase_distribution:['Ungültige Phasenverteilung','Invalid phase distribution'],
+  low_phase_mass:['Phasenscore zu gering','Phase score too low'],
+  near_transition_boundary:['Nahe Ziffernübergang','Near digit transition'],
+  phase_peak_disagrees:['Phasenspitze widersprüchlich','Phase peak disagrees'],
+  observed_settled:['Ruhende Ziffer erkannt','Settled digit observed'],
+  observed_adjacent_transition:['Ziffernübergang erkannt','Adjacent digit transition observed'],
+  context_mismatch:['Bildkontext stimmt nicht überein','Image context mismatch'],
+  context_outside_reference:['Benachbarter Bildkontext fehlt','Adjacent image context unavailable'],
+  reference_unavailable:['Referenz nicht verfügbar','Reference unavailable'],
+  settled_candidate:['Lokaler Kandidat','Local candidate'],
+  partial_or_clipped:['Teilweise sichtbare oder abgeschnittene Ziffer','Partial or clipped digit'],
+  geometry_invalid:['Ungültiger Ausschnitt','Invalid crop geometry'],
+  image_quality:['Unzureichende Bildqualität','Insufficient image quality'],
+  polarity_ambiguous:['Hell/Dunkel nicht eindeutig','Ink polarity is ambiguous'],
+  unreadable:['Nicht lesbar','Unreadable'],
+  low_confidence:['Unsichere Erkennung','Uncertain recognition'],
+  engine_unavailable:['Erkennung nicht verfügbar','Recognition unavailable'],
+  unsupported_crop:['Nicht unterstützter Ausschnitt','Unsupported crop'],
+  alignment_unavailable:['Ausrichtung nicht verfügbar','Alignment unavailable'],
+  ambiguous:['Mehrdeutige Erkennung','Ambiguous recognition'],
+  glare:['Spiegelung','Glare'],
+  missing_needle:['Zeiger nicht erkennbar','Needle not visible'],
+  near_boundary:['Nahe Zifferngrenze','Near digit boundary'],
+  candidate:['Lokaler Kandidat','Local candidate'],
+  boundary_ambiguous:['Nahe Zifferngrenze (auch 9 zu 0)','Near digit boundary (including 9 to 0)'],
+  alignment_canvas_mismatch:['Ausrichtung passt nicht zur Referenz','Alignment does not match reference'],
+  invalid_dial_value:['Ungültiger Zeigerwert','Invalid dial value'],
+  possible_glare:['Mögliche Spiegelung','Possible glare'],
+  needle_missing_or_low_contrast:['Zeiger fehlt oder zu wenig Kontrast','Needle missing or low contrast'],
+  weak_or_occluded_radial_support:['Zeiger schwach sichtbar oder verdeckt','Weak or occluded needle evidence'],
+  competing_radial_peaks:['Mehrere mögliche Zeigerrichtungen','Competing needle directions'],
+  broad_angle_peak:['Winkel nicht eindeutig','Angle is not definite'],
+  invalid_angle_evidence:['Ungültige Winkelauswertung','Invalid angle evidence']
+};
+const object=value=>value!==null&&typeof value==='object'&&!Array.isArray(value);
+const finite=(value,min,max)=>typeof value==='number'&&Number.isFinite(value)&&value>=min&&value<=max;
+const nullable=(value,test)=>value===null||test(value);
+const angle=value=>finite(value,0,360);
+const digit=value=>Number.isInteger(value)&&value>=0&&value<=9;
+const phaseIndex=value=>Number.isInteger(value)&&value>=0&&value<=99;
+const adjacent=value=>Array.isArray(value)&&value.length===2&&digit(value[0])&&value[1]===(value[0]+1)%10;
+// Inspect bounded SOF dimensions before handing untrusted bytes to an image decoder.
+function safeCrop(value){
+  if(value===null)return true;
+  if(typeof value!=='string'||value.length>174764||value.length%4!==0||!/^\/9j\/[A-Za-z0-9+/]*={0,2}$/.test(value))return false;
+  try{
+    const bytes=atob(value),octet=i=>bytes.charCodeAt(i),word=i=>octet(i)*256+octet(i+1);
+    if(bytes.length>131072||word(0)!==0xffd8)return false;
+    for(let i=2;i+4<bytes.length;){
+      if(octet(i++)!==255)return false;
+      while(i<bytes.length&&octet(i)===255)i++;
+      const marker=octet(i++);
+      if(marker===0xda||marker===0xd9)return false;
+      const length=word(i);
+      if(length<2||i+length>bytes.length)return false;
+      if([0xc0,0xc1,0xc2,0xc3,0xc5,0xc6,0xc7,0xc9,0xca,0xcb,0xcd,0xce,0xcf].includes(marker)){
+        if(length<8)return false;
+        const h=word(i+3),w=word(i+5);
+        return h>0&&h<=256&&w>0&&w<=256;
+      }
+      i+=length;
+    }
+  }catch{return false;}
+  return false;
+}
+function parseResponse(value,config,engine){
+  if(!object(value)||value.engine!==engine||value.meter_id!==config.id||value.revision!==config.revision||value.reference_digest!==config.reference.digest||!Array.isArray(value.regions))throw new Error('invalid diagnostic result');
+  const expected=[...config.digits.map(x=>({...x,kind:'digit'})),...config.dials.map(x=>({...x,kind:'dial'}))];
+  if(value.regions.length!==expected.length||expected.length>23)throw new Error('invalid diagnostic regions');
+  return expected.map(region=>{
+    const matches=value.regions.filter(r=>object(r)&&r.id===region.id&&r.kind===region.kind);
+    if(matches.length!==1)throw new Error('invalid diagnostic region');
+    const r=matches[0];
+    if(!['candidate','uncertain','unreadable'].includes(r.status)||typeof r.reason!=='string'||!/^[a-z_]{1,48}$/.test(r.reason)||
+       !nullable(r.candidate,n=>Number.isInteger(n)&&n>=0&&n<=9)||!nullable(r.confidence,n=>finite(n,0,r.kind==="digit"&&engine==="phase"?1.001:1))||!safeCrop(r.crop_jpeg_base64)||
+       (r.status!=='candidate'&&r.candidate!==null))throw new Error('invalid diagnostic evidence');
+    if(r.status==='candidate'&&r.candidate===null)throw new Error('missing digit candidate');
+    if(r.kind==='dial'&&['angle_deg','zero_angle_deg','uncertainty_deg','phase_deg'].some(k=>r[k]!==undefined&&!nullable(r[k],angle)))throw new Error('invalid dial evidence');
+    if(r.kind==='dial'&&r.clockwise!==undefined&&typeof r.clockwise!=='boolean')throw new Error('invalid dial direction');
+    if(r.kind==='digit'&&engine==='stock'&&!nullable(r.raw_candidate,digit))throw new Error('invalid raw OCR evidence');
+    if(r.kind==='digit'&&engine==='phase'){
+      const p=r.phase;
+      if(!object(p)||p.reason!==r.reason||p.candidate!==r.candidate||p.group_mass!==r.confidence||r.raw_candidate!==null||r.polarity!==null||
+         !['settled_candidate','transition_candidate','uncertain','unreadable'].includes(p.status)||
+         (p.status==='settled_candidate'?'candidate':p.status==='unreadable'?'unreadable':'uncertain')!==r.status||
+         !nullable(p.raw_phase_tenth,phaseIndex)||!nullable(p.phase_tenth,phaseIndex)||!nullable(p.adjacent,adjacent)||
+         !nullable(p.group_mass,n=>finite(n,0,1.001))||!nullable(p.missing_mass,n=>finite(n,0,1))||
+         !nullable(p.experimental_candidate,digit)||!nullable(p.experimental_adjacent,adjacent)||!nullable(p.experimental_phase_tenth,phaseIndex)||
+         (p.adjacent!==null&&(p.candidate!==null||p.phase_tenth===null||p.phase_tenth<p.adjacent[0]*10+2||p.phase_tenth>p.adjacent[0]*10+8))||
+         (p.status==='settled_candidate'&&(p.phase_tenth!==r.candidate*10||p.adjacent!==null))||
+         (p.status==='transition_candidate'&&p.adjacent===null)||
+         (p.experimental_candidate!==null&&(p.experimental_adjacent!==null||p.experimental_phase_tenth!==p.experimental_candidate*10))||
+         (p.experimental_adjacent!==null&&(p.experimental_phase_tenth===null||p.experimental_phase_tenth<p.experimental_adjacent[0]*10+2||p.experimental_phase_tenth>p.experimental_adjacent[0]*10+8)))throw new Error('invalid phase evidence');
+    }
+    if(r.kind==='digit'&&r.polarity!==undefined&&![null,'dark_on_light','light_on_dark'].includes(r.polarity))throw new Error('invalid polarity');
+    return r;
+  });
+}
+const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
+export function recognitionDiagnostic({config,language='en',eligible=false,request,isCurrent=()=>true}){
+  const de=language==='de',t=(a,b)=>de?a:b;
+  const panel=node('section',undefined,'recognition-diagnostic');
+  panel.append(node('h2',t('Erkennung testen','Test recognition')),
+    node('p',t('Lokaler Test mit dem gespeicherten Referenzbild. Keine Messung, keine Übernahme eines Zählerstands.','Local test using the stored reference image. No measurement or reading is accepted.'),'muted small'));
+  const button=node('button',t('Erkennung testen','Test recognition'));button.type='button';
+  const ready=!!(eligible&&config?.reference&&config.calibration_status==='confirmed'&&config.confirmed_geometry_revision===config.geometry_revision&&config.digits?.length&&Array.isArray(config.dials));
+  button.disabled=!ready;
+  const outcome=node('div',undefined,'recognition-results');outcome.setAttribute('aria-live','polite');
+  if(!ready)outcome.append(node('p',t('Speichere und bestätige zuerst die Geometrie.','Store and confirm geometry first.'),'muted'));
+  const select=node('select');select.id='recognition-engine';
+  const phase=node('option',t('Walzenphasenmodell','Wheel phase model'));phase.value='phase';
+  const stock=node('option',t('Tesseract (Vergleich)','Tesseract (comparison)'));stock.value='stock';
+  select.append(phase,stock);select.value='phase';select.disabled=!ready;
+  const label=node('label',t('Erkennungsmodell','Recognition engine'));label.htmlFor=select.id;
+  const field=node('div',undefined,'field');field.append(label,select);
+  panel.append(field,button,outcome);
+  let pending=false,blocked=false;
+  select.addEventListener('change',()=>{if(!pending&&!blocked)outcome.replaceChildren();});
+  const current=()=>panel.isConnected&&isCurrent();
+  button.addEventListener('click',async()=>{
+    if(!ready||pending||blocked||!current())return;
+    const engine=select.value;pending=true;button.disabled=true;select.disabled=true;outcome.replaceChildren(node('p',t('Erkennung läuft…','Testing recognition…'),'muted'));
+    try{
+      const response=await request(`/api/v1/meters/${encodeURIComponent(config.id)}/configuration/test-recognition`,'POST',{expected_revision:config.revision,reference_digest:config.reference.digest,engine});
+      if(!current())return;
+      const regions=parseResponse(response,config,engine);
+      outcome.replaceChildren();let digits=0,dials=0;
+      for(const r of regions){
+        const title=r.kind==='digit'?`${t('Ziffer','Digit')} ${++digits}`:`${t('Zeiger','Dial')} ${++dials}`;
+        const row=node('article',undefined,'recognition-region');row.append(node('h3',title));
+        if(r.status==='candidate'&&r.candidate!==null)row.append(node('p',`${t('Kandidat','Candidate')}: ${r.candidate}`));
+        else row.append(node('p',t('Kein eindeutiger Kandidat','No definite candidate'),'muted'));
+        if(r.kind==='digit'&&engine==='stock'&&r.status!=='candidate'&&r.raw_candidate!==null)row.append(node('p',t('OCR-Rohwert (kein Kandidat)','Raw OCR (not a candidate)')+': '+r.raw_candidate,'muted small'));
+        if(r.kind==='digit'&&engine==='phase'){
+          const p=r.phase;const fmt=value=>new Intl.NumberFormat(de?'de':'en',{minimumFractionDigits:1,maximumFractionDigits:1}).format(value/10);
+          if(p.raw_phase_tenth!==null)row.append(node('p',t('Walzenphase roh (keine Ziffer)','Raw wheel phase (not a digit)')+': '+fmt(p.raw_phase_tenth),'muted small'));
+          if(p.adjacent!==null)row.append(node('p',`${t('Benachbarte Ziffern','Adjacent digits')}: ${p.adjacent.join(' → ')} (${t('nicht aufgelöst','unresolved')})`));
+          for(const [key,label] of [['group_mass',t('Phasengruppen-Score','Phase group score')],['missing_mass',t('Fehlende Masse','Missing mass')]])if(p[key]!==null)row.append(node('p',`${label} (${t('keine Wahrscheinlichkeit','not a probability')}): ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:3}).format(p[key])} / 1`,'small'));
+          if(r.status!=='candidate'&&p.experimental_candidate!==null)row.append(node('p',`${t('Experimenteller Hinweis (nicht bestätigt)','Experimental hint (not confirmed)')}: ${p.experimental_candidate}`,'muted small'));
+          if(p.adjacent===null&&p.experimental_adjacent!==null)row.append(node('p',`${t('Experimenteller Übergang (nicht aufgelöst)','Experimental transition (unresolved)')}: ${p.experimental_adjacent.join(' → ')}`,'muted small'));
+        }
+        const reason=Object.hasOwn(reasonLabels,r.reason)?reasonLabels[r.reason]:null;row.append(node('p',reason?reason[de?0:1]:t('Keine verlässliche Detailauswertung','No reliable detailed evidence'),'muted small'));
+        if(r.confidence!==null&&!(r.kind==='digit'&&engine==='phase'))row.append(node('p',`${t('OCR-Rohscore (keine Wahrscheinlichkeit)','Raw OCR score (not a probability)')}: ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:2}).format(r.confidence)} / 1`,'small'));
+        if(r.kind==='dial')for(const [key,label] of [['angle_deg',t('Erkannter Winkel','Detected angle')],['zero_angle_deg',t('Kalibrierter Nullpunkt','Calibrated zero')],['uncertainty_deg',t('Winkelunsicherheit','Angle uncertainty')],['phase_deg',t('Relativer Winkel','Relative angle')]]){
+          if(typeof r[key]==='number')row.append(node('p',`${label}: ${new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:2}).format(r[key])}°`,'small'));
+        }
+        if(r.kind==='dial'&&typeof r.clockwise==='boolean')row.append(node('p',t('Drehrichtung','Direction')+': '+(r.clockwise?t('Im Uhrzeigersinn','Clockwise'):t('Gegen den Uhrzeigersinn','Counterclockwise')),'small'));
+        if(r.kind==='digit'&&r.polarity)row.append(node('p',r.polarity==='dark_on_light'?t('Dunkel auf hell','Dark on light'):t('Hell auf dunkel','Light on dark'),'small'));
+        if(r.crop_jpeg_base64!==null){const img=node('img');img.alt=t('Diagnoseausschnitt','Diagnostic crop');img.width=128;img.loading='lazy';img.src='data:image/jpeg;base64,'+r.crop_jpeg_base64;row.append(img);}
+        outcome.append(row);
+      }
+      if(!config.dials.length)outcome.append(node('p',t('Keine Zeiger konfiguriert.','No dials configured.'),'muted small'));
+        }catch(error){if(current()){
+      blocked=error.status===409;
+      const message=blocked?t('Konfiguration geändert. Gespeicherte Konfiguration neu laden.','Configuration changed. Reload the stored configuration.'):
+        error.status===429?t('Lokale Bilderkennung beschäftigt. Versuche es später erneut.','Local recognition is busy. Try again later.'):
+        error.status===408?t('Erkennungstest hat das Zeitlimit erreicht.','Recognition test timed out.'):
+        t('Erkennungstest nicht verfügbar.','Recognition test unavailable.');
+      outcome.replaceChildren(node('p',message,'notice'));
+    }}
+    finally{pending=false;if(current()){button.disabled=blocked;select.disabled=blocked;}}
+  });
+  return panel;
+}

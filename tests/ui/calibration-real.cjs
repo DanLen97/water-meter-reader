@@ -166,7 +166,7 @@ test("interrupted five-step setup keeps the demo collection unchanged and does n
     await action(page,"Cancel").click();
     await page.getByRole("heading",{name:"Demo meter",exact:true}).waitFor();
     assert.deepEqual((await get("/api/v1/meters")).meters,before);
-    assert.deepEqual(writes,[],"wizard must not create partial meter, reference or geometry");
+    assert.deepEqual(writes,[{method:"POST",path:"/api/v1/proposals"}],"only a transient proposal may run; no partial meter, reference or geometry");
   });
 });
 
@@ -210,7 +210,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     if(await finish.isEnabled())await finish.click();
     await activeStep(page,"5 Operation");
     assert.equal((await get("/api/v1/meters")).meters.length,before);
-    assert.deepEqual(writes,[],"no unconfirmed setup must be committed");
+    assert.deepEqual(writes,[{method:"POST",path:"/api/v1/proposals"}],"only a transient proposal may run before explicit confirmation");
     await page.getByRole("checkbox",{name:"Confirm geometry",exact:true}).check();
     await page.getByRole("checkbox",{name:"Confirm baseline",exact:true}).check();
     await finish.click();
@@ -219,7 +219,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     assert.equal(list.length,before+1);
     const meter=list.find(m=>m.name===meterName);
     assert(meter);
-    assert.deepEqual(writes,[{method:"POST",path:"/api/v1/meters/setup"}]);
+    assert.deepEqual(writes,[{method:"POST",path:"/api/v1/proposals"},{method:"POST",path:"/api/v1/meters/setup"}]);
     let config=await get(configPath(meter.id));
     assert.deepEqual(config.reference,{digest,width:480,height:640});
     assert.deepEqual(config.orientation,{quarter_turns:0,fine_millidegrees:0});
@@ -430,7 +430,7 @@ test("stale camera source revision rejects setup atomically until explicit revie
     assert.equal(config.operation.baseline_m3,"2");
     assert.equal(config.operation.baseline_confirmed,true);
     assert.equal(config.calibration_status,"confirmed");
-    assert.deepEqual(writes,[{method:"POST",path:"/api/v1/meters/setup"},{method:"POST",path:"/api/v1/meters/setup"}]);
+    assert.deepEqual(writes,[{method:"POST",path:"/api/v1/proposals"},{method:"POST",path:"/api/v1/meters/setup"},{method:"POST",path:"/api/v1/meters/setup"}]);
     await overflow();
   });
 });
