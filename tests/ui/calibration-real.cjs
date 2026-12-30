@@ -34,7 +34,19 @@ function syntheticReference() {
 }
 
 async function startService(database) {
-  const child=spawn(python,["-m","uvicorn","reader.app:app","--host","127.0.0.1","--port","0","--no-proxy-headers","--no-access-log"],{
+  // Defense in depth: the test service has no authorized outbound network.
+  // Forbid every Python IP socket connection, even if a future regression
+  // bypasses the browser's capture-route block. Incoming Uvicorn sockets
+  // are unaffected; its HTTP server binds/listens on loopback only.
+  const launcher=[
+    "import socket, uvicorn",
+    "def deny_outbound(*args, **kwargs):",
+    "    raise PermissionError('outbound connections forbidden in calibration test')",
+    "socket.socket.connect = deny_outbound",
+    "socket.socket.connect_ex = deny_outbound",
+    "uvicorn.run('reader.app:app', host='127.0.0.1', port=0, proxy_headers=False, access_log=False)"
+  ].join("\n");
+  const child=spawn(python,["-c",launcher],{
     cwd:root,env:{...process.env,WMR_DATABASE:database,WMR_ALLOWED_HOSTS:""},stdio:["ignore","pipe","pipe"]
   });
   let log="",spawnError;
@@ -73,7 +85,12 @@ async function withService(width,run) {
     });
     await page.route("**/*",route=>{
       const url=route.request().url();
-      if(url.startsWith(service.origin+"/"))return route.continue();
+      if(url.startsWith(service.origin+"/")){
+        // Never forward a capture request, even if a future UI regression
+        // tries one. The request listener records it for the failure below.
+        if(/^\/api\/v1\/sources\/[^/]+\/capture(?:\/|$)/.test(new URL(url).pathname))return route.abort();
+        return route.continue();
+      }
       if(!(process.platform==="win32"&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==="1"&&new URL(url).hostname==="me.kis.v2.scr.kaspersky-labs.com"))external.push(url);
       return route.abort();
     });
@@ -279,7 +296,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     assert.equal(Number(await page.getByLabel("Y (%)",{exact:true}).inputValue()),10);
     // Exercise both real pointer hit targets on the rotated image, then use
     // exact fields for the literal stored geometry (mouse pixels are discrete).
-    const moving=page.locator('.calibration-canvas [data-gesture="move"][aria-label="Digit 1"]');
+    const moving=page.locator('.calibration-canvas [data-gesture="move"][aria-label="Region overlay: Digit 1"]');
     await moving.scrollIntoViewIfNeeded();
     let box=await moving.boundingBox();assert(box&&box.width>15);
     await page.mouse.move(box.x+box.width/2,box.y+box.height/2);
