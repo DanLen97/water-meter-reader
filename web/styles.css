@@ -68,8 +68,6 @@ input,select {width:100%;min-width:0;padding:8px}
 .field {display:grid;gap:4px;margin:12px 0}
 .field label {font-size:12px;font-weight:550}
 .field p {font-size:11px;color:var(--muted)}
-.field-error {font-size:12px;color:var(--bad);min-height:18px}
-.field-error:empty {display:none}
 .form-footer {display:flex;justify-content:flex-end;align-items:center;gap:7px;border-top:1px solid var(--line);padding-top:15px;margin-top:22px;flex-wrap:wrap}
 .form-footer button {min-width:88px}
 .wizard {max-width:900px;margin:0 auto;padding:10px 0 80px}
@@ -79,6 +77,8 @@ input,select {width:100%;min-width:0;padding:8px}
 .summary dd {margin:0;overflow-wrap:anywhere}
 .toast {position:fixed;right:17px;bottom:15px;z-index:20;max-width:min(420px,calc(100vw - 34px));color:#fff;background:#263137;border:1px solid #49555a;border-radius:3px;padding:10px 14px;font-size:13px;pointer-events:none;opacity:0;visibility:hidden}
 .toast.show {opacity:1;visibility:visible}
+.form-alert {z-index:21;color:var(--bad);background:var(--panel);border-color:var(--bad);box-shadow:0 2px 8px #0002}
+.form-alert button {display:block;margin-top:8px;pointer-events:auto;color:var(--text)}
 .initial-loading {padding:24px;color:var(--muted)}
 .empty-area {padding:24px}
 @media (max-width:850px) {

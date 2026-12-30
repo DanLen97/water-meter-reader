@@ -5,6 +5,7 @@ const maxMillilitres = 9223372036854775807n;
 const header = document.querySelector("#header");
 const workspace = document.querySelector("#workspace");
 const toast = document.querySelector("#toast");
+const formAlert = document.querySelector("#form-alert");
 const preferences = {
   get(key) { try { return localStorage.getItem("wmr-" + key); } catch { return null; } },
   set(key, value) { try { localStorage.setItem("wmr-" + key, value); } catch { /* Optional display preference. */ } }
@@ -256,8 +257,6 @@ function configView(record) {
     element("h2",{},t("Demo-Konfiguration","Demo configuration")),
     paragraph(t("Bildquelle, Kalibrierung und automatische Erkennung sind in dieser Version noch nicht verfügbar.","Image source, calibration and automatic recognition are not available in this version yet."),"muted small"),
     meterFields(draft),
-    (uncertain||state.formError)?element("p",{className:"field-error",role:"alert"},formErrorMessage(uncertain?"uncertain":state.formError)):null,
-    uncertain?button(t("Neu laden und prüfen","Reload and review"),()=>location.reload()):null,
     element("div",{className:"form-footer"},element("button",{type:"submit",className:"primary",disabled:state.mutation||uncertain},state.mutation?t("Speichert…","Saving…"):t("Speichern","Save"))));
   return element("div",{className:"content"},stepper,form);
 }
@@ -340,8 +339,6 @@ function wizardView() {
       meterFields(draft,false,true),
       paragraph(t("Mit Zähler hinzufügen wird die Demo-Konfiguration lokal gespeichert. Es werden keine echten Messungen gestartet.","Add demo meter stores the demo configuration locally. It does not start real measurements."),"muted small")
     ],
-    state.formError?element("p",{className:"field-error",role:"alert"},formErrorMessage(state.formError)):null,
-    draft.uncertain?button(t("Neu laden und prüfen","Reload and review"),()=>location.reload()):null,
     element("div",{className:"form-footer"},
       button(t("Abbrechen","Cancel"),cancelWizard,{className:"quiet",disabled:state.mutation}),
       button(t("Zurück","Back"),wizardBack,{disabled:state.mutation||draft.step===0}),
@@ -356,9 +353,24 @@ function integrationView() {
     element("header",{className:"detail-head"},element("h1",{},"Home Assistant Integration"),paragraph(t("Optional · deaktiviert","Optional · disabled"))),
     element("div",{className:"content"},paragraph(t("MQTT wird in dieser Version noch nicht unterstützt. Es werden keine Verbindungen aufgebaut.","MQTT is not supported in this version. No connections are opened."),"notice")));
 }
+function renderFormAlert() {
+  const inConfig=state.page==="meter"&&state.tab==="config"&&!!state.record;
+  const inWizard=state.page==="wizard"&&!!state.wizard;
+  const uncertain=inConfig&&state.uncertainSaves.has(state.record.id);
+  const uncertainCreate=inWizard&&state.wizard.uncertain;
+  const error=uncertain?"uncertain":uncertainCreate?"create_uncertain":(inConfig||inWizard)?state.formError:null;
+  const key=error?language+":"+error:"";
+  if(formAlert.dataset.key===key)return;
+  formAlert.dataset.key=key;
+  formAlert.classList.toggle("show",!!error);
+  formAlert.replaceChildren(...(error?[element("p",{},formErrorMessage(error)),
+    ...(uncertain||uncertainCreate?[button(t("Neu laden und prüfen","Reload and review"),()=>location.reload())]:[])]:[]));
+}
+
 function render() {
   renderHeader();
   workspace.setAttribute("aria-busy",String(state.loading||state.mutation));
   workspace.replaceChildren(state.page==="wizard"&&state.wizard?wizardView():element("div",{className:"layout"},meterNavigation(),state.page==="integration"?integrationView():detailView()));
+  renderFormAlert();
 }
 loadMeters();

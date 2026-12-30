@@ -77,9 +77,12 @@ test("edits a demo baseline exactly, stays in configuration, and keeps a failed 
     const baseline=page.getByLabel("Manueller Demo-Ausgangswert (m³)");
     await name.fill("Test Wasser");
     await baseline.fill("9223372036854,775808");
-    await page.getByRole("button",{name:"Speichern",exact:true}).click();
+    const saveButton=page.getByRole("button",{name:"Speichern",exact:true});
+    const originalPosition=await saveButton.boundingBox();
+    await saveButton.click();
     await page.getByText("Gib einen gültigen nichtnegativen Dezimalwert mit höchstens sechs Nachkommastellen ein.",{exact:true}).waitFor();
     assert.equal(calls.length,0);
+    assert.deepEqual(await saveButton.boundingBox(),originalPosition,"validation must not move form controls");
     await baseline.fill("9223372036854,775807");
     setFailPatch();
     await page.getByRole("button",{name:"Speichern",exact:true}).click();
