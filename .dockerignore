@@ -14,6 +14,8 @@
 !reader/images.py
 !reader/security.py
 !reader/store.py
+!reader/consensus.py
+!reader/reading_store.py
 !reader/volume.py
 !web/index.html
 !web/app.js
@@ -33,3 +35,4 @@
 !reader/wheel_phase_calibration.py
 !licenses/VisionState-wheel-reader-LICENSE
 !docs/wheel-phase-model.md
+!web/reading-history.mjs
