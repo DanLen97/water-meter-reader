@@ -25,7 +25,8 @@ from .roller import DigitEngine
 from .tesseract_roller import TesseractDigitEngine
 from .wheel_phase import WheelPhaseEngine, UnavailableWheelPhaseEngine
 from .configuration import ConfigurationConflict
-from .scheduler_runtime import AcquisitionRuntime, LocalVision, system_sample
+from .scheduler_runtime import AcquisitionRuntime, system_sample
+from .phase_runtime import PhaseVision
 from .mqtt_settings import MqttSettingsStore, mqtt_settings_router
 from .mqtt_runtime import MqttRuntime
 
@@ -205,7 +206,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if start_scheduler:
             runtime=AcquisitionRuntime(store,readings,
                 capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
-                recognize=scheduled_recognize if scheduled_recognize is not None else LocalVision(recognition_engine),
+                recognize=scheduled_recognize if scheduled_recognize is not None else PhaseVision(UnavailableWheelPhaseEngine()),
                 sample=scheduled_sample,image_slots=image_slots,vision_slots=proposal_slots)
             await refresh_runtime()
             task=asyncio.create_task(runtime.scheduler.run())

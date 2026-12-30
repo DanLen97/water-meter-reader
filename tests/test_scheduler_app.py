@@ -106,10 +106,19 @@ class SchedulerAppTests(unittest.TestCase):
             self.wait_reading(client,config["id"])
 
     def test_default_unqualified_opt_in_collects_diagnostics_but_no_accepted_measurement(self):
-        from reader.roller import DigitReading
-        class Engine:
-            def recognize(self,image):return DigitReading("9",99)
-        with TestClient(create_app(self.db,scheduled_capture=self.capture,digit_engine=Engine()),base_url="http://localhost") as client:
+        class ManualStock:
+            calls=0
+            def recognize(self,image):
+                self.calls+=1
+                raise AssertionError("Automatic stock OCR must not run")
+        class ManualPhase:
+            calls=0
+            def infer(self,cell,context):
+                self.calls+=1
+                raise AssertionError("Automatic model inference must not run")
+        stock,phase=ManualStock(),ManualPhase()
+        with TestClient(create_app(self.db,scheduled_capture=self.capture,digit_engine=stock,
+                                   phase_engine=phase),base_url="http://localhost") as client:
             _,config=self.configure(client);self.enable(client,config)
             deadline=time.monotonic()+10
             while time.monotonic()<deadline:
@@ -118,6 +127,7 @@ class SchedulerAppTests(unittest.TestCase):
                 time.sleep(.025)
             else:self.fail("No synthetic diagnostic attempt")
             self.assertIsNone(overview["last_accepted"])
+            self.assertEqual((stock.calls,phase.calls),(0,0))
             attempt=overview["latest_attempt"]
             self.assertEqual(attempt["status"],"rejected")
             self.assertTrue(attempt["has_diagnostic"])

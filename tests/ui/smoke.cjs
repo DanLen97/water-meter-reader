@@ -1057,12 +1057,13 @@ test('manual resume confirms continuity independently, rollover is explicitly co
     assert.equal(await confirm.isEnabled(),false);assert.equal(resumeCalls.length,0);
     await page.getByLabel('I confirm manual resume without adding consumption.').check();
     await confirm.click();
-    await page.getByText('Resume confirmed. Enable and save automated readings separately if desired.',{exact:true}).waitFor();
+    await page.getByText('Resume confirmed. Enable and save scheduled diagnostics separately if desired.',{exact:true}).waitFor();
     assert.equal(resumeCalls.length,1);assert.equal(resumeCalls[0].manual_event_id,12);assert.equal(resumeCalls[0].previous_observation_id,accepted.observation_id);
     assert.equal(calls.length,1);
-    assert.equal(await page.getByLabel('Enable automated readings').isChecked(),false);
+    assert.equal(await page.getByLabel('Enable scheduled diagnostics').isChecked(),false);
+    await page.getByText('No AI model selected. Scheduled acquisition stores diagnostics only; no accepted readings.',{exact:true}).waitFor();
     await page.getByLabel('Rollover capacity (m³, empty = off)').fill('0.00001');
-    await page.getByLabel('Enable automated readings').check();
+    await page.getByLabel('Enable scheduled diagnostics').check();
     await page.getByRole('button',{name:'Save',exact:true}).click();
     await page.getByText('Changes saved.',{exact:true}).waitFor();
     assert.equal(calls[1].body.operation.enabled,true);assert.equal(calls[1].body.operation.rollover_capacity_m3,'0.00001');
