@@ -1007,8 +1007,12 @@ test('reading overview separates exact raw and cumulative accepted data from rej
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Show diagnostic images'}).click();
-    await page.getByRole('img',{name:'Original image'}).evaluate(img=>img.decode());
-    await page.getByRole('img',{name:'Recognition overlay'}).evaluate(img=>img.decode());
+    for(const label of ['Original image','Recognition overlay']){
+      const image=page.getByRole('img',{name:label});
+      await image.scrollIntoViewIfNeeded();
+      await page.waitForFunction(alt=>Array.from(document.images).some(img=>img.alt===alt&&img.complete&&img.naturalWidth>0),label);
+      assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight];}),[4,3]);
+    }
     await page.getByLabel('Select water meter').selectOption('66666666-6666-4666-8666-666666666666');
     await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
     assert.equal(await page.getByText('1000.000035 m³',{exact:true}).count(),0);
