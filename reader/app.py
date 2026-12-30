@@ -17,7 +17,8 @@ from .volume import parse_m3
 from .security import check_request, configured_hosts, json_body, json_bytes, parse_calibration_json, read_bounded_body
 from .camera import CameraError, CameraPolicy, credentials_from, fetch_jpeg, invalid_source
 from .images import ImageError, MAX_IMAGE_BYTES, MAX_BASE64_JPEG_CHARS, decode_reference_base64, verify_jpeg
-from .calibration import CalibrationError
+from .calibration import CalibrationError, validate_orientation
+from .vision import build_proposal
 from .configuration import ConfigurationConflict
 
 
@@ -129,7 +130,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                camera_policy: CameraPolicy | None = None,
                camera_timeout_seconds: float = 8,
                image_send_timeout_seconds: float = 15,
-               calibration_parse_timeout_seconds: float = 2) -> FastAPI:
+               calibration_parse_timeout_seconds: float = 2,
+               proposal_timeout_seconds: float = 8) -> FastAPI:
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
@@ -140,6 +142,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     image_slots = asyncio.Semaphore(2)
     configuration_parse_slots = asyncio.Semaphore(2)
+    proposal_slots = asyncio.Semaphore(1)
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
@@ -373,6 +376,62 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if not isinstance(data, dict):
             raise CalibrationError("Expected configuration JSON object")
         return data
+
+    async def compute_proposal(image_input, orientation, revision, geometry_revision, *, encoded=False):
+        if proposal_slots.locked():
+            raise ImageError("proposal_busy", "Proposal processing is busy; try again", 429)
+        await proposal_slots.acquire()
+
+        def run():
+            image = decode_reference_base64(image_input) if encoded else image_input
+            return build_proposal(image, orientation, revision, geometry_revision)
+
+        try:
+            worker = asyncio.create_task(asyncio.to_thread(run))
+        except BaseException:
+            proposal_slots.release()
+            raise
+
+        def release_proposal(completed):
+            # Never release the CPU slot while a timed-out/cancelled request's
+            # actual worker remains active.
+            proposal_slots.release()
+            if not completed.cancelled():
+                completed.exception()
+
+        worker.add_done_callback(release_proposal)
+        try:
+            async with asyncio.timeout(proposal_timeout_seconds):
+                return await asyncio.shield(worker)
+        except TimeoutError:
+            raise ImageError("proposal_timeout", "Proposal processing timed out; use manual regions", 408) from None
+
+    @app.post("/api/v1/proposals")
+    async def propose_transient(request: Request):
+        data = await calibration_body(request, reserve_image=True)
+        if data.keys() != {"reference_jpeg_base64","orientation"}:
+            raise CalibrationError("Proposal requires raw JPEG and orientation")
+        orientation = validate_orientation(data["orientation"])
+        return await compute_proposal(data["reference_jpeg_base64"],orientation,None,None,encoded=True)
+
+    @app.post("/api/v1/meters/{meter_id}/proposals")
+    async def propose_stored(meter_id: str, request: Request):
+        check_meter_id(meter_id)
+        data = await json_body(request)
+        if (not isinstance(data,dict) or data.keys() != {"expected_revision","reference_digest","orientation"}
+                or not isinstance(data["reference_digest"],str)
+                or not re.fullmatch(r"[a-f0-9]{64}",data["reference_digest"])):
+            raise CalibrationError("Stored proposal requires configuration revision, reference digest and orientation")
+        orientation = validate_orientation(data["orientation"])
+        await claim_image_slot(request)
+        snapshot = await run_in_threadpool(store.proposal_snapshot,meter_id,data["expected_revision"],data["reference_digest"])
+        if snapshot is None:
+            raise HTTPException(404,"Meter not found")
+        image,geometry_revision = snapshot
+        result = await compute_proposal(image,orientation,data["expected_revision"],geometry_revision)
+        await run_in_threadpool(store.check_proposal_snapshot,meter_id,data["expected_revision"],
+                                data["reference_digest"],geometry_revision)
+        return result
 
     @app.post("/api/v1/meters/setup", status_code=201)
     async def setup_meter(request: Request):

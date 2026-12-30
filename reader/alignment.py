@@ -35,7 +35,8 @@ def _reject(reason: str, samples: int=0) -> AlignmentResult:
     return AlignmentResult(False,reason,static_samples=samples)
 
 def align_reference(reference: Image.Image, observation: Image.Image, *,
-                    variable_rects: tuple[tuple[int,int,int,int],...]) -> AlignmentResult:
+                    variable_rects: tuple[tuple[int,int,int,int],...],
+                    source_contains=None) -> AlignmentResult:
     """Bounded Euclidean matching against known static areas.
 
     Reference/observation have same upright canvas. Variable rects are exact
@@ -77,7 +78,8 @@ def align_reference(reference: Image.Image, observation: Image.Image, *,
     quadrant=[[] for _ in range(4)]
     for y in range(margin,h-margin,3):
         for x in range(margin,w-margin,3):
-            if any(l<=x<=r and t<=y<=z for l,t,r,z in boxes):
+            if (any(l<=x<=r and t<=y<=z for l,t,r,z in boxes)
+                    or (source_contains is not None and not source_contains((x+.5)*sx,(y+.5)*sy,math.sqrt(2)*margin*max(sx,sy)))):
                 continue
             j=y*w+x
             gradient=abs(a[j+1]-a[j-1])+abs(a[j+w]-a[j-w])
