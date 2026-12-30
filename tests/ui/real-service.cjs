@@ -101,7 +101,17 @@ test("real app serves the private demo workspace and persists browser-created co
     await page.getByRole("button",{name:"New meter",exact:true}).click();
     await page.getByLabel("Meter name").fill("Synthetic browser meter");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:syntheticJpeg(400,300,[40,90,120])});
+    await page.getByRole("img",{name:"Reference image"}).waitFor();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Add digit",exact:true}).click();
+    await page.getByLabel("Decimal exponent").fill("-6");
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
+    await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Confirm geometry",{exact:true}).check();
+    await page.getByLabel("Confirm baseline",{exact:true}).check();
     await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
     await page.getByRole("heading",{name:"Synthetic browser meter",exact:true}).waitFor();
     await page.getByText("0.000001 m³",{exact:true}).waitFor();
@@ -202,8 +212,8 @@ test("real local camera API and browser persist source and independent reference
     assert.equal((await fetch(service.origin+refPath)).status,404,"selection is not storage");
     await page.getByRole("button",{name:"Store reference",exact:true}).click();
     await page.getByText("Reference image stored.",{exact:true}).waitFor();
-    const stored=page.getByRole("img",{name:"Stored reference image"});await stored.waitFor();
-    assert.equal(await stored.evaluate(img=>img.naturalWidth),4);
+    const stored=page.getByRole("img",{name:"Reference image"});await stored.waitFor();
+    assert.equal(await stored.getAttribute("viewBox"),"0 0 4 5");
     const verifyReference=async()=>{
       const result=await fetch(service.origin+refPath);assert.equal(result.status,200);
       assert.equal(result.headers.get("etag"),`"${createHash("sha256").update(reference).digest("hex")}"`);
@@ -224,7 +234,7 @@ test("real local camera API and browser persist source and independent reference
     await page.getByRole("option",{name:"Controlled camera",exact:true}).waitFor({state:"attached"});
     assert.equal(await picker.inputValue(),source.id);
     await page.getByRole("button",{name:"2 Reference",exact:true}).click();await stored.waitFor();
-    assert.equal(await stored.evaluate(img=>img.naturalHeight),5);await verifyReference();
+    assert.equal(await stored.getAttribute("viewBox"),"0 0 4 5");await verifyReference();
     assert.equal(received.length,2,"restart/reference never captures automatically");
     assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
     assert(await page.evaluate(()=>document.documentElement.scrollWidth)<=321);
