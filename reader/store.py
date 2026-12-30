@@ -8,7 +8,7 @@ from .volume import ML_PER_M3, parse_m3
 from .camera import invalid_source, source_origin
 from .images import VerifiedJpeg
 from .calibration import (CalibrationError, validate_orientation, orientation_frame, validate_geometry,
-                          geometry_anchors, project_anchored_geometry, validate_operation, require_compatible_baseline)
+                          geometry_anchors, project_anchored_geometry, validate_operation, require_compatible_baseline, validate_rollover_capacity)
 from .configuration import (default_state, encode_state, load_state, insert_state, save_state,
                             reference_meta, reference_dimensions, configuration_record, bump, record_manual_baseline,
                             require_revision, ConfigurationConflict, baseline_issue, invalidate_baseline, source_revision)
@@ -133,8 +133,19 @@ class Store:
                     if invalidated or stale_geometry:
                         bump(state, geometry=stale_geometry)
                         save_state(db, meter["id"], state)
-                db.execute("PRAGMA user_version = 4")
-            elif version != 4:
+                version = 4
+            if version == 4:
+                # A prerelease migration must never activate acquisition.
+                # Preserve all previous geometry/baseline and no fabricated event.
+                from .reading_store import create_reading_tables
+                create_reading_tables(db)
+                for meter in db.execute("SELECT id FROM meters").fetchall():
+                    state = load_state(db,meter["id"])
+                    state["operation"]["enabled"] = False
+                    state["operation"]["rollover_capacity_m3"] = None
+                    save_state(db,meter["id"],state)
+                db.execute("PRAGMA user_version = 5")
+            elif version != 5:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):
@@ -178,6 +189,7 @@ class Store:
                     invalidate_baseline(db, meter_id, state, original["baseline_ml"], "baseline_source_changed")
                 if baseline_changed:
                     state["baseline_confirmed"] = False
+                    state["operation"]["enabled"] = False
                     record_manual_baseline(db, meter_id, baseline, False,
                                            baseline_issue(state, reference_meta(db,meter_id),baseline))
                 bump(state, geometry=geometry_changed)
@@ -321,6 +333,9 @@ class Store:
         frame = orientation_frame({"width":image.width,"height":image.height}, orientation)
         geometry = validate_geometry(digits, dials, frame, complete=True)
         operation = validate_operation(operation, complete=True)
+        validate_rollover_capacity(geometry,frame,operation["rollover_capacity_m3"])
+        if operation["enabled"] and source_id is None:
+            raise CalibrationError("Acquisition requires a selected camera source")
         baseline = parse_m3(operation["baseline_m3"])
         require_compatible_baseline(geometry, frame, baseline)
         state = default_state()
@@ -328,6 +343,10 @@ class Store:
                      operation={k:v for k,v in operation.items() if k != "baseline_m3"},
                      baseline_confirmed=True)
         bump(state, geometry=True)
+        # In a complete initial setup these two options were explicitly
+        # reviewed against the just-confirmed geometry.
+        state["operation"]["enabled"]=operation["enabled"]
+        state["operation"]["rollover_capacity_m3"]=operation["rollover_capacity_m3"]
         state.update(confirmed_geometry_revision=state["geometry_revision"],
                      confirmed_reference_digest=image.digest, confirmed_source_id=source_id)
         with self.connect() as db:
@@ -397,9 +416,12 @@ class Store:
                     state.update(**validated, anchors=anchors)
                     geometry_changed = True
             elif step == "operation":
-                operation = validate_operation(changes["operation"])
+                operation = validate_operation(changes["operation"],previous=state["operation"])
                 baseline = parse_m3(operation["baseline_m3"])
                 explicit = changes["confirm_baseline"]
+                refresh = changes.get("refresh_baseline",False)
+                if type(refresh) is not bool or (refresh and not explicit):
+                    raise CalibrationError("Fresh manual baseline review requires explicit confirmation")
                 if explicit:
                     frame = orientation_frame(reference_dimensions(reference), state["orientation"])
                     require_compatible_baseline(state, frame, baseline)
@@ -409,8 +431,29 @@ class Store:
                                                old_confirmation and baseline == meter["baseline_ml"] and issue is None)
                 if explicit:
                     state["baseline_invalidation_reason"] = None
-                if baseline != meter["baseline_ml"] or state["baseline_confirmed"] != old_confirmation:
+                manual_changed = baseline != meter["baseline_ml"] or state["baseline_confirmed"] != old_confirmation or refresh
+                if manual_changed:
                     record_manual_baseline(db, meter_id, baseline, state["baseline_confirmed"], issue)
+                # A renewed baseline following any accepted observation must
+                # require explicit continuity review before re-enabling.
+                accepted = db.execute("SELECT 1 FROM last_accepted WHERE meter_id=?",(meter_id,)).fetchone() is not None
+                if manual_changed and (accepted or not state["baseline_confirmed"]):
+                    if changes["operation"].get("enabled") is True:
+                        raise CalibrationError("Save the manual baseline with acquisition disabled before enabling")
+                    operation["enabled"] = False
+                if operation["rollover_capacity_m3"] is not None:
+                    frame = orientation_frame(reference_dimensions(reference),state["orientation"])
+                    validate_rollover_capacity(state,frame,operation["rollover_capacity_m3"])
+                if operation["enabled"]:
+                    if (source_id is None or reference is None or not state["baseline_confirmed"]
+                            or issue is not None or operation["max_rate_m3_per_hour"] is None
+                            or state["confirmed_geometry_revision"]!=state["geometry_revision"]
+                            or state["confirmed_reference_digest"]!=reference["digest"]
+                            or state["confirmed_source_id"]!=source_id):
+                        raise CalibrationError("Acquisition requires confirmed current camera, geometry, baseline and maximum rate")
+                    from .reading_store import requires_resume
+                    if requires_resume(db,meter_id,state,reference,source_id):
+                        raise ConfigurationConflict("Review manual replacement or resume before enabling acquisition")
                 state["operation"] = {key:value for key,value in operation.items() if key != "baseline_m3"}
             else:
                 raise CalibrationError("Unknown configuration step")
@@ -420,7 +463,8 @@ class Store:
                 if issue is not None:
                     invalidate_baseline(db, meter_id, state, baseline, issue)
 
-            if (geometry_changed or before != encode_state(state) or name != meter["name"]
+            if (geometry_changed or (step == "operation" and changes.get("refresh_baseline",False))
+                    or before != encode_state(state) or name != meter["name"]
                     or source_id != meter["source_id"] or baseline != meter["baseline_ml"]):
                 bump(state, geometry=geometry_changed)
                 db.execute("UPDATE meters SET name=?, source_id=?, baseline_ml=? WHERE id=?",

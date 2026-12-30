@@ -1,8 +1,16 @@
-FROM python:3.12-slim
+FROM python:3.12.16-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
 
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     WMR_DATABASE=/data/reader.sqlite3
+
+# Official Debian Tesseract, fixed tested major/minor and exact fast English
+# model. Package licensing notices remain in /usr/share/doc.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends tesseract-ocr=5.5.0-1+b1 tesseract-ocr-eng=1:4.1.0-2 \
+    && printf '%s  %s\n' 7d4322bd2a7749724879683fc3912cb542f19906c83bcc1a52132556427170b2 /usr/share/tesseract-ocr/5/tessdata/eng.traineddata | sha256sum -c - \
+    && tesseract --version | grep -Fx 'tesseract 5.5.0' \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
 COPY requirements.txt .

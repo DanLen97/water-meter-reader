@@ -347,6 +347,8 @@ DEFAULT_OPERATION = {
     "retry_count": 2,
     "ha_included": False,
     "baseline_m3": None,
+    "enabled": False,
+    "rollover_capacity_m3": None,
 }
 
 
@@ -357,8 +359,20 @@ def format_m3(value):
     return f"{whole}.{fraction:06d}".rstrip("0").rstrip(".")
 
 
-def validate_operation(value, *, complete=False):
-    item = _object(value, DEFAULT_OPERATION.keys(), "operation")
+def validate_operation(value, *, complete=False, previous=None):
+    extensions = {"enabled", "rollover_capacity_m3"}
+    required = DEFAULT_OPERATION.keys() - extensions
+    if not isinstance(value,dict) or not required <= value.keys() or value.keys() - DEFAULT_OPERATION.keys():
+        raise CalibrationError("Invalid operation fields")
+    item = {**DEFAULT_OPERATION, **(previous or {}), **value}
+    if type(item["enabled"]) is not bool:
+        raise CalibrationError("Acquisition enabled must be a boolean")
+    try:
+        capacity = parse_m3(item["rollover_capacity_m3"])
+    except ValueError:
+        raise CalibrationError("Rollover capacity must be an exact positive m³ decimal string") from None
+    if capacity == 0:
+        raise CalibrationError("Rollover capacity must be positive")
     if type(item["ha_included"]) is not bool:
         raise CalibrationError("HA inclusion must be a boolean")
     try:
@@ -380,4 +394,17 @@ def validate_operation(value, *, complete=False):
         "retry_count": _integer(item["retry_count"], 0, 5, "Retry count"),
         "ha_included": item["ha_included"],
         "baseline_m3": format_m3(baseline),
+        "enabled": item["enabled"],
+        "rollover_capacity_m3": format_m3(capacity),
     }
+
+def validate_rollover_capacity(geometry, frame, capacity_m3):
+    """Explicit capacity must equal the exact full decimal display cycle."""
+    capacity = parse_m3(capacity_m3)
+    if capacity is None:
+        return
+    validated = validate_geometry(geometry["digits"], geometry["dials"], frame, complete=True)
+    weights = [10 ** (region["exponent"]+6) for region in validated["digits"]+validated["dials"]]
+    expected = 9*sum(weights)+min(weights)
+    if expected > MAX_VOLUME_ML or expected != capacity:
+        raise CalibrationError("Rollover capacity must equal the configured display wrap boundary")

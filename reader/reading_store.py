@@ -16,6 +16,8 @@ from typing import Callable
 from uuid import uuid4
 
 from .configuration import configuration_record, load_state, reference_meta
+from .calibration import format_m3
+from .volume import parse_m3
 from .consensus import (
     AcceptedReading, CompleteCandidate, Confirmed, Decision, Layout, Reason, Region, Snapshot, Status, Watermark,
 )
@@ -190,7 +192,28 @@ def create_reading_tables(db):
         db.execute(statement)
 
 
-def _context(db,meter_id,generation,capacity_ml=None):
+def _calibration_identity(meter_id,source_id,state,reference):
+    return _token(meter_id,source_id,state["geometry_revision"],reference["digest"],
+                  state["orientation"],state["digits"],state["dials"])
+
+
+def requires_resume(db,meter_id,state,reference,source_id):
+    row=_state(db,meter_id)
+    if _last(db,meter_id) is None:
+        return False
+    if row is None:
+        # Corrupt/incomplete durable state must never fabricate a new
+        # starting baseline over existing accepted history.
+        return True
+    manual=db.execute("SELECT id,confirmed FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
+                      (meter_id,)).fetchone()
+    return (reference is None or source_id is None or manual is None or manual["confirmed"]!=1
+            or not state["baseline_confirmed"]
+            or row["manual_event_id"]!=manual["id"]
+            or row["calibration_revision"]!=_calibration_identity(meter_id,source_id,state,reference))
+
+
+def _context(db,meter_id,generation,capacity_ml=None,*,require_enabled=True):
     meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
     if meter is None:
         raise ReadingConflict("Unknown meter")
@@ -200,6 +223,7 @@ def _context(db,meter_id,generation,capacity_ml=None):
     if (not _integer(generation) or config["revision"]!=generation
             or config["calibration_status"]!="confirmed"
             or config["operation"]["baseline_confirmed"] is not True
+            or (require_enabled and config["operation"]["enabled"] is not True)
             or config["source_id"] is None or config["source_revision"] is None
             or reference is None or config["resolution_ml"] is None):
         raise ReadingConflict("Current source, calibration and confirmed manual baseline are required")
@@ -207,8 +231,11 @@ def _context(db,meter_id,generation,capacity_ml=None):
                       (meter_id,)).fetchone()
     if manual is None or manual["confirmed"]!=1 or manual["baseline_ml"]!=meter["baseline_ml"]:
         raise ReadingConflict("Explicit confirmed manual baseline required")
-    calibration=_token(meter_id,config["source_id"],config["geometry_revision"],reference["digest"],
-                       config["orientation"],config["digits"],config["dials"])
+    calibration=_calibration_identity(meter_id,config["source_id"],state,reference)
+    configured_capacity=parse_m3(config["operation"]["rollover_capacity_m3"])
+    if capacity_ml is not None and (type(capacity_ml) is not int or capacity_ml!=configured_capacity):
+        raise ReadingConflict("Rollover capacity does not match explicit persisted configuration")
+    capacity_ml=configured_capacity
     try:
         layout=Layout(calibration,int(config["resolution_ml"]),
                 tuple(Region(region["id"],10**(region["exponent"]+6),kind)
@@ -216,7 +243,6 @@ def _context(db,meter_id,generation,capacity_ml=None):
                 capacity_ml)
     except (TypeError,ValueError):
         raise ReadingConflict("Unsupported reading layout or rollover capacity") from None
-    from .volume import parse_m3
     max_flow=parse_m3(config["operation"]["max_rate_m3_per_hour"])
     if not _integer(max_flow,1):
         raise ReadingConflict("Explicit maximum flow required")
@@ -335,8 +361,8 @@ class ReadingStore:
         self.retention=retention or Retention()
 
     def initialize(self):
-        # Preparatory path only: future Store migration invokes
-        # create_reading_tables in its own versioned transaction.
+        # Migration is owned by Store.initialize(); the idempotent standalone
+        # helper remains useful for controlled storage tests.
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             create_reading_tables(db)
@@ -355,6 +381,8 @@ class ReadingStore:
                 raise ReadingConflict("Configured frame count changed")
             row=_state(db,meter_id)
             if row is None:
+                if _last(db,meter_id) is not None:
+                    raise ReadingConflict("Durable accepted state is incomplete; manual review required")
                 db.execute("""INSERT INTO reading_state(meter_id,calibration_revision,manual_event_id,raw_ml,total_ml,observed_at_ms)
                               VALUES(?,?,?,?,?,?)""",
                            (meter_id,context.layout.calibration_revision,context.manual_event_id,
@@ -387,7 +415,7 @@ class ReadingStore:
         """
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            context=_context(db,meter_id,generation)
+            context=_context(db,meter_id,generation,require_enabled=False)
             row=_state(db,meter_id)
             previous=_last(db,meter_id)
             if (row is None or previous is None or previous.observation_id!=previous_observation_id
@@ -485,6 +513,69 @@ class ReadingStore:
                     break
                 db.execute("DELETE FROM reading_diagnostics WHERE observation_id=?",(row["observation_id"],))
                 total-=row["size_bytes"]
+
+    @staticmethod
+    def _event_dto(event):
+        if event is None:
+            return None
+        return {"observation_id":event.observation_id,"raw_m3":format_m3(event.raw_ml),
+                "total_m3":format_m3(event.total_ml),"observed_at_ms":event.observed_at_ms,
+                "calibration_revision":event.calibration_revision,"acquisition_revision":event.acquisition_revision}
+
+    @staticmethod
+    def _attempt_rows(db,meter_id,limit):
+        return db.execute("""SELECT a.*,EXISTS(SELECT 1 FROM reading_diagnostics d
+                    WHERE d.observation_id=a.observation_id) AS has_diagnostic FROM reading_attempts a
+                    WHERE meter_id=? ORDER BY a.rowid DESC LIMIT ?""",(meter_id,limit)).fetchall()
+
+    @staticmethod
+    def _attempt_dto(row):
+        return {"observation_id":row["observation_id"],"completed_at_ms":row["completed_at_ms"],
+                "status":row["status"],"reason":row["reason"],
+                "candidate_raw_m3":format_m3(row["candidate_raw_ml"]),"quality_ppm":row["quality_ppm"],
+                "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"])}
+
+    def overview(self,meter_id):
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
+            if meter is None:
+                return None
+            state=load_state(db,meter_id)
+            reference=reference_meta(db,meter_id)
+            config=configuration_record(db,meter,state,reference)
+            manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
+                              (meter_id,)).fetchone()
+            recent=self._attempt_rows(db,meter_id,1)
+            return {"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
+                    "latest_attempt":self._attempt_dto(recent[0]) if recent else None,
+                    "manual_baseline_m3":config["operation"]["baseline_m3"],
+                    "manual_baseline_confirmed":config["operation"]["baseline_confirmed"],
+                    "manual_event_id":manual["id"] if manual else None,
+                    "resume_required":requires_resume(db,meter_id,state,reference,meter["source_id"])}
+
+    def history_snapshot(self,meter_id,limit=100):
+        if not _integer(limit,1,100):
+            raise ValueError("Invalid history limit")
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            if db.execute("SELECT 1 FROM meters WHERE id=?",(meter_id,)).fetchone() is None:
+                return None
+            readings=[self._event_dto(_event(row)) for row in db.execute(
+                "SELECT * FROM accepted_history WHERE meter_id=? ORDER BY capture_sequence DESC LIMIT ?",
+                (meter_id,min(limit,self.retention.history_count)))]
+            attempts=[self._attempt_dto(row) for row in self._attempt_rows(db,meter_id,min(limit,self.retention.attempt_count))]
+            return {"meter_id":meter_id,"readings":readings,"attempts":attempts}
+
+    def diagnostic_image(self,meter_id,observation_id,kind):
+        # Only one bounded blob is materialized; caller holds image lease.
+        column={"original":"d.original","overlay":"d.overlay"}.get(kind)
+        if column is None:
+            return None
+        with self.store.connect() as db:
+            row=db.execute(f"""SELECT {column} AS image FROM reading_diagnostics d JOIN reading_attempts a
+                        USING(observation_id) WHERE a.meter_id=? AND d.observation_id=?""",(meter_id,observation_id)).fetchone()
+        return None if row is None else verify_jpeg(row["image"])
 
     def last_accepted(self,meter_id)->AcceptedEvent|None:
         """Durable accepted event, never a manual baseline or rejected attempt."""
