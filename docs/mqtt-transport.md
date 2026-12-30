@@ -1,7 +1,7 @@
 # Optional local Home Assistant MQTT transport (#10)
 
 This is the backend transport/configuration seam. There is no automatic production
-connection, runtime scheduler, settings API, real HA or live-device validation in
+connection, runtime scheduler, mounted settings API, real HA or live-device validation in
 this isolated branch. The existing reconciliation journal is shared by the future
 worker. Install the exact tested dependency `paho-mqtt==2.2.0` without extras
 when wiring the application/build context.
@@ -113,3 +113,35 @@ Primary references:
 - https://www.home-assistant.io/integrations/mqtt/#mqtt-discovery
 - https://www.home-assistant.io/integrations/sensor.mqtt/
 - https://contributors.home-assistant.io/core/entities/sensor/#long-term-statistics
+
+## Settings API integration seam
+
+`MqttSettingsStore(path)` creates an additive singleton in the same private
+SQLite database, mode 0600 on POSIX. It does not change application
+user_version or accepted reading history. The caller initializes it after
+the main Store and mounts `mqtt_settings_router(store, explicit_hosts=...)`
+under the existing request guards and lifespan. GET/PATCH
+`/api/v1/home-assistant` never calls network. Public response:
+`{revision, enabled, url, has_credentials, cleanup_pending, status}`.
+PATCH requires exact expected_revision plus at least one setting field.
+CAS conflicts 409 (reload and review); invalid settings 422 sanitized. Changes
+to broker authority or credentials while enabled must include explicit intended
+enabled flag. Disabling an enabled unchanged endpoint preserves cleanup-only
+authorization, but changing credentials/authority while disabled revokes
+that permission rather than reconnecting old broker silently. Pending old
+ownership remains recorded. A new enabled setting or separately reviewed
+old-broker cleanup procedure may recover it; do not silently discard old
+credentials or promise all previous broker entities were removed.
+
+The worker obtains `private_snapshot()` internally; never serialize this
+object to HTTP. Status is current-process and revision-bound, so a stale
+result and process restart cannot claim current ready. Ready means the last
+successful ACK-bearing reconciliation, not continuous connectivity. Pending
+means no successful output observed for the current settings yet. Disabled
+or cleanup_pending is based on exact owned topics while disabled; while
+enabled, cleanup_pending is the current known count of prior broker ownership
+and last worker-confirmed cleanup work (same-broker exclusion count is
+unknown until worker runs). Settings API responses are no-store, bounded,
+strict duplicate-key JSON, same-origin Host/Origin checks. Nine new API and
+SQLite tests = 43 total isolated MQTT tests; no real outbound call on save,
+even with enabled:true. Mounted route and worker still require final integration.
