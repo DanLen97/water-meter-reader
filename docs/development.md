@@ -6,6 +6,7 @@ baseline of 12.345678 m³. A baseline is an editable demonstration value, not
 an automatically recognized reading, confirmed production measurement or
 consumption history. Optional camera test snapshots and independent demo
 reference uploads are available; see [camera sources and references](camera-sources.md).
+Guided calibration and independently editable steps are described in [reference calibration](calibration.md).
 There is no recognition, scheduler, Home Assistant or MQTT code in this slice.
 
 ## Start with Docker Compose
