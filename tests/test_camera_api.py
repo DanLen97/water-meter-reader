@@ -138,7 +138,7 @@ class CameraApiTests(unittest.TestCase):
                 self.end_headers()
                 try:
                     self.wfile.write(body)
-                except (BrokenPipeError, ConnectionResetError):
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
                     pass
 
             def do_GET(self):
@@ -149,7 +149,7 @@ class CameraApiTests(unittest.TestCase):
                 if self.path == "/redirect":
                     return self.reply(b"",status=302,headers={"Location":"/redirect-target"})
                 if self.path == "/slow":
-                    time.sleep(.5)
+                    time.sleep(2)
                 if self.path == "/trickle":
                     self.send_response(200)
                     self.send_header("Content-Type","image/jpeg")
@@ -159,8 +159,8 @@ class CameraApiTests(unittest.TestCase):
                         for start in range(0,len(image),32):
                             self.wfile.write(image[start:start+32])
                             self.wfile.flush()
-                            time.sleep(.04)
-                    except (BrokenPipeError,ConnectionResetError):
+                            time.sleep(.10)
+                    except (BrokenPipeError,ConnectionResetError,ConnectionAbortedError):
                         pass
                     return
                 if self.path == "/block":
@@ -237,8 +237,9 @@ class CameraApiTests(unittest.TestCase):
 
     def test_bad_camera_images_failures_and_timeout_are_redacted(self):
         from reader.camera import CameraPolicy
-        origin, image, _, _, _ = self.start_fixture()
-        with self.client(camera_policy=CameraPolicy(allow_loopback_for_tests=True), camera_timeout_seconds=.2) as client:
+        origin, image, calls, _, _ = self.start_fixture()
+        # Normal response tests should not depend on subsecond HTTP client startup.
+        with self.client(camera_policy=CameraPolicy(allow_loopback_for_tests=True), camera_timeout_seconds=3) as client:
             source = self.add_source(client, origin+"/ok")
             path = f"/api/v1/sources/{source['id']}"
             for endpoint, code, status in (
@@ -247,7 +248,6 @@ class CameraApiTests(unittest.TestCase):
                 ("/declared-oversize","image_size",502), ("/disconnect","camera_connection",502),
                 ("/dimensions","image_dimensions",502), ("/pixels","image_dimensions",502),
                 ("/encoded","image_type",502), ("/failure","camera_http",502),
-                ("/slow","camera_timeout",504), ("/trickle","camera_timeout",504),
             ):
                 with self.subTest(endpoint=endpoint):
                     self.assertEqual(client.patch(path,json={"url":origin+endpoint}).status_code,200)
@@ -256,6 +256,19 @@ class CameraApiTests(unittest.TestCase):
                     self.assertEqual(response.json()["code"],code)
                     self.assertNotIn(origin,response.text)
                     self.assertNotIn("private response content",response.text)
+        # Separate intentional deadline failures from ordinary response parsing.
+        # Both endpoints deliberately take longer than the one-second total
+        # capture deadline, and the fixture must actually receive each request.
+        with self.client(camera_policy=CameraPolicy(allow_loopback_for_tests=True),camera_timeout_seconds=1) as client:
+            for endpoint in ("/slow","/trickle"):
+                with self.subTest(endpoint=endpoint):
+                    self.assertEqual(client.patch(path,json={"url":origin+endpoint}).status_code,200)
+                    response=client.post(path+"/capture",json={})
+                    self.assertEqual((response.status_code,response.json()["code"]),(504,"camera_timeout"))
+                    self.assertTrue(any(received==endpoint for received,_ in calls))
+                    self.assertNotIn(origin,response.text)
+                    self.assertNotIn("private response content",response.text)
+        with self.client(camera_policy=CameraPolicy(allow_loopback_for_tests=True),camera_timeout_seconds=3) as client:
             self.assertEqual(client.patch(path,json={"url":origin+"/ok"}).status_code,200)
             self.assertEqual(client.post(path+"/capture",json={}).content,image)
             self.assertEqual(client.get("/api/v1/meters").json()["meters"][0]["baseline_m3"],"12.345678")
