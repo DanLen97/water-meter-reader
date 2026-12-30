@@ -89,9 +89,42 @@ def validate_source_changes(data: object, *, create: bool, policy: CameraPolicy)
     return changes
 
 
+class HoldImageResponseSlots:
+    # Pure ASGI middleware outside the HTTP middleware streaming bridge.
+    # A route puts the release hook into its request scope; only the outer
+    # application's completion or cancellation releases the slot.
+    def __init__(self, app, send_timeout_seconds: float):
+        self.app = app
+        self.send_timeout_seconds = send_timeout_seconds
+
+    async def __call__(self, scope, receive, send):
+        deadline = None
+
+        async def bounded_send(message):
+            nonlocal deadline
+            if "wmr_image_release" not in scope:
+                await send(message)
+                return
+            if deadline is None:
+                deadline = asyncio.get_running_loop().time() + self.send_timeout_seconds
+            # A stalled reader must not retain an image slot forever. If a
+            # response is already started, the ASGI server closes that
+            # incomplete response when the deadline exception propagates.
+            async with asyncio.timeout_at(deadline):
+                await send(message)
+
+        try:
+            await self.app(scope, receive, bounded_send)
+        finally:
+            release = scope.pop("wmr_image_release", None)
+            if release is not None:
+                release()
+
+
 def create_app(database: Path | str | None = None, *, web_dir: Path | None = None,
                camera_policy: CameraPolicy | None = None,
-               camera_timeout_seconds: float = 8) -> FastAPI:
+               camera_timeout_seconds: float = 8,
+               image_send_timeout_seconds: float = 15) -> FastAPI:
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
@@ -102,15 +135,11 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     image_slots = asyncio.Semaphore(2)
 
-    @asynccontextmanager
-    async def image_slot():
+    async def claim_image_slot(request: Request):
         if image_slots.locked():
             raise CameraError("camera_busy", "Image processing is busy; try again", 429)
         await image_slots.acquire()
-        try:
-            yield
-        finally:
-            image_slots.release()
+        request.scope["wmr_image_release"] = image_slots.release
 
     explicit_hosts = configured_hosts(os.environ.get("WMR_ALLOWED_HOSTS", ""))
 
@@ -137,6 +166,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cross-Origin-Resource-Policy"] = "same-origin"
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; "
             "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
@@ -232,20 +262,20 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         source = await run_in_threadpool(store.private_source, source_id)
         if source is None:
             raise HTTPException(404, "Camera source not found")
-        async with image_slot():
-            image = await fetch_jpeg(source, camera_policy, timeout_seconds=camera_timeout_seconds)
-            if await run_in_threadpool(store.private_source, source_id) != source:
-                raise CameraError("invalid_source", "Camera settings changed; capture again", 409)
-            return Response(image.data, media_type="image/jpeg", headers=image.headers)
+        await claim_image_slot(request)
+        image = await fetch_jpeg(source, camera_policy, timeout_seconds=camera_timeout_seconds)
+        if await run_in_threadpool(store.private_source, source_id) != source:
+            raise CameraError("invalid_source", "Camera settings changed; capture again", 409)
+        return Response(image.data, media_type="image/jpeg", headers=image.headers)
 
     @app.get("/api/v1/meters/{meter_id}/reference")
-    async def get_reference(meter_id: str):
+    async def get_reference(meter_id: str, request: Request):
         check_meter_id(meter_id)
-        async with image_slot():
-            image = await run_in_threadpool(store.get_reference, meter_id)
-            if image is None:
-                raise HTTPException(404, "Reference image not found")
-            return Response(image.data, media_type="image/jpeg", headers=image.headers)
+        await claim_image_slot(request)
+        image = await run_in_threadpool(store.get_reference, meter_id)
+        if image is None:
+            raise HTTPException(404, "Reference image not found")
+        return Response(image.data, media_type="image/jpeg", headers=image.headers)
 
     @app.post("/api/v1/meters/{meter_id}/reference", status_code=204)
     async def upload_reference(meter_id: str, request: Request):
@@ -261,21 +291,23 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             raise ImageError("image_type", "Upload a raw image/jpeg reference", 415)
         if await run_in_threadpool(store.get, meter_id) is None:
             raise HTTPException(404, "Meter not found")
-        async with image_slot():
-            try:
-                async with asyncio.timeout(10):
-                    data = await read_bounded_body(request, MAX_IMAGE_BYTES)
-            except TimeoutError:
-                raise ImageError("image_timeout", "Reference upload timed out", 408) from None
-            except HTTPException as exc:
-                if exc.status_code == 413:
-                    raise ImageError("image_size", "JPEG exceeds the 5 MiB limit", 413) from None
-                raise
-            image = await run_in_threadpool(verify_jpeg, data)
-            if not await run_in_threadpool(store.put_reference, meter_id, image):
-                raise HTTPException(404, "Meter not found")
-            return Response(status_code=204, headers=image.headers)
+        await claim_image_slot(request)
+        try:
+            async with asyncio.timeout(10):
+                data = await read_bounded_body(request, MAX_IMAGE_BYTES)
+        except TimeoutError:
+            raise ImageError("image_timeout", "Reference upload timed out", 408) from None
+        except HTTPException as exc:
+            if exc.status_code == 413:
+                raise ImageError("image_size", "JPEG exceeds the 5 MiB limit", 413) from None
+            raise
+        image = await run_in_threadpool(verify_jpeg, data)
+        if not await run_in_threadpool(store.put_reference, meter_id, image):
+            raise HTTPException(404, "Meter not found")
+        return Response(status_code=204, headers=image.headers)
 
+    # Add this after the HTTP middleware so it observes the actual outer send.
+    app.add_middleware(HoldImageResponseSlots, send_timeout_seconds=image_send_timeout_seconds)
     return app
 
 

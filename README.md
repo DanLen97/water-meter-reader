@@ -6,6 +6,6 @@ The reader is planned as a standalone Docker/Compose service with a local browse
 
 ## Project status
 
-The MVP is in development. The first runnable slice provides synthetic demo configuration only: no camera acquisition, recognition or MQTT publishing, and no hardware reliability claims. See the [local development and Docker startup guide](docs/development.md). See the [MVP specification](https://github.com/DanLen97/water-meter-reader/issues/1) and the [implementation tracker](https://github.com/DanLen97/water-meter-reader/issues).
+The MVP is in development. The current demo slice provides local camera source configuration, explicit snapshot tests and independent JPEG reference uploads. Automatic recognition, measurement scheduling and MQTT publishing are not implemented; no hardware reliability claims yet. See the [local development and Docker startup guide](docs/development.md). See the [MVP specification](https://github.com/DanLen97/water-meter-reader/issues/1) and the [implementation tracker](https://github.com/DanLen97/water-meter-reader/issues).
 
 Stable changes should be proposed through reviewed pull requests with passing tests. Development work is integrated on `integration/mvp`.

@@ -391,7 +391,7 @@ async function saveAssignment(record) {
   }finally{state.mutation=false;render();}
 }
 const IMAGE_LIMIT=5*1024*1024;
-const cameraErrors=new Set(["camera_timeout","camera_busy","camera_connection","camera_auth","camera_http","camera_redirect","image_type","image_invalid","image_size","image_dimensions","invalid_source"]);
+const cameraErrors=new Set(["camera_timeout","camera_busy","camera_connection","camera_auth","camera_http","camera_redirect","image_type","image_invalid","image_size","image_dimensions","image_orientation","invalid_source"]);
 function cameraError(code,status=0){const error=new Error(code);error.code=code;error.status=status;return error;}
 function cameraErrorText(code) {
   const values={
@@ -405,6 +405,8 @@ function cameraErrorText(code) {
     image_invalid:t("Das JPEG-Bild ist ungültig oder kann nicht dekodiert werden.","The JPEG image is invalid or cannot be decoded."),
     image_size:t("Das Bild überschreitet 5 MiB. Verwende eine kleinere Aufnahme.","The image exceeds 5 MiB. Use a smaller snapshot."),
     image_dimensions:t("Das Bild ist zu groß. Maximum: 4096 je Seite und 4 Megapixel.","The image dimensions are too large. Maximum: 4096 per side and 4 megapixels."),
+    image_orientation:t("Die JPEG-Ausrichtung ist ungültig. Verwende ein korrekt ausgerichtetes JPEG.","The JPEG orientation is invalid. Use a correctly oriented JPEG."),
+    reference_readback:t("Upload angenommen, aber das gespeicherte Bild konnte nicht bestätigt werden. Lade die Referenz erneut.","Upload accepted, but the stored image could not be verified. Reload the reference."),
     invalid_source:t("Die Kameraquelle ist ungültig. Prüfe die lokale Snapshot-URL.","The camera source is invalid. Check the local snapshot URL.")
   };
   return values[code]??t("Das Bild konnte nicht geladen werden. Versuche es erneut.","Unable to load the image. Try again.");
@@ -419,7 +421,7 @@ async function imageExchange(path,{method="GET",body,headers={},expectNoContent=
       try{const data=await response.json();if(cameraErrors.has(data?.code))code=data.code;}catch{/* Unrecognized response is not displayed. */}
       throw cameraError(code??"image_request",response.status);
     }
-    if(expectNoContent){if(response.status!==204)throw cameraError("image_request",response.status);return null;}
+    if(expectNoContent){if(response.status!==204)throw cameraError("image_request",response.status);const etag=response.headers.get("ETag");return {etag:etag&&/^"[0-9a-f]{64}"$/.test(etag)?etag:null};}
     if(response.headers.get("content-type")?.split(";")[0].trim().toLowerCase()!=="image/jpeg")throw cameraError("image_type");
     const length=response.headers.get("content-length");
     if(length!==null&&Number(length)>IMAGE_LIMIT)throw cameraError("image_size");
@@ -534,13 +536,16 @@ function chooseReferenceFile(entry,file) {
 }
 async function uploadReference(record,entry) {
   if(!activeReferenceView(record.id)||record.mode!=="demo"||!entry.loaded||entry.pending||entry.uncertain||!entry.file)return;
-  const file=entry.file;entry.pending=true;entry.error=null;render();
+  const file=entry.file;entry.pending=true;entry.error=null;
+  clearTimeout(toastTimer);toast.classList.remove("show");toast.textContent="";render();
   try{
-    await imageExchange(meterUrl(record.id)+"/reference",{method:"POST",body:file,
+    const accepted=await imageExchange(meterUrl(record.id)+"/reference",{method:"POST",body:file,
       headers:{"Content-Type":"image/jpeg","X-WMR-Upload":"1"},expectNoContent:true});
     entry.file=null;
     await fetchStoredReference(record.id,entry);
-    if(activeReferenceView(record.id))showToast(t("Referenzbild gespeichert.","Reference image stored."));
+    if(accepted.etag&&entry.image?.etag===accepted.etag){
+      if(activeReferenceView(record.id))showToast(t("Referenzbild gespeichert.","Reference image stored."));
+    }else{entry.image=null;entry.loaded=false;entry.uncertain=true;entry.error="reference_readback";}
   }catch(error){
     entry.error=error.code??"image_request";
     if(!error.status||error.status>=500){entry.uncertain=true;entry.image=null;entry.loaded=false;}
@@ -560,7 +565,7 @@ function referenceView(record) {
         button(t("Referenz speichern","Store reference"),()=>uploadReference(record,entry),{className:"primary",disabled:!entry.file||!entry.loaded||entry.pending||entry.uncertain||state.mutation}),
         button(t("Neu laden","Reload reference"),()=>loadReference(record),{disabled:entry.pending||state.mutation})),
       entry.error?paragraph(entry.error==="upload_type"?t("Wähle ein JPEG-Bild aus.","Select a JPEG image."):cameraErrorText(entry.error),"source-error"):null,
-      entry.uncertain?paragraph(t("Speichern konnte nicht bestätigt werden. Lade das gespeicherte Referenzbild vor einem weiteren Upload neu.","Upload could not be confirmed. Reload the stored reference before another upload."),"notice"):null),
+      entry.uncertain&&entry.error!=="reference_readback"?paragraph(t("Speichern konnte nicht bestätigt werden. Lade das gespeicherte Referenzbild vor einem weiteren Upload neu.","Upload could not be confirmed. Reload the stored reference before another upload."),"notice"):null),
     element("div",{className:"source-preview"},
       element("h2",{},t("Gespeicherte Referenz","Stored reference")),
       element("div",{className:"image-panel"},
@@ -582,7 +587,7 @@ function configView(record) {
   if(state.configStep===1)return element("div",{className:"content"},stepper,referenceView(record));
   const form=element("form",{className:"form-area",novalidate:"",onSubmit:event=>{event.preventDefault();saveConfiguration(record,draft);}},
     element("h2",{},t("Demo-Konfiguration","Demo configuration")),
-    paragraph(t("Bildquelle, Kalibrierung und automatische Erkennung sind in dieser Version noch nicht verfügbar.","Image source, calibration and automatic recognition are not available in this version yet."),"muted small"),
+    paragraph(t("Kalibrierung und automatische Erkennung sind in dieser Version noch nicht verfügbar.","Calibration and automatic recognition are not available in this version yet."),"muted small"),
     meterFields(draft),
     element("div",{className:"form-footer"},element("button",{type:"submit",className:"primary",disabled:state.mutation||uncertain},state.mutation?t("Speichert…","Saving…"):t("Speichern","Save"))));
   return element("div",{className:"content"},stepper,form);
@@ -658,7 +663,7 @@ function wizardView() {
   const form=element("form",{className:"form-area",novalidate:"",onSubmit:event=>{event.preventDefault();advanceWizard();}},
     draft.step===0?[
       element("h2",{},t("Demo-Zähler anlegen","Set up demo meter")),
-      paragraph(t("Dieser Zähler dient nur zur lokalen Demonstration. Es werden weder Kamerabilder erfasst noch Messwerte veröffentlicht.","This meter is for local demonstration only. No camera images are captured and no readings are published."),"muted small"),
+      paragraph(t("Dieser Zähler dient nur zur lokalen Demonstration. Kamera-Testbilder sind möglich, aber es werden keine automatischen Messungen durchgeführt oder veröffentlicht.","This meter is for local demonstration only. Camera test images are available, but no automatic measurements are performed or published."),"muted small"),
       meterFields(draft,true,false)
     ]:[
       element("h2",{},t("Ausgangswert & Bestätigung","Baseline & confirmation")),

@@ -32,18 +32,26 @@ redirect following or retry. A successful response must be HTTP 200,
 itself. The request asks the camera not to cache but cannot guarantee the
 camera's own image age. The capture has an eight-second total network
 deadline (including slow streams), independent of connect/read timeouts.
-Two concurrent image operations per single service process are allowed;
-additional requests receive a busy response rather than queueing indefinitely.
+Two concurrent image operations per single service process are allowed,
+including image response transmission to slow clients; additional image
+requests receive a busy response rather than queueing indefinitely. Slots
+are released when ASGI transmission completes, is cancelled, or exceeds
+a fifteen-second response-send deadline. An interrupted input is not a
+valid reference or reading. If a valid reference upload committed before
+its response was interrupted, the client must reload the stored reference
+before another upload; a missing response does not imply rollback.
 JPEGs are limited to 5 MiB, 4096 pixels per dimension, and 4,000,000 pixels
 total. Structure and complete decode are validated before serving/storing;
 malformed, incomplete, oversized, unexpected MIME or unsuccessful camera
 responses never appear as accepted readings.
 
 The browser interacts only with the same-origin reader API; it never
-contacts the configured camera directly. Camera failures produce redacted,
+contacts the configured camera directly. Same-origin resource policy prevents
+other origins from embedding these JPEG responses. Camera failures produce redacted,
 actionable errors; no upstream response body, URL or credential is copied
-into the error. A captured test snapshot is transient unless the operator
-explicitly selects it as a demo reference. No credentials are forwarded
+into the error. A captured test snapshot is transient; this slice's reference workflow
+accepts an independent file upload only. Test capture never assigns or
+stores a reference. No credentials are forwarded
 after an origin change without explicitly replacing or clearing them.
 
 ### Trust boundary and credentials
@@ -56,6 +64,11 @@ responses reduce unintended access but do not distinguish a camera from
 every other private HTTP service. Only trusted operators should access this
 service. Restrict its network access using the host's network/firewall
 controls, keep it off untrusted networks and never expose it publicly.
+
+The browser-to-reader HTTP link is also plaintext on the LAN, including
+configuration and credential submissions. Same-origin browser checks do
+not encrypt that link. Only use direct HTTP on a network you trust and
+isolate; this project does not configure TLS or proxy authentication.
 
 The separate Basic credential fields are stored server-side in the SQLite
 volume. They are never returned by list/detail APIs, diagnostics or normal
@@ -127,9 +140,15 @@ verified original raw JPEG or 404. Uploading replaces the meter's single
 reference atomically after validation; the raw JPEG is never re-encoded.
 
 Capture and reference responses expose `ETag` (quoted SHA-256 digest of the
-unchanged raw bytes) and `X-WMR-Image-Width` / `X-WMR-Image-Height` (raw
-decoded pixel dimensions). Reference digest and dimensions persist along
-with the image; individual reference content identity is immutable, even
+unchanged raw bytes) and `X-WMR-Image-Width` / `X-WMR-Image-Height` (upright
+decoded pixel dimensions using Pillow's `ImageOps.exif_transpose` convention).
+EXIF orientations 5–8 swap width/height; 2–4 mirror or rotate without
+swapping dimensions. The original JPEG and its digest remain unchanged.
+Future calibration must EXIF-normalize decoded pixels before applying
+user rotation or normalized overlay coordinates so server processing
+matches the browser's upright preview. Reference digest and upright
+dimensions persist along with the image; individual reference content
+identity is immutable, even
 when the meter's selected reference changes. This is the intended future
 calibration seam: store confirmed geometry against exact reference identity
 and orientation; a different reference invalidates its confirmed geometry.

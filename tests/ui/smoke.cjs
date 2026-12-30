@@ -1,6 +1,7 @@
 const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const http = require("node:http");
+const {createHash}=require("node:crypto");
 const fs = require("node:fs/promises");
 const path = require("node:path");
 const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright-core");
@@ -11,7 +12,8 @@ const initial = {id:"11111111-1111-4111-8111-111111111111",name:"Hauptwasserzäh
 async function fixture(options={}) {
   const meterRecords = new Map(options.empty?[]:[[initial.id,{...initial}]]);
   if(options.second)meterRecords.set("66666666-6666-4666-8666-666666666666",{id:"66666666-6666-4666-8666-666666666666",name:"Second meter",mode:"demo",baseline_m3:null,source_id:null});
-  const references=new Map();
+  const references=new Map();let referenceReadbackError=null;
+  const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false}]]);
   const calls = []; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
@@ -37,8 +39,8 @@ async function fixture(options={}) {
     if (url.pathname.startsWith("/api/v1/sources/") && req.method === "GET"){const r=sourceRecords.get(url.pathname.split('/').at(-1));return r?reply(200,r):reply(404,{detail:"not found"});}
     if(url.pathname.startsWith("/api/v1/meters/")&&url.pathname.endsWith("/reference")){
       const id=url.pathname.split('/')[4];
-      if(req.method==="GET"){const data=references.get(id);if(!data)return reply(404,{detail:"no reference"});res.writeHead(200,{"Content-Type":"image/jpeg","X-WMR-Image-Width":"4","X-WMR-Image-Height":"3"});return res.end(data);}
-      if(req.method==="POST"){const chunks=[];for await(const chunk of req)chunks.push(chunk);const data=Buffer.concat(chunks);calls.push({method:req.method,contentType:req.headers['content-type'],uploadHeader:req.headers['x-wmr-upload'],bytes:data.length});if(!data.equals(testJpeg))return reply(422,{code:"image_invalid",detail:"invalid"});references.set(id,data);res.writeHead(204);return res.end();}
+      if(req.method==="GET"){const data=references.get(id);if(referenceReadbackError&&data){const status=referenceReadbackError;referenceReadbackError=null;return reply(status,{detail:"simulated readback failure"});}if(!data)return reply(404,{detail:"no reference"});res.writeHead(200,{"Content-Type":"image/jpeg","X-WMR-Image-Width":"4","X-WMR-Image-Height":"3","ETag":referenceTag(data)});return res.end(data);}
+      if(req.method==="POST"){const chunks=[];for await(const chunk of req)chunks.push(chunk);const data=Buffer.concat(chunks);calls.push({method:req.method,contentType:req.headers['content-type'],uploadHeader:req.headers['x-wmr-upload'],bytes:data.length});if(!data.equals(testJpeg))return reply(422,{code:"image_invalid",detail:"invalid"});references.set(id,data);res.writeHead(204,{"ETag":referenceTag(data)});return res.end();}
     }
     if (url.pathname === "/api/v1/meters" && req.method === "GET") {if(failList){failList=false;return reply(503,{detail:"temporary failure"});}return reply(200,{meters:[...meterRecords.values()]});}
     if (url.pathname === "/api/v1/meters" && req.method === "POST") {
@@ -66,7 +68,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,setCaptureError:code=>{captureError=code},setCaptureDelay:()=>{captureDelay=true},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -379,4 +381,36 @@ test("an in-flight camera test on one meter never blocks or paints another meter
     assert.equal(await page.getByRole("heading",{name:"Second meter",exact:true}).count(),1);
     assert.equal(calls.length,1);
   },{second:true});
+});
+
+test("accepted upload without matching readable reference never displays verified success",async()=>{
+  await withPage(320,"en-US",async({page,calls,setReferenceReadbackError})=>{
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    await page.getByRole("button",{name:"2 Reference",exact:true}).click();
+    await page.getByText("No reference image stored.",{exact:true}).waitFor();
+    await page.getByLabel("Upload JPEG reference").setInputFiles({name:"synthetic.jpg",mimeType:"image/jpeg",buffer:testJpeg});
+    setReferenceReadbackError(404);
+    await page.getByRole("button",{name:"Store reference",exact:true}).click();
+    await page.getByText("Upload accepted, but the stored image could not be verified. Reload the reference.",{exact:true}).waitFor();
+    assert.equal(await page.getByText("Reference image stored.",{exact:true}).count(),0);
+    assert.equal(await page.getByRole("button",{name:"Store reference",exact:true}).isDisabled(),true);
+    await page.getByRole("button",{name:"Reload reference",exact:true}).click();
+    await page.getByRole("img",{name:"Stored reference image"}).waitFor();
+    assert.equal(await page.getByText("Upload accepted, but the stored image could not be verified. Reload the reference.",{exact:true}).count(),0);
+    assert.equal(calls.length,1);
+  });
+});
+
+test("German camera diagnostics remain localized and do not invent a reading",async()=>{
+  await withPage(320,"de-DE",async({page,calls,setCaptureError})=>{
+    await page.getByRole("tab",{name:"Konfiguration"}).click();
+    await page.getByRole("button",{name:"1 Bildquelle",exact:true}).click();
+    await page.getByLabel("Kameraquelle",{exact:true}).selectOption("44444444-4444-4444-8444-444444444444");
+    setCaptureError("camera_auth");
+    await page.getByRole("button",{name:"Kamera testen",exact:true}).click();
+    await page.getByText("Kamera-Anmeldung fehlgeschlagen. Prüfe die gespeicherten Anmeldedaten.",{exact:true}).waitFor();
+    await page.getByRole("tab",{name:"Übersicht"}).click();
+    await page.getByText("Noch keine bestätigte Messung",{exact:true}).waitFor();
+    assert.equal(calls.length,1);
+  });
 });
