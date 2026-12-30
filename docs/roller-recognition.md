@@ -141,7 +141,7 @@ at calibrated99.9 vs stock1048/1wrong on same heldout, 20/210 complete vs5/210;
 both low complete coverage. Not bundled or deployed. Further evidence held
 in ignored local synthetic prep. No automatic publication enabled.
 
-Default app uses fixed trusted installation paths for stock Tesseract
+Explicit stock diagnostic uses fixed trusted installation paths for Tesseract
 (/usr/bin/tesseract, /usr/share/tesseract-ocr/5/tessdata); when absent, diagnostic
 returns engine_unavailable. The Docker image pins the official Python slim-trixie base manifest,
 Debian tesseract-ocr 5.5.0-1+b1 and tesseract-ocr-eng 1:4.1.0-2 without
@@ -151,3 +151,11 @@ and [English language package](https://packages.debian.org/trixie/tesseract-ocr-
 CI verifies the installed local adapter on a synthetic seven, with the
 test font outside the runtime image. No runtime model download or external
 OCR service. Target-device performance and accuracy remain unverified.
+
+The bundled phase provider is now the default explicit saved-reference
+diagnostic engine; stock Tesseract remains independently selected with
+request engine:"stock". Read the [separate pinned wheel phase model
+attribution, phase evidence and deployment contract](wheel-phase-model.md).
+No automatic stock fallback for a rejected or unavailable phase estimate:
+choose the stock diagnostic explicitly. The existing text OCR candidate
+thresholds and publication restrictions have not changed.

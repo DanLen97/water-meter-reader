@@ -2,6 +2,7 @@
 import base64
 import io
 import time
+from dataclasses import asdict
 from PIL import Image
 
 from .digit_calibration import recognize_calibrated_digits
@@ -9,6 +10,8 @@ from .dial_calibration import recognize_calibrated_dials
 from .images import VerifiedJpeg
 from .region_crop import confirmed_geometry, crop_region
 from .roller import DigitEngine, EngineUnavailable, RollerPolicy
+from .wheel_phase import WheelPhaseEngine, PhaseEngineUnavailable, PhasePolicy
+from .wheel_phase_calibration import recognize_reference_wheel_phases
 from .vision import oriented_image
 from .calibration import CalibrationError
 
@@ -23,6 +26,16 @@ class _DeadlineEngine:
         return self.engine.recognize(image)
 
 
+class _DeadlinePhaseEngine:
+    def __init__(self, engine: WheelPhaseEngine, deadline: float):
+        self.engine, self.deadline = engine, deadline
+
+    def infer(self, cell, context):
+        if time.monotonic() >= self.deadline:
+            raise PhaseEngineUnavailable("Diagnostic deadline")
+        return self.engine.infer(cell, context)
+
+
 def _preview(image: Image.Image) -> str | None:
     image.thumbnail((256,256), Image.Resampling.LANCZOS)
     output=io.BytesIO()
@@ -34,23 +47,43 @@ def _preview(image: Image.Image) -> str | None:
 
 
 def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
-                                 engine: DigitEngine, timeout_seconds: float) -> dict:
+                                 engine: DigitEngine, timeout_seconds: float,
+                                 phase_engine: WheelPhaseEngine, selected_engine: str) -> dict:
     frame, geometry = confirmed_geometry(configuration)
     if configuration["reference"] != {"digest":reference.digest,"width":reference.width,"height":reference.height}:
         raise CalibrationError("Confirmed reference mismatch")
     deadline=time.monotonic()+timeout_seconds
     aligned=oriented_image(reference,configuration["orientation"])
-    digits=recognize_calibrated_digits(aligned,configuration,_DeadlineEngine(engine,deadline),RollerPolicy(),diagnostic_raw=True)
-    dials=recognize_calibrated_dials(aligned,configuration)
     regions=[]
-    for observation, region in zip(digits.regions,geometry["digits"]):
-        crop,_,_=crop_region(aligned,frame,region["rect"])
-        regions.append({
-            "id":observation.region_id,"kind":"digit","status":observation.status,
-            "reason":observation.reason,"candidate":observation.candidate,
-            "confidence":None if observation.confidence is None else observation.confidence/100,
-            "raw_candidate":observation.raw_candidate,"polarity":observation.polarity,"crop_jpeg_base64":_preview(crop),
-        })
+    if selected_engine=="phase":
+        phases=recognize_reference_wheel_phases(aligned,configuration,
+            _DeadlinePhaseEngine(phase_engine,deadline),PhasePolicy())
+        for observation, region in zip(phases,geometry["digits"]):
+            crop,_,_=crop_region(aligned,frame,region["rect"])
+            e=observation.evidence
+            status=("candidate" if e.status=="settled_candidate" else
+                    "unreadable" if e.status=="unreadable" else "uncertain")
+            regions.append({
+                "id":observation.region_id,"kind":"digit","status":status,
+                "reason":e.reason,"candidate":e.candidate,"confidence":e.group_mass,
+                "raw_candidate":None,"polarity":None,"phase":asdict(e),
+                "crop_jpeg_base64":_preview(crop),
+            })
+    elif selected_engine=="stock":
+        digits=recognize_calibrated_digits(aligned,configuration,
+            _DeadlineEngine(engine,deadline),RollerPolicy(),diagnostic_raw=True)
+        for observation, region in zip(digits.regions,geometry["digits"]):
+            crop,_,_=crop_region(aligned,frame,region["rect"])
+            regions.append({
+                "id":observation.region_id,"kind":"digit","status":observation.status,
+                "reason":observation.reason,"candidate":observation.candidate,
+                "confidence":None if observation.confidence is None else observation.confidence/100,
+                "raw_candidate":observation.raw_candidate,"polarity":observation.polarity,
+                "phase":None,"crop_jpeg_base64":_preview(crop),
+            })
+    else:
+        raise CalibrationError("Unknown recognition diagnostic engine")
+    dials=recognize_calibrated_dials(aligned,configuration)
     for observation, region in zip(dials.regions,geometry["dials"]):
         crop,_,_=crop_region(aligned,frame,region["rect"])
         regions.append({
@@ -60,4 +93,4 @@ def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
             "uncertainty_deg":observation.uncertainty_deg,"crop_jpeg_base64":_preview(crop),
         })
     return {"meter_id":configuration["id"],"revision":configuration["revision"],
-            "reference_digest":reference.digest,"regions":regions}
+            "reference_digest":reference.digest,"engine":selected_engine,"regions":regions}

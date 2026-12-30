@@ -45,7 +45,7 @@ class DiagnosticApiTests(unittest.TestCase):
                 self.assertEqual(created.status_code,201,created.text)
                 config=created.json();meter_id=config["id"]
                 path=f"/api/v1/meters/{meter_id}/configuration"
-                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]}
+                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"],"engine":"stock"}
                 response=client.post(path+"/test-recognition",json=body)
                 self.assertEqual(response.status_code,200,response.text)
                 result=response.json()
@@ -74,7 +74,7 @@ class DiagnosticApiTests(unittest.TestCase):
                             base_url="http://localhost") as client:
                 config=client.post("/api/v1/meters/setup",json=setup_body()).json()
                 path=f"/api/v1/meters/{config['id']}/configuration"
-                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]}
+                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"],"engine":"stock"}
                 for invalid,status in (({**body,"expected_revision":body["expected_revision"]-1},409),
                                        ({**body,"reference_digest":"0"*64},409),
                                        ({**body,"image_url":"http://192.168.10.5/frame"},422),
@@ -107,7 +107,7 @@ class DiagnosticApiTests(unittest.TestCase):
                             base_url="http://localhost") as client:
                 config=client.post("/api/v1/meters/setup",json=setup_body()).json()
                 path=f"/api/v1/meters/{config['id']}/configuration"
-                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]}
+                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"],"engine":"stock"}
                 returned=[]
                 def run_test():
                     returned.append(client.post(path+"/test-recognition",json=body))
@@ -145,7 +145,7 @@ class DiagnosticApiTests(unittest.TestCase):
                 config=created.json()
                 path=f"/api/v1/meters/{config['id']}/configuration"
                 r=client.post(path+"/test-recognition",json={"expected_revision":config["revision"],
-                    "reference_digest":config["reference"]["digest"]})
+                    "reference_digest":config["reference"]["digest"],"engine":"stock"})
                 self.assertEqual(r.status_code,200,r.text)
                 digit,dial=r.json()["regions"]
                 self.assertEqual(digit["id"],"digit-one")
@@ -177,7 +177,7 @@ class DiagnosticApiTests(unittest.TestCase):
                             base_url="http://localhost") as client:
                 config=client.post("/api/v1/meters/setup",json=setup_body()).json()
                 path=f"/api/v1/meters/{config['id']}/configuration"
-                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]}
+                body={"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"],"engine":"stock"}
                 try:
                     r=client.post(path+"/test-recognition",json=body)
                     self.assertTrue(entered.is_set())

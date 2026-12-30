@@ -13,14 +13,24 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /app
-COPY requirements.txt .
+COPY requirements.txt requirements-phase.txt ./
 RUN pip install --no-cache-dir -r requirements.txt \
+    && pip install --no-cache-dir --require-hashes --only-binary=:all: -r requirements-phase.txt \
+    && pip check \
     && groupadd --system --gid 10001 reader \
     && useradd --system --uid 10001 --gid reader --home-dir /nonexistent --shell /usr/sbin/nologin reader \
     && mkdir -p /data \
     && chown reader:reader /data
 COPY reader/ reader/
 COPY web/ web/
+
+# Official VisionState v2, immutable revision and checksum. Build-time only;
+# no runtime download or model service. Readable by the non-root runtime.
+ADD --checksum=sha256:5644705e1f0e684b30bf3c7a6cb23e7eb1ddda616cd16b5321423f45bf7fd8b6 --chmod=0444 https://huggingface.co/oleost/visionstate-wheel-reader/resolve/3790010fabe91a100deb6a31b2aa34fb22fa6457/wheels-v2.onnx /opt/wmr-models/wheels-v2.onnx
+COPY licenses/VisionState-wheel-reader-LICENSE /opt/wmr-models/LICENSE
+COPY docs/wheel-phase-model.md /opt/wmr-models/ATTRIBUTION.md
+RUN printf '%s  %s\n' 5644705e1f0e684b30bf3c7a6cb23e7eb1ddda616cd16b5321423f45bf7fd8b6 /opt/wmr-models/wheels-v2.onnx | sha256sum -c - \
+    && printf '%s  %s\n' b6f83845b79f9d4ae1b40311f0475a9544115061d25ec9baa69a102b01a16de1 /opt/wmr-models/LICENSE | sha256sum -c -
 
 USER reader
 EXPOSE 8080
