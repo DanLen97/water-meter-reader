@@ -3,7 +3,7 @@ from dataclasses import dataclass
 import hashlib
 import io
 
-from PIL import Image, UnidentifiedImageError
+from PIL import Image, ImageOps, UnidentifiedImageError
 
 MAX_IMAGE_BYTES = 5 * 1024 * 1024
 MAX_IMAGE_DIMENSION = 4096
@@ -46,6 +46,14 @@ def verify_jpeg(data: bytes) -> VerifiedJpeg:
             image.verify()
         with Image.open(io.BytesIO(data), formats=["JPEG"]) as image:
             image.load()
+            orientation = image.getexif().get(274, 1)
+            if type(orientation) is not int or not 1 <= orientation <= 8:
+                raise ImageError("image_invalid", "JPEG has an invalid EXIF orientation", 422)
+            # Browser previews honor EXIF orientation. Use exactly Pillow's
+            # upright convention before later user rotation/geometry; this
+            # changes only the decoded buffer, never the stored raw JPEG.
+            ImageOps.exif_transpose(image, in_place=True)
+            width, height = image.size
     except Image.DecompressionBombError:
         raise ImageError("image_dimensions", "JPEG dimensions exceed the supported limit", 422) from None
     except (UnidentifiedImageError, OSError, SyntaxError, ValueError):
