@@ -121,3 +121,14 @@ def test_timeout_and_oversized_cli_output_fail_closed():
             assert result.status == "engine_unavailable"
             assert result.candidate is None
             assert time.monotonic() - start < 5
+
+def load_tests(loader, tests, pattern):
+    """Include the pure functions in the project's unittest discovery."""
+    import unittest
+    return unittest.TestSuite(unittest.FunctionTestCase(test) for test in (
+        test_missing_stock_installation_returns_no_candidate,
+        test_stock_local_engine_returns_single_digit_candidate,
+        test_stock_local_engine_respects_known_inverse_polarity,
+        test_bounded_cli_rejects_multiple_words_or_malformed_output,
+        test_timeout_and_oversized_cli_output_fail_closed,
+    ))

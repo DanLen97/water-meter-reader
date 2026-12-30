@@ -7,7 +7,7 @@ an automatically recognized reading, confirmed production measurement or
 consumption history. Optional camera test snapshots and independent demo
 reference uploads are available; see [camera sources and references](camera-sources.md).
 Guided calibration and independently editable steps are described in [reference calibration](calibration.md).
-There is no recognition, scheduler, Home Assistant or MQTT code in this slice.
+Local [region proposals and alignment](local-vision.md) and [saved-reference candidate diagnostics](roller-recognition.md) are available explicitly, with no accepted measurements, scheduler, Home Assistant or MQTT publication.
 
 ## Start with Docker Compose
 
@@ -102,7 +102,7 @@ npm run test:service
 
 The target full-service resource goal remains approximately 150–250 MB RAM
 on a server with about 2 GB total RAM, not a measured guarantee. This demo
-does not exercise the future recognition, scheduled acquisition or multi-meter
+does not exercise future autonomous recognition, scheduled acquisition or multi-meter
 workload. Those must be measured independently before claiming target-host
 resource usage or hardware accuracy.
 

@@ -48,9 +48,9 @@ Stock Tesseract 5.5.0 and tessdata_fast use Apache-2.0:
 [official OCR quality guidance](https://tesseract-ocr.github.io/tessdoc/ImproveQuality.html).
 Actual installed executable ~52KiB, shared library3.8MiB, English model4MiB;
 transitive runtime libs/packaging still need measuring/review and notices.
-No Docker, package, model, UI, or API changes in this isolated core. Current
+The isolated core itself requires no bundled Python-native OCR dependency. Current
 Pillow dependency and Python standard library suffice for the code without
-new Python packages. No artifact included.
+new Python packages. No separately downloaded model artifact is checked into the repository.
 
 ## Evidence and limits
 Independent synthetic comparison of stock Tesseract C API (prep, not core)
@@ -86,7 +86,7 @@ publication from these tests. Real camera/device tests require owner-authorized
 local evidence.
 
 ## Tests
-`python -m pytest -q tests/test_roller.py tests/test_tesseract_roller.py`.
+`python -m unittest discover -s tests -p "test_*roller.py" -v`.
 Optional exact local CLI smoke runs only when stock binary, data file and
 DejaVu font are available. In absence of optional installed engine the common
 core and missing-engine behavior remain testable; never fetch assets in CI at
@@ -143,9 +143,11 @@ in ignored local synthetic prep. No automatic publication enabled.
 
 Default app uses fixed trusted installation paths for stock Tesseract
 (/usr/bin/tesseract, /usr/share/tesseract-ocr/5/tessdata); when absent, diagnostic
-returns engine_unavailable. Packaging remains separate: add official Debian
-tesseract-ocr and tesseract-ocr-eng to slim container with no recommends,
-verify exact ENG_SHA256 in build/test, pin base image and package versions
-after package availability check. Do not fetch models at runtime or require
-a third-party OCR service. The actual container and target machine remain
-untested here.
+returns engine_unavailable. The Docker image pins the official Python slim-trixie base manifest,
+Debian tesseract-ocr 5.5.0-1+b1 and tesseract-ocr-eng 1:4.1.0-2 without
+recommended packages; build checks exact ENG_SHA256 and engine version.
+See the [Debian engine package](https://packages.debian.org/trixie/tesseract-ocr)
+and [English language package](https://packages.debian.org/trixie/tesseract-ocr-eng).
+CI verifies the installed local adapter on a synthetic seven, with the
+test font outside the runtime image. No runtime model download or external
+OCR service. Target-device performance and accuracy remain unverified.

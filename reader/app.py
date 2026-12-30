@@ -221,6 +221,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     def calibration_javascript():
         return asset("calibration-geometry.mjs", "application/javascript")
 
+    @app.get("/recognition-diagnostic.mjs")
+    def diagnostic_javascript():
+        return asset("recognition-diagnostic.mjs", "application/javascript")
+
     @app.get("/healthz")
     def health():
         return {"status": "ok"}
