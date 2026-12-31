@@ -189,7 +189,7 @@ function formErrorMessage(error) {
   if(error==="name")return t("Gib einen Zählernamen mit 1–100 Zeichen ein.","Enter a meter name of 1–100 characters.");
   if(error==="baseline")return t("Gib einen gültigen nichtnegativen Dezimalwert mit höchstens sechs Nachkommastellen ein.","Enter a valid nonnegative decimal with at most six fractional digits.");
   if(error==="create")return t("Anlegen fehlgeschlagen. Die Einrichtung bleibt erhalten.","Creation failed. Your setup is retained.");
-  if(["guided_count","guided_pointer","geometry_padding","source_conflict","calibration_load","calibration_invalid","reference_required","rotation_bounds","save_regions_first","geometry_review","baseline_review","baseline_missing","baseline_resolution","baseline_range","operation_invalid","reference_readback"].includes(error))return calibrationErrorMessage(error);
+  if(["guided_count","guided_pointer","guided_order","guided_rotation_review","geometry_padding","source_conflict","calibration_load","calibration_invalid","reference_required","rotation_bounds","save_regions_first","geometry_review","baseline_review","baseline_missing","baseline_resolution","baseline_range","operation_invalid","reference_readback"].includes(error))return calibrationErrorMessage(error);
   if(error==="create_uncertain")return t("Anlegen konnte nicht bestätigt werden. Lade die Zählerliste neu, bevor du es erneut versuchst.","Creation could not be confirmed. Reload the meter list before trying again.");
   if(error==="save")return t("Speichern fehlgeschlagen. Die Änderungen bleiben erhalten.","Save failed. Your changes are retained.");
   if(error==="uncertain")return t("Speichern konnte nicht bestätigt werden. Prüfe den gespeicherten Stand, bevor du es erneut versuchst.","Save could not be confirmed. Check the stored configuration before retrying.");
@@ -706,6 +706,12 @@ const guidedCount=entry=>entry.wholePlaces+entry.fractionPlaces;
 function guidedRegionLimit(entry,kind){
   return guidedSetup(entry)?kind==="digits"?guidedCount(entry):Math.max(0,Math.min(4,6-entry.fractionPlaces)):kind==="digits"?19:4;
 }
+function guidedHorizontalOrder(entry){
+  // The guided flow promises a single left-to-right digit row. The advanced
+  // editor remains available for non-standard displays.
+  const digits=entry.geometry.digits;
+  return digits.every((r,i)=>i===0||digits[i-1].rect.x+digits[i-1].rect.width<=r.rect.x);
+}
 function assignGuidedPlaces(entry){
   if(!guidedSetup(entry))return;
   entry.geometry.digits.sort((a,b)=>a.rect.x+a.rect.width/2-b.rect.x-b.rect.width/2);
@@ -713,7 +719,7 @@ function assignGuidedPlaces(entry){
   entry.geometry.dials.forEach((r,i)=>r.exponent=-entry.fractionPlaces-1-i);
 }
 function geometryChanged(entry,kind){invalidateProposals(entry,{pendingOnly:true});
-  if(guidedSetup(entry)){assignGuidedPlaces(entry);if(kind==="dials"){
+  if(guidedSetup(entry)){assignGuidedPlaces(entry);if(kind==="digits"&&entry.guidedRotationReview)entry.guidedRotationReviewed=false;if(kind==="dials"){
     entry.pointerReviewed.delete(entry.selection.dials);
     for(const id of entry.pointerReviewed)if(!entry.geometry.dials.some(r=>r.id===id))entry.pointerReviewed.delete(id);
   }}
@@ -880,7 +886,7 @@ function markReferenceDraft(entry,img){
   invalidateProposals(entry);entry.adoptedSuggestionIds=new Set();entry.pendingImage=img;entry.referenceError=null;entry.orientation=defaultOrientation();
   entry.rotationAnchor=null;entry.tentative=null;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.pointerReviewed?.clear();
   if(entry.dirty)entry.dirty.reference=true;
-  else{entry.geometry=emptyGeometry();entry.selection={};entry.pointerReviewed?.clear();}
+  else{entry.geometry=emptyGeometry();entry.selection={};entry.pointerReviewed?.clear();entry.guidedRotationReview=false;entry.guidedRotationReviewed=false;}
   return true;
 }
 function discardReferenceDraft(entry){
@@ -946,6 +952,9 @@ function rotateDraft(entry,quarter,fine){
       const anchor=entry.rotationAnchor||{geometry:clone(entry.geometry),frame:currentFrame(entry)};
       const rotated=reprojectGeometry(anchor.geometry,anchor.frame,nextFrame);
       entry.geometry=rotated.geometry;entry.rotationAnchor=anchor;entry.tentative=rotated;
+      if(guidedSetup(entry)&&entry.geometry.digits.length){
+        assignGuidedPlaces(entry);entry.guidedRotationReview=true;entry.guidedRotationReviewed=false;
+      }
     }
     invalidateProposals(entry);entry.orientation=next;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.pointerReviewed?.clear();entry.referenceError=null;return true;
   }catch{entry.referenceError="rotation_bounds";return false;}
@@ -1149,15 +1158,17 @@ function guidedPreview(entry,baseline=null){
 }
 function guidedLayoutPanel(entry,kind){
   const change=(key,n)=>{
-    entry[key]=n;assignGuidedPlaces(entry);entry.pointerReviewed.clear();entry.confirmGeometry=false;entry.operation.confirmBaseline=false;state.formError=null;render();
+    entry[key]=n;assignGuidedPlaces(entry);entry.pointerReviewed.clear();if(entry.guidedRotationReview)entry.guidedRotationReviewed=false;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;state.formError=null;render();
   };
   const countPicker=(key,label,max)=>element("div",{className:"field"},element("label",{for:"place-"+key},label),element("select",{id:"place-"+key,value:String(entry[key]),onChange:e=>change(key,Number(e.target.value)),disabled:state.mutation},
     Array.from({length:max+1},(_,n)=>element("option",{value:String(n),selected:n===entry[key]},String(n)))));
   const marked=entry.geometry.digits.length,expected=guidedCount(entry);
   return element("section",{className:"guided-layout"},element("h2",{},kind==="digits"?t("So ist die Anzeige aufgebaut","Display layout"):t("Zusätzliche Stellen","Additional places")),
-    kind==="digits"?element("div",{className:"calibration-fields"},countPicker("wholePlaces",t("Ziffern vor dem Komma","Digits before decimal"),13),countPicker("fractionPlaces",t("Ziffern nach dem Komma","Digits after decimal"),6)):paragraph(t("Zeiger fügen weitere Stellen hinzu. Ohne Zeiger kannst du diesen Schritt überspringen.","Pointers add finer places. You can skip this step if there are none."),"muted small"),
+    kind==="digits"?element("div",{className:"calibration-fields"},countPicker("wholePlaces",t("Ziffern vor dem Komma","Digits before decimal"),12),countPicker("fractionPlaces",t("Ziffern nach dem Komma","Digits after decimal"),6)):paragraph(t("Zeiger fügen weitere Stellen hinzu. Ohne Zeiger kannst du diesen Schritt überspringen.","Pointers add finer places. You can skip this step if there are none."),"muted small"),
     guidedPreview(entry),paragraph(kind==="digits"?t(marked+" von "+expected+" Ziffern markiert",marked+" of "+expected+" digits marked"):t(entry.geometry.dials.length+" Zeiger markiert",entry.geometry.dials.length+" pointers marked"),"small muted"),
     kind==="digits"&&marked<expected?paragraph(t("Als Nächstes: Ziffer "+(marked+1)+" von links ("+placeLabel(entry.wholePlaces-1-marked)+").","Next: digit "+(marked+1)+" from the left ("+placeLabel(entry.wholePlaces-1-marked)+")."),"notice"):null,
+    kind==="digits"&&entry.guidedRotationReview?element("div",{className:"notice"},paragraph(t("Drehung ge\u00e4ndert. Pr\u00fcfe die Reihenfolge der Ziffern von links nach rechts.","Rotation changed. Check the digit order from left to right.")),
+      checkbox(t("Ich habe die Ziffernreihenfolge nach der Drehung ge\u00fcft.","I checked the digit order after rotation"),"guided-rotation-review",entry.guidedRotationReviewed,v=>{entry.guidedRotationReviewed=v;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;},marked!==expected||!guidedHorizontalOrder(entry))):null,
     kind==="digits"&&marked>expected?paragraph(t("Entferne überzählige Markierungen oder korrigiere die Anzahl der Stellen.","Remove extra regions or correct the number of places."),"notice error"):null);
 }
 function regionEditor(entry,kind){
@@ -1165,10 +1176,16 @@ function regionEditor(entry,kind){
   if(!frame||(!state.wizard&&(entry.dirty.reference||entry.referenceLoading)))return element("div",{},paragraph(t("Zuerst Referenz und Drehung speichern.","Store the reference and rotation first."),"notice"));
   if(!list.some(r=>r.id===entry.selection[kind]))entry.selection[kind]=list[0]?.id;
   const selected=()=>entry.geometry[kind].find(r=>r.id===entry.selection[kind]);
+  const regionButtons=()=>entry.geometry[kind].map(r=>button(regionLabel(entry,kind,r.id)+(guided?" · "+placeLabel(r.exponent):""),()=>{entry.selection[kind]=r.id;render();},{className:"region-item","aria-pressed":String(entry.selection[kind]===r.id),disabled:state.mutation}));
   function edit(value){
     const r=selected();if(!r)return;
     entry.geometry=replaceRegion(entry.geometry,kind,value(r));geometryChanged(entry,kind);
     document.querySelector(".calibration-canvas")?.refreshGeometry?.();
+    if(guided){
+      document.querySelector(".region-list")?.replaceChildren(...regionButtons());
+      const place=document.querySelector("#guided-place-value");if(place)place.textContent=(kind==="dials"?t("Wert je Teilstrich: ","Value per division: "):t("Wert je Stelle: ","Value per place: "))+placeLabel(selected()?.exponent);
+    }
+    if(guided&&kind==="digits"){const check=document.querySelector("#guided-rotation-review");if(check){check.checked=false;check.disabled=state.mutation||entry.geometry.digits.length!==guidedCount(entry)||!guidedHorizontalOrder(entry);}}
     if(guided&&kind==="dials"){const check=document.querySelector("#pointer-reviewed");if(check){check.checked=false;check.disabled=state.mutation||!dialCalibrationValid(selected(),frame);}}
   }
   const exact=(label,id,value,callback,percent=false)=>field(label,id,!Number.isFinite(value)?"":percent?String(Number((value/10000).toFixed(4))):String(value),raw=>{
@@ -1191,7 +1208,7 @@ function regionEditor(entry,kind){
       guided?button(t("Manuell markieren","Mark manually"),()=>{entry.drawRegion=kind;render();},{className:entry.drawRegion===kind?"primary":"",disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)}):null,
       button(kind==="digits"?t("Ziffer hinzufügen","Add digit"):t("Zeiger hinzufügen","Add dial"),()=>newRegion(entry,kind),{disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)})),
     element("div",{className:"source-main"},guided?guidedLayoutPanel(entry,kind):null,element("h2",{},guided?t("Markierte Stellen","Marked places"):t("Bereiche","Regions")),
-      element("div",{className:"region-list"},list.map(r=>button(regionLabel(entry,kind,r.id)+(guided?" · "+placeLabel(r.exponent):""),()=>{entry.selection[kind]=r.id;render();},{className:"region-item","aria-pressed":String(entry.selection[kind]===r.id),disabled:state.mutation}))),
+      element("div",{className:"region-list"},regionButtons()),
       r?element("div",{},
         element("div",{className:"source-actions"},
           guided&&kind==="digits"?null:button(t("Nach oben","Move up"),()=>{entry.geometry=reorderRegion(entry.geometry,kind,r.id,-1);geometryChanged(entry,kind);render();},{disabled:state.mutation||list[0].id===r.id}),
@@ -1199,7 +1216,7 @@ function regionEditor(entry,kind){
           button(t("Bereich entfernen","Remove region"),()=>{entry.geometry=removeRegion(entry.geometry,kind,r.id);geometryChanged(entry,kind);render();},{disabled:state.mutation,className:"danger"})),
         guided?element("details",{},element("summary",{},t("Position exakt korrigieren","Fine-tune position")),element("div",{className:"calibration-fields"},rectField("X (%)","x",r),rectField("Y (%)","y",r),rectField(t("Breite (%)","Width (%)"),"width",r),rectField(t("Höhe (%)","Height (%)"),"height",r))):
           element("div",{className:"calibration-fields"},rectField("X (%)","x",r),rectField("Y (%)","y",r),rectField(t("Breite (%)","Width (%)"),"width",r),rectField(t("Höhe (%)","Height (%)"),"height",r)),
-        guided?paragraph((kind==="dials"?t("Wert je Teilstrich: ","Value per division: "):t("Wert je Stelle: ","Value per place: "))+placeLabel(r.exponent),"muted small"):exact(t("Dezimalexponent","Decimal exponent"),"region-exponent",r.exponent,n=>edit(old=>({...old,exponent:n}))),
+        guided?element("p",{id:"guided-place-value",className:"muted small"},(kind==="dials"?t("Wert je Teilstrich: ","Value per division: "):t("Wert je Stelle: ","Value per place: "))+placeLabel(r.exponent)):exact(t("Dezimalexponent","Decimal exponent"),"region-exponent",r.exponent,n=>edit(old=>({...old,exponent:n}))),
         entry.adoptedSuggestionIds?.has(r.id)?paragraph(t("Übernommener Vorschlag: Stelle, Mittelpunkt, Nullpunkt und Drehrichtung bei Bedarf prüfen. Keine numerischen Werte wurden erkannt.","Adopted suggestion: review the place and, for dials, center, zero marker and direction. No numeric values were recognized."),"notice"):null,guided?null:paragraph(t("Wert pro Ziffer: 10 hoch Exponent m³ (z. B. −1 = 0,1 m³).","Value per digit: 10 to the exponent m³ (e.g. −1 = 0.1 m³)."),"muted small"),
         kind==="dials"?element("div",{},element("h3",{},t("Zeiger-Kalibrierung","Dial calibration")),
           guided?paragraph(t("Ziehe die weißen Punkte im Bild auf die Mitte und die Nullstellung des Zeigers.","Drag the white points onto the pointer center and zero position in the image."),"muted small"):null,
@@ -1215,6 +1232,8 @@ function regionEditor(entry,kind){
 function calibrationErrorMessage(code){
   const messages={
     guided_count:t("Markiere genau die angegebene Anzahl an Ziffern.","Mark exactly the selected number of digits."),
+    guided_order:t("Die Ziffern m\u00fcssen in einer waagerechten Reihe ohne horizontale \u00dcberlappung liegen. Richte das Bild aus oder korrigiere die Rahmen.","Digits must form a single horizontal row without horizontal overlap. Align the image or adjust the boxes."),
+    guided_rotation_review:t("Pr\u00fcfe die Ziffernreihenfolge nach der Drehung.","Review the digit order after rotating the image."),
     guided_pointer:t("Prüfe Mitte, Nullstellung und Drehrichtung jedes Zeigers.","Check the center, zero position and direction of every pointer."),
     geometry_padding:t("Bereiche im leeren Rotationsrand verschieben. Alle Bereiche müssen vollständig im Originalbild liegen.","Move regions out of blank rotation padding. Every region must lie inside the original image."),source_conflict:t("Die gewählte Kamera hat sich geändert. Prüfe sie erneut, bevor du fortfährst.","The selected camera changed. Review it again before continuing."),
     calibration_load:t("Konfiguration konnte nicht geladen werden.","Unable to load configuration."),
@@ -1412,7 +1431,7 @@ function openWizard(){
   cameraState.editor=null;cameraState.capture=null;
   state.wizard={id:"wizard",step:0,name:"",source_id:null,sourceRevision:null,sourceReviewRequired:false,image:null,pendingImage:null,
     orientation:defaultOrientation(),geometry:emptyGeometry(),operation:defaultOperation(),selection:{},confirmGeometry:false,
-    setupMode:"guided",wholePlaces:5,fractionPlaces:3,pointerReviewed:new Set(),drawRegion:null,
+    setupMode:"guided",wholePlaces:5,fractionPlaces:3,pointerReviewed:new Set(),drawRegion:null,guidedRotationReview:false,guidedRotationReviewed:false,
     previousPage:state.page,previousTab:state.tab,uncertain:false};
   state.page="wizard";state.formError=null;render();
   if(!cameraState.loading)loadSources();
@@ -1438,7 +1457,11 @@ function wizardStepError(draft,index){
   }else if(index===1){
     if(!currentImage(draft)||draft.referenceLoading||draft.referenceError)return "reference_required";
   }else if(index===2){
-    if(guidedSetup(draft)&&(!guidedCount(draft)||draft.geometry.digits.length!==guidedCount(draft)))return "guided_count";
+    if(guidedSetup(draft)){
+      if(!guidedCount(draft)||draft.geometry.digits.length!==guidedCount(draft))return "guided_count";
+      if(!guidedHorizontalOrder(draft))return "guided_order";
+      if(draft.guidedRotationReview&&!draft.guidedRotationReviewed)return "guided_rotation_review";
+    }
     if(!draft.geometry.digits.length||!draftRegionsValid(draft.geometry,"digits",currentFrame(draft)))return "calibration_invalid";
   }else if(index===3){
     const frame=currentFrame(draft);if(!draftRegionsValid(draft.geometry,"digits",frame)||!draftRegionsValid(draft.geometry,"dials",frame))return "calibration_invalid";if(geometryInPadding(draft.geometry,frame))return "geometry_padding";if(!completeGeometryValid(draft.geometry,frame))return "calibration_invalid";
