@@ -1,5 +1,10 @@
 """Deterministic operational provenance; synthetic frames and in-memory MQTT only."""
 from dataclasses import replace
+from io import BytesIO
+import hashlib
+from PIL import Image,ImageDraw
+from reader.scheduler_runtime import ClockSample
+from test_host_clock import SyntheticClock,SECOND
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -72,9 +77,23 @@ class OperationalStoreTests(unittest.TestCase):
         result=evaluate_burst(fence.snapshot,fence.layout,attempt,policy)
         return fence,result,attempt.completed_at_ms
 
-    def commit(self,fence,decision,done,*,provenance=IDENTITY,readings=None,lease=lambda:True):
+    def burst(self,fence):
+        images=[]
+        for seq in range(fence.first_sequence,fence.last_sequence+1):
+            color=tuple(hashlib.sha256(fence.capture_id(seq).encode()).digest()[:3])
+            image=Image.open(BytesIO(JPEG.data)).convert("RGB")
+            ImageDraw.Draw(image).rectangle((0,0,20,20),fill=color)
+            out=BytesIO();image.save(out,format="JPEG")
+            images.append(verify_jpeg(out.getvalue()))
+        return tuple(images)
+
+    def commit(self,fence,decision,done,*,provenance=IDENTITY,readings=None,lease=lambda:True,
+               images=None,accepted_digests=None):
+        images=images or self.burst(fence)
+        if accepted_digests is None:
+            accepted_digests=tuple(i.digest for i in images) if provenance is not None and decision.status==Status.ACCEPTED else ()
         return (readings or self.readings).record(fence,decision,completed_at_ms=done,lease_check=lease,
-                 provenance=provenance,diagnostic=DiagnosticPair(JPEG,JPEG))
+                 provenance=provenance,diagnostic=DiagnosticPair(images[-1],JPEG),accepted_digests=accepted_digests)
 
     def accepted(self,**kwargs):
         fence,decision,done=self.decision(**kwargs);self.assertEqual(decision.status,Status.ACCEPTED,decision)
@@ -106,13 +125,15 @@ class OperationalStoreTests(unittest.TestCase):
         with self.store.connect() as db:
             db.execute("ALTER TABLE accepted_history DROP COLUMN provenance")
             db.execute("ALTER TABLE last_accepted DROP COLUMN provenance")
+            db.execute("ALTER TABLE accepted_history DROP COLUMN accepted_digests")
+            db.execute("ALTER TABLE last_accepted DROP COLUMN accepted_digests")
             db.execute("PRAGMA user_version=6")
         self.store.initialize()
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
             self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],7)
-            self.assertIsNone(db.execute("SELECT provenance FROM last_accepted").fetchone()[0])
+            self.assertEqual(tuple(db.execute("SELECT provenance,accepted_digests FROM last_accepted").fetchone()),(None,None))
 
     def test_provenance_required_raw_gates_static_burst_and_accepted_pair(self):
         fence,decision,done=self.decision();self.assertEqual(decision.status,Status.ACCEPTED,decision)
@@ -166,13 +187,61 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertFalse(operational_layout_supported(self.store.get_configuration(METER)))
         self.assertIsNone(self.readings.last_accepted(METER))
 
+    def test_restart_replay_durable_burst_and_store_transaction_recheck(self):
+        fence,decision,done=self.decision();images=self.burst(fence)
+        self.assertTrue(self.commit(fence,decision,done,images=images))
+        previous=self.readings.last_accepted(METER)
+        self.assertEqual(previous.accepted_digests,tuple(i.digest for i in images))
+        restarted=ReadingStore(Store(self.store.path),operational_identity=IDENTITY)
+        next_fence,next_decision,next_done=self.decision(restarted,raw=previous.raw_ml)
+        self.assertEqual(next_fence.accepted_digests,previous.accepted_digests)
+        fresh=self.burst(next_fence)
+        self.assertEqual(next_decision.status,Status.ACCEPTED)
+        for digests in ((),("x"*64,)*len(fresh),tuple(i.digest for i in fresh)[:-1],
+                        (fresh[0].digest,)*len(fresh),tuple(i.digest.upper() for i in fresh)):
+            self.assertFalse(self.commit(next_fence,next_decision,next_done,readings=restarted,images=fresh,accepted_digests=digests))
+        # Deliberately skip runtime precheck and replay one prior frame under
+        # a new sequence; storage transaction itself must refuse.
+        mixed=(images[0],*fresh[1:])
+        self.assertFalse(self.commit(next_fence,next_decision,next_done,readings=restarted,images=mixed))
+        self.assertEqual(restarted.last_accepted(METER),previous)
+        self.assertEqual(restarted.history(METER),[previous])
+        self.assertTrue(self.commit(next_fence,next_decision,next_done,readings=restarted,images=fresh))
+        self.assertEqual(restarted.last_accepted(METER).accepted_digests,tuple(i.digest for i in fresh))
+
+    def test_live_clock_sample_detects_unsampled_jump_before_send(self):
+        self.enable_global();self.include();self.accepted()
+        clock=SyntheticClock();sampler=clock.sampler()
+        sampler()
+        for _ in range(2):clock.advance(SECOND);sampler()
+        self.assertTrue(sampler.ready)
+        transport=MockTransport()
+        runtime=MqttRuntime(self.settings,qualified=lambda config:sampler.ready,
+                            operational_identity=IDENTITY,qualification_lease=sampler.qualification_lease,
+                            qualification_sample=sampler)
+        def reconcile(settings,reconciler,load,**kwargs):
+            snapshot=load();transport.broker_key=snapshot.authorized_broker
+            transport.gate=lambda:kwargs["send_gate"](snapshot)
+            return reconciler.reconcile(transport,load)
+        def jump():
+            self.assertTrue(sampler.ready,"cached readiness has not yet noticed jump")
+            clock.advance(SECOND,10*SECOND)
+            transport.before_send=None
+        transport.before_send=jump
+        with patch("reader.mqtt_runtime.reconcile_local",side_effect=reconcile):
+            self.assertEqual(runtime.tick().status,"superseded")
+            self.assertFalse(sampler.ready)
+            self.assertEqual(sampler.reason,"wall_clock_discontinuity")
+            self.assertEqual(transport.messages,[])
+
     def test_mock_mqtt_publishes_only_fresh_current_exact_operational_events(self):
         transport=MockTransport();model_ready=True;clock_ready=True;clock_epoch=0;lock=RLock()
         def lease_factory():
             epoch=clock_epoch;permitted=clock_ready
             return GuardedLease(lambda:permitted and clock_ready and clock_epoch==epoch,lock)
         runtime=MqttRuntime(self.settings,qualified=lambda config:model_ready and clock_ready,
-                            operational_identity=IDENTITY,qualification_lease=lease_factory)
+                            operational_identity=IDENTITY,qualification_lease=lease_factory,
+                            qualification_sample=lambda:ClockSample(0,0,clock_ready))
         def reconcile(settings,reconciler,load,**kwargs):
             snapshot=load();transport.broker_key=snapshot.authorized_broker
             transport.gate=lambda:kwargs["send_gate"](snapshot)

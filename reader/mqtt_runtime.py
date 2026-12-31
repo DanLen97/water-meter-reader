@@ -84,6 +84,7 @@ def publication_snapshot(settings_store:MqttSettingsStore,
                         last=_last(db,meter_id)
                         provenance_ok=(operational_identity is None or (last is not None
                             and last.provenance==operational_identity.serialized
+                            and len(last.accepted_digests)==context.frame_count
                             and _event(db.execute("SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?",
                                                   (meter_id,last.observation_id)).fetchone())==last))
                         if (last is not None and last.acquisition_revision==acquisition and
@@ -128,17 +129,18 @@ class MqttRuntime:
     """
     def __init__(self,settings:MqttSettingsStore,*,qualified:Callable[[dict],bool]=_not_qualified,
                  interval:float=5,refresh_interval:float=300,timeout:float=3,budget:float=15,
-                 operational_identity:OperationalIdentity|None=None,qualification_lease=None):
+                 operational_identity:OperationalIdentity|None=None,qualification_lease=None,qualification_sample=None):
         if not .05<=interval<=300 or not interval<=refresh_interval<=86400:
             raise ValueError("Invalid MQTT worker schedule")
         self.settings=settings
         self.qualified=qualified
         if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY:
             raise ValueError("Unreviewed operational publication policy")
-        if operational_identity is not None and not callable(qualification_lease):
+        if operational_identity is not None and (not callable(qualification_lease) or not callable(qualification_sample)):
             raise ValueError("Operational publication requires a revocable clock lease")
         self.operational_identity=operational_identity
         self.qualification_lease=qualification_lease
+        self.qualification_sample=qualification_sample
         self.interval=interval
         self.refresh_interval=refresh_interval
         self.timeout=timeout
@@ -174,7 +176,16 @@ class MqttRuntime:
         private=None
         journal=None
         try:
-            private,snapshot=publication_snapshot(self.settings,self.qualified,operational_identity=self.operational_identity)
+            def sample_clock():
+                try:
+                    return self.qualification_sample().verified is True
+                except (ValueError,TypeError,AttributeError,OverflowError):
+                    return False
+            # sample before constructing a snapshot; readiness is last observed,
+            # never an unconditional promise that time has not since jumped.
+            sampled=self.operational_identity is None or sample_clock()
+            qualified=self.qualified if sampled else _not_qualified
+            private,snapshot=publication_snapshot(self.settings,qualified,operational_identity=self.operational_identity)
             if self._stop.is_set():
                 return ReconcileResult("superseded")
             if not snapshot.enabled and not snapshot.cleanup_authorized:
@@ -193,7 +204,7 @@ class MqttRuntime:
                 def load():
                     if self._stop.is_set():
                         raise _Superseded
-                    current,value=publication_snapshot(self.settings,self.qualified,operational_identity=self.operational_identity)
+                    current,value=publication_snapshot(self.settings,qualified,operational_identity=self.operational_identity)
                     # Credentials/authority/revision must match the private
                     # settings passed to the transport, not just endpoint key.
                     if current!=private or not clock_current(value):
@@ -213,7 +224,9 @@ class MqttRuntime:
                         if needs_clock(expected) and (clock_lease is None or not callable(getattr(clock_lease,"guard",None))):
                             raise _Superseded
                         with clock_lease.guard() if needs_clock(expected) else nullcontext():
-                            current,value=publication_snapshot(self.settings,self.qualified,connection=db,operational_identity=self.operational_identity)
+                            if needs_clock(expected) and not sample_clock():
+                                raise _Superseded
+                            current,value=publication_snapshot(self.settings,qualified,connection=db,operational_identity=self.operational_identity)
                             if self._stop.is_set() or current!=private or value!=expected or not clock_current(expected):
                                 raise _Superseded
                             yield True
