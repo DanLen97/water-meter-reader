@@ -284,9 +284,34 @@ async function openMeterAction(meter,kind,origin="menu"){
   }catch{if(state.meterAction===action)action.error=t("Konfiguration konnte nicht geladen werden.","Unable to load meter configuration.");}
   finally{if(state.meterAction===action){action.loading=false;render();}}
 }
+// Explain only prerequisites established by the freshly read configuration.
+// This is an early UI guard, not a substitute for server-side CAS/eligibility.
+function resumePrerequisite(config){
+  if(!config)return null;
+  if(config.source_id===null)return {step:0,label:t("Zur Bildquelle","Open image source"),reason:t("Es ist keine Kameraquelle zugeordnet. Wähle zuerst eine Kameraquelle und speichere sie.","No camera source is assigned. Select and save a camera source first.")};
+  if(config.reference===null)return {step:1,label:t("Zur Referenz","Open reference"),reason:t("Es ist kein Referenzbild gespeichert. Füge zuerst ein Referenzbild hinzu und speichere es.","No reference image is stored. Add and save a reference image first.")};
+  if(!config.digits.length)return {step:2,label:t("Zum Ziffernwerk","Open roller digits"),reason:t("Es sind keine Ziffernbereiche eingerichtet. Lege sie zuerst fest und speichere sie.","No roller digit regions are configured. Define and save them first.")};
+  if(config.calibration_status!=="confirmed"||config.confirmed_geometry_revision!==config.geometry_revision)return {step:4,label:t("Zum Betrieb","Open Operation"),reason:t("Die aktuelle Geometrie ist noch nicht bestätigt. Prüfe und bestätige sie im Schritt Betrieb.","The current geometry is not confirmed. Review and confirm it in Operation.")};
+  const operation=config.operation;
+  if(!operation.baseline_confirmed||operation.baseline_m3===null||operation.baseline_confirmation_error)return {step:4,label:t("Zum Betrieb","Open Operation"),reason:t("Der manuelle Ausgangswert ist für die aktuelle Kalibrierung nicht bestätigt. Prüfe und bestätige ihn im Schritt Betrieb.","The manual baseline is not confirmed for the current calibration. Review and confirm it in Operation.")};
+  if(operation.max_rate_m3_per_hour===null||operation.max_rate_m3_per_hour==="0")return {step:4,label:t("Zum Betrieb","Open Operation"),reason:t("Es ist kein gültiger maximaler Durchfluss gespeichert. Lege ihn im Schritt Betrieb fest und speichere ihn.","No valid maximum flow rate is stored. Set and save it in Operation.")};
+  return null;
+}
+function openResumePrerequisite(action){
+  if(state.meterAction!==action||state.mutation||action.error||action.loading||action.kind!=="resume")return;
+  const prerequisite=resumePrerequisite(action.config);if(!prerequisite)return;
+  const id=action.meter.id,entry=calibrationEntries.get(id);
+  if(Object.values(entry?.dirty??{}).some(Boolean)||state.uncertainSaves.has(id))return;
+  // Re-enter configuration through the normal route/readback path rather
+  // than auto-confirming or reusing an older loaded calibration snapshot.
+  if(entry){calibrationEntries.delete(id);cameraState.choices.delete(id);}
+  state.meterAction=null;
+  selectMeter(id,{tab:"config",step:prerequisite.step});
+}
 async function confirmMeterAction(action){
   if(state.meterAction!==action||state.mutation||!action.config||action.error)return;
   const {kind,meter,config}=action,id=meter.id,name=action.name.trim();
+  if(kind==="resume"&&resumePrerequisite(config))return;
   if(kind==="rename"&&(!name||Array.from(name).length>100||/[\p{Cc}\p{Cs}]/u.test(name))){action.validation=t("Gib einen Zählernamen mit 1–100 Zeichen ein.","Enter a meter name of 1–100 characters.");render();return;}
   state.mutation=true;render();
   try{
@@ -311,6 +336,7 @@ async function confirmMeterAction(action){
 }
 function meterActionDialog(){
   const action=state.meterAction;if(!action)return null;const {kind,meter,config}=action;
+  const prerequisite=kind==="resume"&&config&&!action.error?resumePrerequisite(config):null;
   const label={rename:t("Umbenennen","Rename"),pause:t("Pausieren","Pause"),resume:t("Fortsetzen","Resume"),delete:t("Endgültig löschen","Delete permanently")}[kind];
   const dialog=element("dialog",{className:"meter-dialog","aria-labelledby":"meter-dialog-title"},
     element("h2",{id:"meter-dialog-title"},label+": "+meter.name),
@@ -320,10 +346,11 @@ function meterActionDialog(){
     config&&kind==="delete"?paragraph(t("Dieser Zähler, seine Konfiguration und seine gespeicherten Messdaten werden unwiderruflich gelöscht. Die Kameraquelle bleibt erhalten.","This meter, its configuration and stored readings will be permanently deleted. Its camera source remains.")):null,
     config&&kind==="delete"?paragraph(t("Für das Löschen muss die globale Home Assistant-Ausgabe aus sein und ihre Bereinigung für diesen Zähler abgeschlossen sein. Geplante Messversuche dieses Zählers enden mit dem Löschen.","Global Home Assistant output must be disabled and its cleanup for this meter finished. Scheduled measurement attempts for this meter stop upon deletion."),"muted small"):null,
     config&&kind==="pause"?paragraph(t("Geplante lokale Messversuche werden angehalten. Gespeicherte Messungen bleiben erhalten.","Scheduled local measurement attempts will be paused. Stored readings remain unchanged.")):null,
-    config&&kind==="resume"?paragraph(t("Geplante lokale Messversuche fortsetzen, sofern alle Sicherheitsvoraussetzungen erfüllt sind. Nur geprüfte Messwerte werden übernommen.","Resume scheduled local measurement attempts if all safety prerequisites are met. Only readings that pass all checks are accepted.")):null,
+    prerequisite?element("div",{className:"notice"},paragraph(prerequisite.reason),button(prerequisite.label,()=>openResumePrerequisite(action),{disabled:state.mutation})):null,
+    config&&kind==="resume"&&!prerequisite&&!action.error?paragraph(t("Geplante lokale Messversuche fortsetzen, sofern alle Sicherheitsvoraussetzungen erfüllt sind. Nur geprüfte Messwerte werden übernommen.","Resume scheduled local measurement attempts if all safety prerequisites are met. Only readings that pass all checks are accepted.")):null,
     action.validation?paragraph(action.validation,"notice error"):null,
     element("div",{className:"form-footer"},button(t("Abbrechen","Cancel"),closeMeterAction,{disabled:state.mutation}),
-      action.error?button(t("Liste neu laden","Reload meter list"),()=>{state.meterAction=null;loadMeters();},{disabled:state.mutation}):button(label,()=>confirmMeterAction(action),{className:kind==="delete"?"danger-button":"primary",disabled:state.mutation||action.loading||!config})));
+      action.error?button(t("Liste neu laden","Reload meter list"),()=>{state.meterAction=null;loadMeters();},{disabled:state.mutation}):button(label,()=>confirmMeterAction(action),{className:kind==="delete"?"danger-button":"primary",disabled:state.mutation||action.loading||!config||!!prerequisite})));
   dialog.addEventListener("cancel",event=>{event.preventDefault();closeMeterAction();});return dialog;
 }
 function meterMenu(meter){
@@ -933,9 +960,10 @@ async function loadCalibration(record,preserveDrafts=false){
   entry.loading=true;entry.loaded=false;entry.error=null;if(activeConfiguration(record.id))render();
   try{
     const config=configurationRecord(await request(configurationUrl(record.id)),record.id);
+    if(calibrationEntries.get(record.id)!==entry)return;
     if(preserveDrafts&&entry.config&&Object.values(entry.dirty).some(Boolean)){const old=entry.config;const operationChanged=Object.keys(defaultOperation()).filter(k=>k!=="confirmBaseline").some(k=>config.operation[k]!==old.operation[k]);if((entry.dirty.operation&&operationChanged)||((entry.assignmentEdited&&config.source_id!==old.source_id)||(entry.nameEdited&&config.name!==old.name))||config.reference?.digest!==old.reference?.digest||!sameOrientation(config.orientation,old.orientation)||!sameRegions(config.digits,old.digits)||!sameRegions(config.dials,old.dials)){state.uncertainSaves.add(record.id);state.formError="uncertain";return;}applyCalibration(entry,config,"source-review");}else applyCalibration(entry,config);await loadBoundReference(entry,true);
   }catch{entry.error="calibration_load";entry.loaded=false;}
-  finally{entry.loading=false;if(activeConfiguration(record.id))render();}
+  finally{entry.loading=false;if(calibrationEntries.get(record.id)===entry&&activeConfiguration(record.id))render();}
 }
 async function saveCalibrationStep(record,entry,body,message){
   if(state.mutation||!entry.loaded||state.uncertainSaves.has(record.id)||!activeConfiguration(record.id))return false;

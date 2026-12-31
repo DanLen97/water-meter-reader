@@ -30,6 +30,11 @@ async function fixture(options={}) {
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   if(options.extraSource)sourceRecords.set("77777777-7777-4777-8777-777777777777",{id:"77777777-7777-4777-8777-777777777777",name:"Second camera",url:"http://192.168.10.9/snapshot.jpg",has_credentials:false,revision:0});
+  if(options.resumeReady){
+    const c=configFor(initial.id);references.set(initial.id,testJpeg);
+    Object.assign(c,{source_id:'44444444-4444-4444-8444-444444444444',source_revision:0,geometry_revision:1,confirmed_geometry_revision:1,calibration_status:'confirmed',reference:{digest:createHash('sha256').update(testJpeg).digest('hex'),width:4,height:3},digits:[{id:'one',exponent:0,rect:{x:0,y:0,width:500000,height:1000000}}],resolution_ml:'1000000'});
+    Object.assign(c.operation,{baseline_m3:'0',baseline_confirmed:true,max_rate_m3_per_hour:'2'});syncMeter(c);
+  }
   const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[],manualCalls=[];let manualReading=null;let liveSchedule=options.schedule;let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const chartData=new Map();
   const server = http.createServer(async (req,res)=>{
@@ -1675,7 +1680,7 @@ test('approved brand and meter management use explicit revision-bound operations
     await actions().click();await page.getByRole('button',{name:'Löschen',exact:true}).click();await dialog.getByRole('button',{name:'Endgültig löschen',exact:true}).click();
     await page.getByRole('heading',{name:'Keine Zähler',exact:true}).waitFor();assert.deepEqual(calls[3].body,{expected_revision:3,confirm_delete:true});
     await page.getByLabel('Sprache',{exact:true}).selectOption('en');assert.equal(await page.title(),'Water Meter Reader');
-  });
+  },{resumeReady:true});
 });
 
 
@@ -1714,7 +1719,7 @@ test('meter menu never overwrites stale configuration or bypasses Home Assistant
     await dialog.getByRole('button',{name:'Delete permanently',exact:true}).click();
     await dialog.getByText('Deletion unavailable:',{exact:false}).waitFor();assert.equal(calls.length,3);assert.equal(haCalls.length,0);assert.deepEqual(calls[2].body,{expected_revision:2,confirm_delete:true});
     await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await page.getByRole('heading',{name:'Remote rename',exact:true}).waitFor();
-  },{haSettings:{enabled:true,url:'mqtt://192.168.10.77',status:'pending'}});
+  },{resumeReady:true,haSettings:{enabled:true,url:'mqtt://192.168.10.77',status:'pending'}});
 });
 
 
