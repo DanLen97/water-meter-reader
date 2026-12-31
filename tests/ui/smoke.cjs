@@ -1159,17 +1159,33 @@ test('manual resume confirms continuity independently, rollover is explicitly co
 
 test('late reading snapshot from a previous meter cannot replace the selected meter overview',async()=>{
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
-  await withPage(320,'de-DE',async({page,calls})=>{
+  await withPage(320,'de-DE',async({page,calls,requests})=>{
     await page.getByRole('heading',{name:'Hauptwasserzähler',exact:true}).waitFor();
-    const oldResponse=page.waitForResponse(response=>response.url().endsWith('/11111111-1111-4111-8111-111111111111/reading'));
+    const oldPath='/11111111-1111-4111-8111-111111111111/reading';
+    // The old meter's actual read must be outstanding before changing views.
+    const deadline=Date.now()+3000;
+    while(!requests.some(r=>r.path.endsWith(oldPath))&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+    assert(requests.some(r=>r.path.endsWith(oldPath)),'old meter read must have reached synthetic server');
+    const aborted=page.waitForEvent('requestfailed',{predicate:r=>r.url().endsWith(oldPath)});
     await page.getByLabel('Wasserzähler auswählen').selectOption('66666666-6666-4666-8666-666666666666');
+    assert.match((await aborted).failure()?.errorText??'',/ERR_ABORTED/,'disposed read must be cancelled');
     await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
-    await oldResponse;
     assert.equal(await page.getByText('1000,000035 m³',{exact:true}).count(),0);
     await page.getByRole('tab',{name:'Verlauf',exact:true}).click();
     await page.getByText('Keine Messungen vorhanden.',{exact:true}).waitFor();
     assert.equal(calls.length,0);
-  },{second:true,readingData:{accepted,attempt:null},readingDelay:500});
+  },{second:true,readingData:{accepted,attempt:null},readingDelay:1500});
+  // The same lifetime guard applies to a direct tab change on one meter.
+  await withPage(1200,'en-US',async({page,calls,requests})=>{
+    const oldPath='/11111111-1111-4111-8111-111111111111/reading',deadline=Date.now()+3000;
+    while(!requests.some(r=>r.path.endsWith(oldPath))&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+    assert(requests.some(r=>r.path.endsWith(oldPath)),'overview read must have reached synthetic server');
+    const aborted=page.waitForEvent('requestfailed',{predicate:r=>r.url().endsWith(oldPath)});
+    await page.getByRole('tab',{name:'History',exact:true}).click();
+    assert.match((await aborted).failure()?.errorText??'',/ERR_ABORTED/);
+    await page.locator('.history-row').waitFor();assert.equal(await page.locator('.readout').count(),0);
+    assert.equal(await page.getByRole('tab',{name:'History',exact:true}).getAttribute('aria-selected'),'true');assert.equal(calls.length,0);
+  },{ingress:true,readingData:{accepted,attempt:null},readingDelay:1500});
 });
 
 test('global MQTT settings are off by default, validate private broker and require explicit opt-in with write-only credentials',async()=>{
