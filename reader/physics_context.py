@@ -292,6 +292,8 @@ def bound_proof(context,snapshot,layout,attempt,policy):
                  policy.min_spacing_ms,policy.max_burst_span_ms,policy.max_capture_age_ms,
                  policy.long_gap_ms,layout.capacity_ml)
             or policy.min_confidence_ppm!=NORMAL_PPM or len(layout.regions)!=8
+            or any(r.kind!="roller" or r.weight_ml!=layout.resolution_ml*10**(7-i)
+                   for i,r in enumerate(layout.regions))
             or attempt!=native_attempt(context,layout)):
         return None
     return proof

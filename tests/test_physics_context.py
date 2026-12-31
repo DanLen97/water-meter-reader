@@ -2,7 +2,7 @@
 import unittest
 from dataclasses import replace
 from reader.physics_context import (
-    Identity, Prior, Limits, Digit, Capture, Context, context_proof, BASE_POLICY,
+    Identity, Prior, Limits, Digit, Capture, Context, context_proof, BASE_POLICY,bound_proof,native_attempt,
 )
 
 
@@ -151,3 +151,21 @@ class PhysicsContextTests(unittest.TestCase):
         f1=replace(f1,digits=tuple(digits))
         self.assertIsNotNone(context_proof(replace(c,frames=(f0,f1))))
         self.assertIsNone(context_proof(replace(c,frames=(f0,replace(f1,monotonic_ms=14_000)))))
+
+
+    def test_native_bound_proof_requires_exact_descending_roller_layout(self):
+        from reader.consensus import Layout,Region,Snapshot,Confirmed,Watermark,Policy
+        from reader.operational_identity import V2_CONTEXT_POLICY
+        c=fixture()
+        snap=Snapshot(c.identity.meter,c.identity.calibration,c.identity.acquisition,
+                      Confirmed(c.latest.raw_ml,c.latest.total_ml,c.latest.time_ms),
+                      Watermark(c.watermark_sequence,c.watermark_time_ms))
+        policy=Policy(c.limits.max_ml_per_hour,c.limits.frame_count,900_000,900_000,
+                      c.limits.min_spacing_ms,c.limits.max_span_ms,c.limits.max_age_ms,
+                      c.limits.long_gap_ms,10,300_000,2,V2_CONTEXT_POLICY.policy_id)
+        regions=tuple(Region(str(i),10**(7-i),"roller") for i in range(8))
+        layout=Layout(c.identity.calibration,1,regions)
+        self.assertIsNotNone(bound_proof(c,snap,layout,native_attempt(c,layout),policy))
+        for bad in (Layout(c.identity.calibration,1,tuple(reversed(regions))),
+                    Layout(c.identity.calibration,1,(replace(regions[0],kind="dial"),*regions[1:]))):
+            self.assertIsNone(bound_proof(c,snap,bad,native_attempt(c,bad),policy))
