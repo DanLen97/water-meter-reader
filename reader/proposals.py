@@ -291,8 +291,11 @@ def propose_regions(image: Image.Image, reference: ProposalReference) -> Proposa
         except _ComplexityLimit:
             fine_digits,fine_reasons=[],[]
         if "ambiguous_digit_rows" in fine_reasons:
+            # Fine evidence can expose a competing row invisible at coarse
+            # resolution. Do not retain the coarse winner in that case.
+            digits=[]
             reasons.append("fine_digit_rows_ambiguous")
-        if len(fine_digits)>len(digits) and "ambiguous_digit_rows" not in fine_reasons:
+        elif len(fine_digits)>len(digits):
             def scaled(c,ww,hh):
                 return (c[0]/ww*_NORMAL,c[1]/hh*_NORMAL,c[2]/ww*_NORMAL,c[3]/hh*_NORMAL)
             base=[scaled(c,w,h) for c in digits]

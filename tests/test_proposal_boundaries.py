@@ -104,6 +104,33 @@ class ThinBoundaryTests(unittest.TestCase):
         self.assertEqual(decoded_digits(batch),[])
         self.assertIn("fine_digit_rows_ambiguous",batch["reasons"])
 
+    def test_fine_ambiguity_clears_coarse_winner_and_keeps_separate_dial(self):
+        for gap in (5,8,12):
+            for with_dial in (False,True):
+                with self.subTest(gap=gap,with_dial=with_dial):
+                    image=Image.new("RGB",(960,720),(190,190,190))
+                    draw=ImageDraw.Draw(image)
+                    # Coarse sees only the widely separated upper row; the
+                    # fine pass independently observes the narrow second row.
+                    for y,g in ((230,gap),(420,1)):
+                        x=300
+                        draw.rectangle((x-8,y-7,x+6*30+5*g+8,y+70+7),fill=(34,34,34))
+                        for i in range(6):
+                            a=x+i*(30+g)
+                            draw.rectangle((a,y,a+29,y+69),fill=(236,236,236))
+                            draw.text((a+4,y+12),str(i+1),font_size=44,fill=(25,25,25))
+                    if with_dial:
+                        draw.ellipse((70,70,170,170),fill=(240,240,240),outline=(20,20,20),width=7)
+                        draw.line((120,120,151,95),fill=(20,20,20),width=6)
+                    stream=io.BytesIO();image.save(stream,"JPEG",quality=96)
+                    batch=build_proposal(verify_jpeg(stream.getvalue()),orientation(0),None,None)
+                    self.assertIn("fine_digit_rows_ambiguous",batch["reasons"])
+                    self.assertIn("digit_row_unknown",batch["reasons"])
+                    self.assertEqual(decoded_digits(batch),[])
+                    self.assertEqual(batch["status"],"partial_or_unknown" if with_dial else "manual")
+                    self.assertEqual(len([r for r in batch["regions"] if r["kind"]=="dial"]),int(with_dial))
+                    self.assertTrue(all(not r["confirmed"] for r in batch["regions"]))
+
     def test_four_round_dial_interiors_not_roller_cells(self):
         image=Image.new("RGB",(960,720),(190,190,190))
         draw=ImageDraw.Draw(image)
