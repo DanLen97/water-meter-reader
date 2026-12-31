@@ -182,7 +182,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       if(!current())return;open.remove();area.append(imageFigure(attempt,'original'),imageFigure(attempt,'overlay'));
     });area.append(open);return area;
   }
-  function photoBlock(a,previous){
+  function photoBlock(a,previous,acceptedId){
     const block=section(previous?t('Vorheriges gespeichertes Bild','Previous retained image'):t('Letztes Bild','Latest image'),'photo-block');
     const head=node('div',undefined,'photo-header');head.append(block.firstChild);block.append(head);
     if(!a){block.append(node('p',t('Kein Bild für den letzten Versuch verfügbar.','No image available for the latest attempt.'),'reading-image empty muted'));return block;}
@@ -191,7 +191,8 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     const overlay=control(t('Erkennung','Recognition'),()=>choose('overlay'));
     function choose(kind){original.setAttribute('aria-pressed',String(kind==='original'));overlay.setAttribute('aria-pressed',String(kind==='overlay'));picture.replaceChildren(imageFigure(a,kind,false));}
     segmented.append(original,overlay);head.append(segmented);choose('overlay');block.append(picture);
-    const caption=node('div',undefined,'photo-caption');caption.append(node('span',time(a.completed_at_ms),'muted small'),badge(a));block.append(caption);
+    const attachedStatus=a.status==='accepted'&&a.observation_id!==acceptedId?node('span',t('Bestätigter Versuch (Messwert nicht verfügbar)','Accepted attempt (reading unavailable)'),'history-status is-neutral'):badge(a);
+    const caption=node('div',undefined,'photo-caption');caption.append(node('span',time(a.completed_at_ms),'muted small'),attachedStatus);block.append(caption);
     if(previous)block.append(node('p',t('Der jüngste Versuch hat kein Bild. Dieses Bild stammt aus einem früheren Versuch.','The latest attempt has no image. This image belongs to an earlier attempt.'),'muted small'));
     return block;
   }
@@ -224,27 +225,32 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     const action=node('div',undefined,'reading-now');action.append(manualButton);
     updateManualButton();
     readoutActions.append(action);last.append(readoutActions,manualStatus);
-    if(r){
-      last.append(line(t('Messzeitpunkt','Reading time'),time(r.observed_at_ms)));
-      // A real accepted event is authoritative; only its exact accepted
-      // attempt can supply elapsed time. Never use a later attempt's duration.
-      const matching=[a,v.latest_diagnostic].find(attempt=>attempt?.status==='accepted'&&attempt.observation_id===r.observation_id);
-      const elapsed=matching?.duration_ms??null;
-      const success=t('Erfolgreiche Messung','Successful reading')+(elapsed===null?'':t(' (Dauer ',' (Duration ')+elapsed+' ms)');
-      const mark=node('p',undefined,'reading-success is-confirmed');const icon=node('span','✓','status-icon');icon.setAttribute('aria-hidden','true');mark.append(icon,success);last.append(mark);
-    }
-    if(a&&a.status!=='accepted'){
-      const notice=node('p',undefined,'attempt-status current-attempt-note');
-      notice.append(badge(a),node('span',reasonText(a.reason,language),'current-attempt-reason'));
-      if(r)notice.append(node('span',t('Letzte bestätigte Messung unverändert','Last confirmed reading unchanged'),'current-attempt-reason'));
-      last.append(notice);
-    }else if(a&&(!r||a.observation_id!==r.observation_id)){
-      last.append(node('p',t('Bestätigter Versuch (Messwert nicht verfügbar)','Accepted attempt (reading unavailable)'),'muted small'));
+    if(r)last.append(line(t('Messzeitpunkt','Reading time'),time(r.observed_at_ms)));
+    // The total/time above comes only from the last accepted event. The
+    // status and actual elapsed duration always describe the newest attempt,
+    // including failed attempts after a valid reading. Never reuse an earlier
+    // accepted duration or imply that an unmatched attempt has a reading.
+    if(a){
+      const confirmed=a.status==='accepted'&&a.observation_id===r?.observation_id;
+      const kind=confirmed?'confirmed':a.status==='accepted'?'neutral':statusKind(a);
+      const label=confirmed?t('Erfolgreiche Messung','Successful reading'):
+        a.status==='accepted'?t('Bestätigter Versuch (Messwert nicht verfügbar)','Accepted attempt (reading unavailable)'):
+        a.status==='failed'?t('Fehlgeschlagene Messung','Failed reading attempt'):
+        a.status==='provisional'?t('Weitere Bestätigung nötig','Further confirmation needed'):
+        kind==='diagnostic'?t('Diagnose, nicht bestätigt','Diagnostic, not confirmed'):t('Messung abgelehnt','Reading rejected');
+      const duration=a.duration_ms===null?'':t(' (Dauer ',' (Duration ')+a.duration_ms+' ms)';
+      const mark=node('p',undefined,confirmed?'reading-success is-confirmed':'attempt-status current-attempt-note');
+      const badgeLabel=node('span',undefined,'history-status is-'+kind);
+      const icon=node('span',kind==='confirmed'?'✓':kind==='diagnostic'?'!':kind==='error'?'×':'–','status-icon');icon.setAttribute('aria-hidden','true');
+      badgeLabel.append(icon,label+duration);mark.append(badgeLabel);
+      if(a.status!=='accepted')mark.append(node('span',reasonText(a.reason,language),'current-attempt-reason'));
+      if(!confirmed&&r)mark.append(node('span',t('Letzte bestätigte Messung unverändert','Last confirmed reading unchanged'),'current-attempt-reason'));
+      last.append(mark);
     }
     summary.append(last,scheduleStatus);
     if(v.resume_required)summary.append(node('p',t('Manuelle Wiederaufnahme in der Konfiguration erforderlich. Der letzte bestätigte Stand bleibt erhalten.','Manual resume is required in configuration. The last confirmed reading remains unchanged.'),'notice'));
     const diagnostic=a?.has_diagnostic?a:v.latest_diagnostic;
-    grid.append(summary,photoBlock(diagnostic,!!(diagnostic&&diagnostic.observation_id!==a?.observation_id)));
+    grid.append(summary,photoBlock(diagnostic,!!(diagnostic&&diagnostic.observation_id!==a?.observation_id),r?.observation_id));
     content.replaceChildren(grid);
   }
   function histories(v){
