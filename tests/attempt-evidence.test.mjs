@@ -125,8 +125,9 @@ test('bootstrap retains two actual matching optical frames, one below normal tai
   const data=evidence('complete');data.policy_id=policy;
   const weak=data.frames[0];weak.frame_reason='incomplete';weak.digits[7].reason='low_raw_score';weak.digits[7].raw_score_ppm=885900;
   data.frames[1].digits[7].raw_score_ppm=952100;
-  const ctx={...context,expectedPolicy:policy};
+  const ctx={...context,expectedPolicy:policy,bootstrapProof:{bootstrap_weak_score_ppm:885900,bootstrap_strong_score_ppm:952100,bootstrap_capture_index:1}};
   assert.equal(parseAttemptEvidence(data,ctx).frames[0].digits[7].raw_score_ppm,885900);
+  assert.throws(()=>parseAttemptEvidence(data,{...ctx,bootstrapProof:{...ctx.bootstrapProof,bootstrap_capture_index:0}}));
   assert.throws(()=>parseAttemptEvidence(data,context));
   const wrong=structuredClone(data);wrong.frames[1].digits[7].candidate=0;
   assert.throws(()=>parseAttemptEvidence(wrong,ctx));

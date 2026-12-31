@@ -85,7 +85,7 @@ export function attemptEvent(value){
   const validBootstrap=status==='accepted'&&reason==='manual_bootstrap_burst'&&value.manual_bootstrap===true&&value.context_assisted!==true&&value.partial_corroboration!==true&&value.roller_corroboration!==true&&candidate_raw_m3===null&&value.model_score_ppm==null&&
     integer(value.bootstrap_weak_score_ppm,899999)&&value.bootstrap_weak_score_ppm>=850000&&integer(value.bootstrap_strong_score_ppm,1000000)&&value.bootstrap_strong_score_ppm>=950000&&integer(value.bootstrap_capture_index,1);
   const bootstrapProof=validBootstrap?{manual_bootstrap:true,bootstrap_weak_score_ppm:value.bootstrap_weak_score_ppm,bootstrap_strong_score_ppm:value.bootstrap_strong_score_ppm,bootstrap_capture_index:value.bootstrap_capture_index}:{};
-  const model_score_ppm=value.roller_corroboration!==true&&value.partial_corroboration!==true&&!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
+  const model_score_ppm=value.manual_bootstrap!==true&&value.roller_corroboration!==true&&value.partial_corroboration!==true&&!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
   return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,stage_timings_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(roller_corroboration?{roller_corroboration:true,...(rollerProof??{})}:{}),...bootstrapProof,...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
 }
 function envelope(value,meter){if(!object(value)||typeof meter!=='string'||!idPattern.test(meter)||value.meter_id!==meter)throw new Error('mismatched meter history');}
@@ -197,6 +197,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const bootstrapExplanation=t('Zwei unabhängige Aufnahmen zeigen denselben Stand. Eine letzte Walze liegt unter der normalen Schwelle. Nur lokal; Home Assistant erst nach regulärer Bestätigung.','Two independent captures agree. One last-wheel raw score is below the ordinary gate. Local only; Home Assistant requires a subsequent ordinary confirmed reading.');
   const bootstrapMarker=(label=bootstrapLabel)=>{const el=node('span',label,'partial-corroboration-marker');el.title=bootstrapExplanation;return el;};
   const bootstrapMatches=(r,a)=>isBootstrap(r)&&a?.manual_bootstrap===true&&a.observation_id===r.observation_id;
+  const bootstrapDetail=(r,a)=>bootstrapMatches(r,a)?{bootstrap_weak_score_ppm:a.bootstrap_weak_score_ppm,bootstrap_strong_score_ppm:a.bootstrap_strong_score_ppm,bootstrap_capture_index:a.bootstrap_capture_index}:null;
   const bootstrapScore=(r,a)=>bootstrapMatches(r,a)?formattedRawScore(a.bootstrap_weak_score_ppm)+' · '+formattedRawScore(a.bootstrap_strong_score_ppm):null;
   const formattedRawScore=score=>new Intl.NumberFormat(locale,{maximumFractionDigits:4}).format(score/10000)+' / 100';
   function updateManualButton(){
@@ -392,7 +393,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
         if(!live())return;
         await showAttemptEvidence({target:destination,meterId,observationId:attempt.observation_id,resourceUrl,language,
           calibrationRevision:reading?.calibration_revision??null,acquisitionRevision:reading?.acquisition_revision??null,
-          expectedPolicy:reading?.operational_policy_id??null,contextRawScore:contextScore(reading,attempt),partialProof:partialProof(reading,attempt),rollerProof:rollerProof(reading,attempt),
+          expectedPolicy:reading?.operational_policy_id??null,contextRawScore:contextScore(reading,attempt),partialProof:partialProof(reading,attempt),rollerProof:rollerProof(reading,attempt),bootstrapProof:bootstrapDetail(reading,attempt),
           attemptReason:attempt.reason,attemptReasonLabel:reasonText(attempt.reason,language),isCurrent:live,signal:session.signal});
       }catch{if(live())destination.replaceChildren(node('p',unavailable,'muted small'));}
     });

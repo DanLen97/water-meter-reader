@@ -63,7 +63,7 @@ function invalid(){throw new Error('Invalid retained digit evidence');}
 
 /* The identity and bounded structure are checked before any image requests.
    No reconstruction from current configuration, arithmetic or phase evidence. */
-export function parseAttemptEvidence(value,{meterId,observationId,calibrationRevision=null,acquisitionRevision=null,expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null}){
+export function parseAttemptEvidence(value,{meterId,observationId,calibrationRevision=null,acquisitionRevision=null,expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null,bootstrapProof=null}){
   if(!object(value)||!UUID.test(meterId??'')||!UUID.test(observationId??'')||
      value.meter_id!==meterId||value.observation_id!==observationId||
      value.model_id!==MODEL||![POLICY,CONTEXT_POLICY,PARTIAL_POLICY,ROLLER_POLICY,BOOTSTRAP_POLICY].includes(value.policy_id)||
@@ -147,13 +147,19 @@ export function parseAttemptEvidence(value,{meterId,observationId,calibrationRev
        JSON.stringify(rollerProof.roller_sources)!==JSON.stringify(sources)))invalid();
   }
   if(value.policy_id===BOOTSTRAP_POLICY){
-    if(frames.length!==2||frames[0].capture_digest===frames[1].capture_digest||frames.some(f=>!f.aligned||f.center_count!==8||new Set(f.digits.map(d=>d.center_index)).size!==8||!f.digits.slice(0,7).every(rawPass)))invalid();
+    if(frames.length!==2||frames[0].frame_index!==0||frames[1].frame_index!==1||
+       BigInt(frames[1].capture_sequence)!==BigInt(frames[0].capture_sequence)+1n||
+       frames[0].capture_digest===frames[1].capture_digest||frames.some(f=>!f.aligned||f.center_count!==8||new Set(f.digits.map(d=>d.center_index)).size!==8||!f.digits.slice(0,7).every(rawPass)))invalid();
     const [a,b]=frames;
     if(a.digits.some((d,i)=>d.candidate!==b.digits[i].candidate))invalid();
     const tails=frames.map(f=>f.digits[7]);
     if(tails.some(d=>d.candidate===null||d.center_presence_ppm<PRESENCE_GATE||d.center_index===null)||
        tails.filter(d=>d.reason==='low_raw_score'&&integer(d.raw_score_ppm,850000,899999)).length!==1||
        tails.filter(d=>rawPass(d)&&d.raw_score_ppm>=950000).length!==1)invalid();
+    const index=tails.findIndex(d=>rawPass(d));
+    if(frames[index].frame_reason!=='complete'||frames[1-index].frame_reason!=='incomplete')invalid();
+    if(bootstrapProof!==null&&(!object(bootstrapProof)||bootstrapProof.bootstrap_capture_index!==index||
+       bootstrapProof.bootstrap_weak_score_ppm!==tails[1-index].raw_score_ppm||bootstrapProof.bootstrap_strong_score_ppm!==tails[index].raw_score_ppm))invalid();
   }
   return {meter_id:meterId,observation_id:observationId,model_id:MODEL,policy_id:value.policy_id,model_sha256:MODEL_SHA,manifest_sha256:MANIFEST_SHA,
           calibration_revision:value.calibration_revision,acquisition_revision:value.acquisition_revision,frames};
@@ -205,7 +211,7 @@ export function validatedSheet(bytes){
 }
 
 export async function showAttemptEvidence({target,meterId,observationId,calibrationRevision=null,acquisitionRevision=null,
-  resourceUrl,language='en',expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null,attemptReason='',attemptReasonLabel='',isCurrent=()=>true,signal}){
+  resourceUrl,language='en',expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null,bootstrapProof=null,attemptReason='',attemptReasonLabel='',isCurrent=()=>true,signal}){
   const de=language==='de',t=(a,b)=>de?a:b,translated=(map,key)=>Object.hasOwn(map,key)?map[key][de?0:1]:key;
   const num=new Intl.NumberFormat(de?'de-AT':'en-GB',{maximumFractionDigits:[CONTEXT_POLICY,PARTIAL_POLICY,ROLLER_POLICY,BOOTSTRAP_POLICY].includes(expectedPolicy)?4:2});
   const score=value=>value===null?'—':num.format(value/10000)+' / 100';
@@ -217,7 +223,7 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
   // One bounded lifetime for metadata and all ten possible local sheets.
   const timeout=setTimeout(cancel,15000);
   const active=()=>!controller.signal.aborted&&target.isConnected&&isCurrent();
-  const context={meterId,observationId,calibrationRevision,acquisitionRevision,expectedPolicy,contextRawScore,partialProof,rollerProof};
+  const context={meterId,observationId,calibrationRevision,acquisitionRevision,expectedPolicy,contextRawScore,partialProof,rollerProof,bootstrapProof};
   const fetchBytes=(path,type,limit)=>boundedResponse(localUrl(path,resourceUrl),type,limit,controller.signal);
   try{
     const bytes=await fetchBytes(apiPath(context),'application/json',MAX_METADATA);
