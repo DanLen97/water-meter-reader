@@ -99,6 +99,7 @@ test("real app serves the private demo workspace and persists browser-created co
     await page.getByRole("heading",{name:"Kitchen",exact:true}).waitFor();
     await page.getByText("Not set",{exact:true}).waitFor();
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByLabel("Meter name").fill("Synthetic browser meter");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
@@ -109,15 +110,15 @@ test("real app serves the private demo workspace and persists browser-created co
     await page.getByLabel("Decimal exponent").fill("-6");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByRole("button",{name:"Continue",exact:true}).click();
-    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Manual baseline (m³)").fill("0.000001");
     await page.getByLabel("Maximum rate (m³/h)").fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByRole("heading",{name:"Synthetic browser meter",exact:true}).waitFor();
     await page.getByText("0.000001 m³",{exact:true}).waitFor();
     await page.getByRole("tab",{name:"Configuration"}).click();
-    await page.getByLabel("Manual demo baseline (m³)").fill("9223372036854.775807");
+    await page.getByLabel("Manual baseline (m³)").fill("9223372036854.775807");
     await page.getByRole("button",{name:"Save",exact:true}).click();
     await page.getByText("Changes saved.",{exact:true}).waitFor();
     const payload=await (await fetch(service.origin+"/api/v1/meters")).json();

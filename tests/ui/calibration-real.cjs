@@ -166,6 +166,7 @@ test("interrupted five-step setup keeps the demo collection unchanged and does n
   await withService(320,async({page,get,overflow,writes})=>{
     const before=(await get("/api/v1/meters")).meters;
     await action(page,"New meter").click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.locator('#camera-source:not([disabled])').waitFor();
     await activeStep(page,"1 Image source");
     await field(page,"Meter name","Interrupted synthetic setup");
@@ -189,6 +190,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     const image=syntheticReference(),digest=createHash("sha256").update(image).digest("hex");
     const before=(await get("/api/v1/meters")).meters.length;
     await action(page,"New meter").click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.locator('#camera-source:not([disabled])').waitFor();
     await field(page,"Meter name",meterName);
     await next(page,"2 Reference");
@@ -215,13 +217,13 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     await field(page,"Zero X (%)",67.5);await field(page,"Zero Y (%)",56);
     await field(page,"Direction","cw");
     await next(page,"5 Operation");
-    await field(page,"Manual demo baseline (m³)",baseline);
+    await field(page,"Manual baseline (m³)",baseline);
     await field(page,"Interval (s)",300);
     await field(page,"Maximum rate (m³/h)","2.5");
     await field(page,"Frames per attempt",3);
     await field(page,"Retries",2);
     await page.getByRole("checkbox",{name:"Include in Home Assistant",exact:true}).uncheck();
-    const finish=action(page,"Add demo meter");
+    const finish=action(page,"Add meter");
     if(await finish.isEnabled())await finish.click();
     await activeStep(page,"5 Operation");
     assert.equal((await get("/api/v1/meters")).meters.length,before);
@@ -343,7 +345,7 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     assert.equal(config.dials[0].direction,"ccw");
     assert.notEqual(config.confirmed_geometry_revision,config.geometry_revision);
     await action(page,"5 Operation").click();
-    assert.equal(await page.getByLabel("Manual demo baseline (m³)",{exact:true}).inputValue(),baseline);
+    assert.equal(await page.getByLabel("Manual baseline (m³)",{exact:true}).inputValue(),baseline);
     await action(page,"Confirm geometry").click();
     config=await waitConfig(get,meter.id,c=>c.calibration_status==="confirmed");
     assert.equal(config.confirmed_geometry_revision,config.geometry_revision);
@@ -391,6 +393,7 @@ test("stale camera source revision rejects setup atomically until explicit revie
     const sourcePath="/api/v1/sources/"+encodeURIComponent(source.id);
     assert.equal(source.revision,0);
     await action(page,"New meter").click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.locator('#camera-source:not([disabled])').waitFor();
     const name="Synthetic source revision review";
     await field(page,"Meter name",name);
@@ -404,14 +407,14 @@ test("stale camera source revision rejects setup atomically until explicit revie
     await field(page,"Decimal exponent",0);
     await next(page,"4 Analog dials");
     await next(page,"5 Operation");
-    await field(page,"Manual demo baseline (m³)","2");
+    await field(page,"Manual baseline (m³)","2");
     await field(page,"Maximum rate (m³/h)","2.5");
     await page.getByRole("checkbox",{name:"Confirm geometry",exact:true}).check();
     await page.getByRole("checkbox",{name:"Confirm baseline",exact:true}).check();
     const changed=await mutate("PATCH",sourcePath,{url:"http://192.168.10.12/snapshot.jpg"},200);
     assert.equal(changed.revision,1);
     const conflict=page.waitForResponse(r=>r.request().method()==="POST"&&new URL(r.url()).pathname==="/api/v1/meters/setup");
-    await action(page,"Add demo meter").click();
+    await action(page,"Add meter").click();
     assert.equal((await conflict).status(),409);
     await action(page,"Review selected camera").waitFor();
     await activeStep(page,"1 Image source");
@@ -425,10 +428,10 @@ test("stale camera source revision rejects setup atomically until explicit revie
     assert.equal(Number(await page.getByLabel("X (%)",{exact:true}).inputValue()),10);
     await next(page,"4 Analog dials");
     await next(page,"5 Operation");
-    assert.equal(await page.getByLabel("Manual demo baseline (m³)",{exact:true}).inputValue(),"2");
+    assert.equal(await page.getByLabel("Manual baseline (m³)",{exact:true}).inputValue(),"2");
     await page.getByRole("checkbox",{name:"Confirm geometry",exact:true}).check();
     await page.getByRole("checkbox",{name:"Confirm baseline",exact:true}).check();
-    await action(page,"Add demo meter").click();
+    await action(page,"Add meter").click();
     await page.getByRole("heading",{name,exact:true}).waitFor();
     const meter=(await get("/api/v1/meters")).meters.find(m=>m.name===name);
     assert(meter);
