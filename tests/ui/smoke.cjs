@@ -1552,6 +1552,8 @@ test('manual update uses the guarded acquisition endpoint from the actual overvi
 test('manual update has a readable beside-readout layout with wider translated fonts and stacks without clipping on narrow screens',async()=>{
   for(const [width,language] of [[1200,'de-DE'],[320,'de-DE'],[1200,'en-US']])await withPage(width,language,async({page,calls,manualCalls})=>{
     const action=page.locator('.reading-update'),readout=page.locator('.readout');await action.waitFor();
+    assert(await action.locator('.reading-reload-icon').isVisible());
+    if(width===1200){const lines=await action.evaluate(el=>{const text=[...el.childNodes].find(n=>n.nodeType===Node.TEXT_NODE);const range=document.createRange();range.selectNodeContents(text);return range.getClientRects().length;});assert.equal(lines,1,'desktop normal-font update label should use one line when there is room');}
     // Stress wider font metrics independent of the platform font fallback.
     await action.evaluate(el=>{el.style.fontSize='18px';});assert.equal(await action.evaluate(el=>getComputedStyle(el).fontSize),'18px');
     const {row,button,value,clipped}=await page.locator('.readout-actions').evaluate(el=>{
