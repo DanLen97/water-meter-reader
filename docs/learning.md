@@ -40,6 +40,23 @@ last-image candidate or an existing exact-pair optical hint; it is not a label
 or an acceptance claim. Context-supported and absent-last-center evidence do
 not become automatic suggestions. Every example begins pending with no label.
 
+On eight supported V2 rollers an additional editable `suggested_display` mask
+preserves the actual last retained frame's uniquely assigned visible majority
+classes (raw score strictly above 0.5 and center presence at least 0.75).
+Missing, tied, unknown, ambiguous, invalid-offset or unassigned positions are
+represented by a question mark; no digit is borrowed from another capture,
+a prior reading or a fused/assisted accepted reading. Weak visible classes
+remain unconfirmed. This mask is not a validated raw value or human label and
+cannot be used as a partial confirmation. Existing exact per-image
+`suggested_raw_m3` semantics are unchanged. Only the displayed exact capture
+is used; the mask is retained with the learning copy after ordinary diagnostic
+pruning. Schema v14 adds this nullable field; existing pending examples can
+derive it only at upgrade from exact same-meter/observation/capture sequence
+and digest plus matching calibration/acquisition identities and captured
+place geometry in still-retained last-frame metadata. No label is changed;
+without trustworthy metadata the mask stays null. Legacy derivation is also
+skipped entirely if more than 500 candidate retained pairs are present.
+
 ## Review and export
 
 Explicit human confirmation/correction labels the **raw display value**, not the
@@ -49,6 +66,14 @@ Marking uncertain clears the label. Settings and each example have independent
 revision/CAS checks. Example deletion requires confirmation and revision;
 bulk deletion, if used, is exact selected confirmed IDs and revisions atomically,
 not an implicit "delete everything exported" command.
+
+For review, a transient compact JPEG preview crops the padded digit/dial union
+using the captured calibration snapshot on the original's EXIF-upright and
+configured rotated canvas (at most 1200x720, 1 MiB). This is a geometry-only
+preview, not verified registration. If capture/reference dimensions differ or
+preview generation fails, the original is still available. The response carries
+its own JPEG digest and the original source SHA-256; original bytes, label
+resolution and ZIP are unchanged. No model is run on preview requests.
 
 The scoped read-only ZIP contains only confirmed examples, intact original JPEGs
 and versioned manifest JSONL with their exact hashes, confirmed labels and
@@ -70,6 +95,7 @@ Training, dataset split and model publication are intentionally separate work.
 - DELETE /api/v1/meters/{id}/learning/examples/{example_id} — expected_revision and confirm_delete true
 - POST /api/v1/meters/{id}/learning/delete-confirmed — confirm_delete true and exact list examples [{id,expected_revision}]
 - GET /api/v1/meters/{id}/learning/examples/{example_id}/image — same-meter original JPEG
+- GET /api/v1/meters/{id}/learning/examples/{example_id}/preview — captured geometry crop, or 404 for original fallback
 - GET /api/v1/meters/{id}/learning/export — confirmed originals and manifest ZIP
 
 Existing local/HA ingress access, Host and mutation protections apply; all responses

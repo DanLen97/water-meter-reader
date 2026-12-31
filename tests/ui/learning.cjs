@@ -6,6 +6,7 @@ const path=require('node:path');
 const {createHash}=require('node:crypto');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
 const {sheet:jpeg}=require('../attempt-evidence-fixture.cjs');
+const cropped=require('../learning-preview-fixture.cjs');const croppedDigest=createHash('sha256').update(cropped).digest('hex');
 const web=path.resolve(__dirname,'../../web');
 const meter='11111111-1111-4111-8111-111111111111',other='22222222-2222-4222-8222-222222222222';
 const ids=['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','cccccccc-cccc-4ccc-8ccc-cccccccccccc','dddddddd-dddd-4ddd-8ddd-dddddddddddd'];
@@ -27,11 +28,12 @@ function zipFile(content){
   const end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);end.writeUInt32LE(central.length+name.length,12);end.writeUInt32LE(local.length+name.length+data.length,16);
   return Buffer.concat([local,name,data,central,name,end]);
 }
-async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false},run){
+async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false,previewMode='missing',previewDelay=0,maskDemo=false,noWebCrypto=false},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-learning':'';
   const original=exif?exifRotated(jpeg):jpeg,originalDigest=createHash('sha256').update(original).digest('hex');
   const widthMeta=exif||swappedMetadata?96:640,heightMeta=exif||swappedMetadata?640:96;
-  const states=new Map([[meter,{revision:0,enabled:false,examples:seeded?initialRows().map(e=>({...e,sha256:originalDigest,width:widthMeta,height:heightMeta})):[]}],[other,{revision:0,enabled:false,examples:[]}]]);
+  const rows=initialRows();if(maskDemo){Object.assign(rows[0],{suggested_raw_m3:null,suggested_display:'00123.4?5'});Object.assign(rows[1],{suggested_raw_m3:'12.3',suggested_display:'00123.4?5'});Object.assign(rows[2],{suggested_raw_m3:'20.123',suggested_display:'00123.4?5'});}
+  const states=new Map([[meter,{revision:0,enabled:false,examples:seeded?rows.map(e=>({...e,sha256:originalDigest,width:widthMeta,height:heightMeta})):[]}],[other,{revision:0,enabled:false,examples:[]}]]);
   const requests=[],mutations=[],errors=[],escaped=[],external=[];
   let badImage=wrongImage,invalidList=false,zipExports=0;
   const snapshot=(id,include)=>{const s=states.get(id);const total=[...states.values()].reduce((sum,x)=>sum+x.examples.length*jpeg.length,0);return {meter_id:id,enabled:s.enabled,revision:s.revision,pending_count:s.examples.filter(e=>e.status==='pending').length,usage:{meter_count:s.examples.length,max_meter_count:200,total_image_bytes:total,max_total_image_bytes:67108864,full},...(include?{examples:s.examples}: {})};};
@@ -52,6 +54,12 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
         if(tail==='/learning/status')return reply(200,snapshot(id,false));
         if(tail==='/learning')return reply(200,invalidList?{...snapshot(id,true),meter_id:other}:snapshot(id,true));
         if(tail==='/learning/export'){zipExports++;const bytes=zipFile(JSON.stringify({examples:s.examples.filter(e=>e.status==='confirmed').map(({id,revision})=>({id,revision}))}));res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="water-meter-learning.zip"'});return res.end(bytes);}
+        const preview=/^\/learning\/examples\/([^/]+)\/preview$/.exec(tail);
+        if(preview&&s.examples.some(e=>e.id===preview[1])&&previewMode!=='missing'){
+          if(previewDelay)await new Promise(resolve=>setTimeout(resolve,previewDelay));
+          const bytes=previewMode==='oversize'?Buffer.alloc(1048577):cropped;
+          res.writeHead(200,{'Content-Type':'image/jpeg',ETag:'"'+(previewMode==='wrongHash'?'f'.repeat(64):croppedDigest)+'"','X-WMR-Source-SHA256':previewMode==='wrongSource'?'a'.repeat(64):originalDigest,'X-WMR-Image-Width':previewMode==='wrongDimensions'?'321':'320','X-WMR-Image-Height':'80','Content-Length':bytes.length});return res.end(bytes);
+        }
         const image=/^\/learning\/examples\/([^/]+)\/image$/.exec(tail);
         if(image&&s.examples.some(e=>e.id===image[1])){res.writeHead(200,{'Content-Type':'image/jpeg',ETag:'"'+(badImage?'f'.repeat(64):originalDigest)+'"','X-WMR-Image-Width':String(widthMeta),'X-WMR-Image-Height':String(heightMeta),'Content-Length':original.length});return res.end(original);}
         return reply(404,{});
@@ -80,6 +88,7 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
     page.on('pageerror',error=>errors.push(String(error)));const origin='http://127.0.0.1:'+server.address().port;
     await page.route('**/*',route=>{const target=route.request().url();if(target.startsWith(origin+'/')||target.startsWith('data:')||target.startsWith('blob:'+origin+'/'))return route.continue();
       if(!(process.platform==='win32'&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==='1'&&new URL(target).hostname==='me.kis.v2.scr.kaspersky-labs.com'))external.push(target);return route.abort();});
+    if(noWebCrypto)await page.addInitScript(()=>Object.defineProperty(globalThis.crypto,'subtle',{value:undefined}));
     if(clock)await page.clock.install({time:new Date('2040-01-02T03:04:05Z')});
     await page.goto(origin+prefix+'/'+deep);
     await run({page,states,requests,mutations,exports:()=>zipExports,setInvalidList:v=>{invalidList=v;},setBadImage:v=>{badImage=v;}});
@@ -120,7 +129,7 @@ test('label actual original image, correct previous label, uncertainty, filters,
     await input.fill('12.346');await page.getByRole('button',{name:'Save label'}).click();await page.waitForFunction(()=>document.querySelector('.learning-example-list').textContent.includes('12.346'));
     assert.equal(states.get(meter).examples[0].label_m3,'12.346');
     const before=mutations.length,count=states.get(meter).examples.length;
-    const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download confirmed ZIP'}).click();assert.equal((await download).suggestedFilename(),'water-meter-learning.zip');
+    const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download confirmed images (ZIP)'}).click();assert.equal((await download).suggestedFilename(),'water-meter-learning.zip');
     await page.getByText('ZIP download started. All learning images remain stored.',{exact:true}).waitFor();assert.equal(exports(),1);assert.equal(mutations.length,before);assert.equal(states.get(meter).examples.length,count);
     await page.getByLabel('Filter learning images').selectOption('uncertain');await page.locator('.learning-example-row').first().click();await page.getByRole('button',{name:'Delete image',exact:true}).click();
     await page.getByRole('dialog').getByRole('button',{name:'Cancel'}).click();assert.equal(mutations.length,before);
@@ -178,12 +187,71 @@ test('EXIF-rotated rectangular JPEG matches authenticated upright dimensions; fa
     await page.locator('.learning-example-row').first().click();
     const confirm=page.getByRole('button',{name:'Confirm value'});
     if(rotated){
-      await page.waitForFunction(()=>!document.querySelector('.learning-label-actions .primary').disabled);
+      await page.waitForFunction(()=>!document.querySelector('.learning-value-entry .primary').disabled);
       assert.deepEqual(await page.locator('.learning-image img').evaluate(img=>[img.naturalWidth,img.naturalHeight]),[96,640]);
       assert.equal(await confirm.isDisabled(),false);
     }else{
       await page.getByText('Original image unavailable.',{exact:true}).waitFor();assert(await confirm.isDisabled());assert.equal(await page.locator('.learning-image img').count(),0);
     }
     assert.equal(mutations.length,0);
+  });
+});
+
+test('verified crop is default in DE/mobile and EN/desktop, original toggle and partial draft remain explicit',async()=>{
+  for(const [language,width,ingress,noWebCrypto] of [['en',1200,false,false],['de',320,true,true]])await withPage({language,width,ingress,seeded:true,maskDemo:true,previewMode:'good',noWebCrypto,clock:true,deep:'#/meter/'+meter+'/learning'},async({page,states,requests,mutations})=>{
+    const de=language==='de',partial=de?'00123,4?5':'00123.4?5',input=page.getByLabel(de?'Abgelesener Rohstand (m³)':'Observed raw display (m³)');
+    const confirm=page.getByRole('button',{name:de?'Wert bestätigen':'Confirm value',exact:true});
+    const preview=page.getByRole('button',{name:de?'Ausschnitt':'Preview',exact:true}),original=page.getByRole('button',{name:'Original',exact:true});
+    const zip=page.getByRole('button',{name:de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)',exact:true});
+    await page.locator('.learning-example-row').first().click();await page.getByRole('img',{name:de?'Ausschnitt des gespeicherten Zählerbilds':'Cropped retained meter image'}).waitFor();
+    assert.equal(await preview.getAttribute('aria-pressed'),'true');assert.equal(await original.getAttribute('aria-pressed'),'false');
+    assert.equal(requests.filter(r=>r.route.endsWith('/image')).length,0);
+    assert.deepEqual(await page.locator('.learning-image img').evaluate(img=>[img.naturalWidth,img.naturalHeight]),[320,80]);
+    assert.equal(await input.inputValue(),partial);assert(await confirm.isDisabled());
+    assert(await page.getByText(de?'Unbekannte Ziffern (?) am Bild ablesen und ersetzen. Alle Stellen beibehalten, auch Nullen.':'Read and replace unknown digits (?) from the image. Keep every position, including zeros.',{exact:true}).isVisible());
+    assert.match(await zip.getAttribute('class'),/primary/);
+    assert.equal(await zip.textContent(),de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)');
+    await input.fill(de?'00123,45':'00123.45');assert(await confirm.isDisabled(),'removing the unknown position may not imply a trailing zero');
+    assert(await page.locator('.learning-unknown').isVisible());assert.equal(mutations.length,0);
+    const geometry=await page.evaluate(()=>{const input=document.querySelector('#learning-label-value').getBoundingClientRect(),button=document.querySelector('.learning-value-entry .primary').getBoundingClientRect(),image=document.querySelector('.learning-image').getBoundingClientRect();return {inputBottom:input.bottom,buttonBottom:button.bottom,imageTop:image.top};});
+    assert(geometry.inputBottom<=geometry.imageTop&&geometry.buttonBottom<=geometry.imageTop&&geometry.imageTop-geometry.inputBottom<220,'label and action must sit immediately above preview');
+    await input.fill(de?'00123,4?6':'00123.4?6');await original.click();await page.getByRole('img',{name:de?'Gespeichertes Originalbild des Zählers':'Retained original meter image'}).waitFor();
+    assert.equal(await original.getAttribute('aria-pressed'),'true');assert.equal(await input.inputValue(),de?'00123,4?6':'00123.4?6');assert(await confirm.isDisabled());
+    await preview.click();await page.getByRole('img',{name:de?'Ausschnitt des gespeicherten Zählerbilds':'Cropped retained meter image'}).waitFor();
+    assert.equal(await page.locator('.learning-image img').count(),1);
+    states.get(meter).examples.push({...example(0),id:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'});
+    await page.clock.runFor(10000);await page.waitForFunction(()=>document.querySelector('.learning-badge').textContent==='3');
+    assert.equal(await input.inputValue(),de?'00123,4?6':'00123.4?6');
+    await input.fill(de?'00123,486':'00123.486');assert.equal(await confirm.isDisabled(),false);
+    await confirm.click();await page.waitForFunction(()=>document.querySelector('.learning-badge').textContent==='2');
+    assert.deepEqual(mutations[0].body,{expected_revision:0,status:'confirmed',label_m3:'123.486'});
+    await page.locator('.learning-example-row').first().click();assert.equal(await input.inputValue(),de?'12,3':'12.3','exact raw suggestion takes priority over display mask');
+    await page.waitForFunction(()=>!document.querySelector('.learning-value-entry .primary').disabled);
+    await page.getByLabel(de?'Lernbilder filtern':'Filter learning images').selectOption('confirmed');
+    await page.locator('.learning-example-row').first().click();assert.equal(await input.inputValue(),de?'123,486':'123.486','human label takes priority');
+    await page.waitForFunction(()=>!document.querySelector('.learning-value-entry .primary').disabled);
+    await input.fill(de?'123,48':'123.48');assert.equal(await page.getByRole('button',{name:de?'Beschriftung speichern':'Save label',exact:true}).isDisabled(),false,'existing human label editing is not constrained by old partial mask');
+  });
+});
+test('bad preview linkage, digest, dimension or byte cap falls back to original without labeling',async()=>{
+  for(const previewMode of ['wrongSource','wrongHash','wrongDimensions','oversize','missing'])await withPage({seeded:true,previewMode,noWebCrypto:previewMode==='wrongHash',deep:'#/meter/'+meter+'/learning'},async({page,requests,mutations})=>{
+    await page.locator('.learning-example-row').first().click();
+    await page.getByRole('img',{name:'Retained original meter image'}).waitFor();
+    assert(await page.getByText('Preview unavailable. Showing original.',{exact:true}).isVisible());
+    assert.equal(await page.getByRole('button',{name:'Original',exact:true}).getAttribute('aria-pressed'),'true');
+    assert.equal(await page.getByRole('button',{name:'Confirm value'}).isDisabled(),false);
+    assert.equal(await page.getByRole('img',{name:'Cropped retained meter image'}).count(),0);
+    assert.equal(requests.filter(r=>r.route.endsWith('/preview')).length,1);assert.equal(requests.filter(r=>r.route.endsWith('/image')).length,1);
+    assert.equal(mutations.length,0);
+  });
+});
+test('late preview cannot replace explicitly selected original or enable a different image',async()=>{
+  await withPage({seeded:true,previewMode:'good',previewDelay:600,deep:'#/meter/'+meter+'/learning'},async({page,mutations})=>{
+    await page.locator('.learning-example-row').first().click();await page.getByRole('button',{name:'Original',exact:true}).click();
+    await page.getByRole('img',{name:'Retained original meter image'}).waitFor();
+    await page.waitForTimeout(700);
+    assert.equal(await page.getByRole('img',{name:'Cropped retained meter image'}).count(),0);
+    assert.equal(await page.getByRole('button',{name:'Original',exact:true}).getAttribute('aria-pressed'),'true');
+    assert.equal(await page.getByRole('button',{name:'Confirm value'}).isDisabled(),false);assert.equal(mutations.length,0);
   });
 });

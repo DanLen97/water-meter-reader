@@ -55,6 +55,104 @@ class LearningStoreTests(unittest.TestCase):
         self.assertNotEqual(token,next_token)
         self.assertFalse(self.append(first,token))
 
+    def test_scoped_preview_uses_captured_geometry_and_preserves_original(self):
+        token=self.learning.configure(METER,0,True)["revision"]
+        self.assertTrue(self.append(self.record(),token))
+        example=self.learning.snapshot(METER)["examples"][0];eid=example["id"]
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            base=self.path+"/examples/"+eid
+            preview=client.get(base+"/preview")
+            self.assertEqual(preview.status_code,200)
+            self.assertEqual(preview.headers["cache-control"],"no-store")
+            self.assertEqual(preview.headers["x-wmr-source-sha256"],JPEG.digest)
+            image=verify_jpeg(preview.content);self.assertEqual(preview.headers["etag"],f'"{image.digest}"')
+            self.assertEqual(int(preview.headers["x-wmr-image-width"]),image.width)
+            self.assertEqual(int(preview.headers["x-wmr-image-height"]),image.height)
+            self.assertTrue(image.width<JPEG.width or image.height<JPEG.height)
+            self.assertEqual(client.get(base+"/image").content,JPEG.data)
+            # Later calibration revision (or rename) does not reconstruct the
+            # old preview against new mutable settings.
+            cfg=self.store.get_configuration(METER)
+            self.store.patch_configuration(METER,cfg["revision"],"reference",{"orientation":{"quarter_turns":1,"fine_millidegrees":0}})
+            self.assertEqual(client.get(base+"/preview").content,preview.content)
+            other=client.get("/api/v1/meters").json()["meters"][0]["id"]
+            self.assertEqual(client.get(base.replace(METER,other)+"/preview").status_code,404)
+
+    def test_preview_ha_ingress_protected_scope_and_source_header(self):
+        from reader.security import HA_SUPERVISOR_IP
+        from test_haos_ingress import HEADERS
+        token=self.learning.configure(METER,0,True)["revision"]
+        self.assertTrue(self.append(self.record(),token))
+        example=self.learning.snapshot(METER)["examples"][0]
+        path=self.path+"/examples/"+example["id"]+"/preview"
+        with patch.dict("os.environ",{"WMR_DEPLOYMENT":"haos"},clear=False):
+            app=create_app(self.store.path,start_scheduler=False)
+        with TestClient(app,base_url="http://localhost",client=(HA_SUPERVISOR_IP,12345)) as c:
+            response=c.get(path,headers=HEADERS)
+            self.assertEqual(response.status_code,200)
+            self.assertEqual(response.headers["x-wmr-source-sha256"],JPEG.digest)
+            self.assertEqual(response.headers["cache-control"],"no-store")
+            self.assertEqual(c.get(path,headers={**HEADERS,"sec-fetch-site":"cross-site"}).status_code,403)
+        with TestClient(app,base_url="http://localhost",client=("192.168.10.5",12345)) as c:
+            self.assertEqual(c.get(path,headers=HEADERS).status_code,403)
+
+    def test_preview_shape_mismatch_falls_back_to_exact_original(self):
+        from test_calibration_api import reference
+        other=verify_jpeg(reference(240,181))
+        token=self.learning.configure(METER,0,True)["revision"]
+        self.assertTrue(self.append(self.record(jpeg=other),token,jpeg=other))
+        example=self.learning.snapshot(METER)["examples"][0]
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            base=self.path+"/examples/"+example["id"]
+            self.assertEqual(client.get(base+"/preview").status_code,404)
+            raw=client.get(base+"/image");self.assertEqual(raw.status_code,200)
+            self.assertEqual(raw.content,other.data)
+
+    def test_preview_exif_then_exact_rotation_union_bounds_and_shape_fallback(self):
+        import io
+        from PIL import Image,ImageDraw
+        from reader.learning_store import geometry_snapshot,parse_geometry,render_learning_preview
+        from reader.vision import oriented_image
+        raw=Image.new("RGB",(1600,1200),(220,30,30))
+        draw=ImageDraw.Draw(raw);draw.rectangle((0,600,1599,1199),fill=(20,180,60))
+        draw.rectangle((750,550,850,650),fill=(30,30,220))
+        exif=raw.getexif();exif[274]=6
+        out=io.BytesIO();raw.save(out,"JPEG",quality=95,exif=exif)
+        original=verify_jpeg(out.getvalue());self.assertEqual((original.width,original.height),(1200,1600))
+        orientation={"quarter_turns":1,"fine_millidegrees":-13000}
+        config={"reference":{"digest":original.digest,"width":1200,"height":1600},
+                "orientation":orientation,"calibration_status":"confirmed","geometry_revision":1,
+                "confirmed_geometry_revision":1,"resolution_ml":"100000",
+                "digits":[{"id":"d","exponent":0,"rect":{"x":200000,"y":400000,"width":280000,"height":200000}}],
+                "dials":[{"id":"a","exponent":-1,"rect":{"x":520000,"y":400000,"width":280000,"height":200000},
+                           "center":{"x":660000,"y":500000},"zero":{"x":660000,"y":420000},"direction":"cw"}]}
+        document=parse_geometry(geometry_snapshot(config))
+        preview=render_learning_preview(original,document);self.assertIsNotNone(preview)
+        self.assertLessEqual(preview.width,1200);self.assertLessEqual(preview.height,720)
+        self.assertLessEqual(len(preview.data),1024*1024)
+        self.assertNotEqual(preview.digest,original.digest)
+        self.assertEqual(verify_jpeg(original.data),original)
+        # Compare actual crop center to canonical full captured orientation;
+        # EXIF and affine rotation place the blue center in both.
+        upright=oriented_image(original,orientation)
+        with Image.open(io.BytesIO(preview.data)) as decoded:
+            target=decoded.getpixel((decoded.width//2,decoded.height//2))
+            expected=upright.getpixel((upright.width//2,upright.height//2))
+            self.assertLess(sum(abs(a-b) for a,b in zip(target,expected)),75)
+        self.assertIsNone(render_learning_preview(JPEG,document))
+
+    def test_malformed_all_unknown_mask_is_unavailable_not_zeros(self):
+        from reader.learning_store import _display_mask
+        token=self.learning.configure(METER,0,True)["revision"]
+        self.assertTrue(self.append(self.record(),token))
+        example=self.learning.snapshot(METER)["examples"][0]
+        with self.store.connect() as db:
+            db.execute("UPDATE learning_examples SET suggested_display=? WHERE id=?",("?????.???",example["id"]))
+        self.assertIsNone(self.learning.snapshot(METER)["examples"][0]["suggested_display"])
+        # Positional scaling could add zeros outside the captured places,
+        # but with no actually recognized digit it must produce no mask.
+        self.assertIsNone(_display_mask(tuple((str(i),12-i) for i in range(8)),[None]*8))
+
     def test_caps_and_stale_geometry_do_not_change_mandatory_history(self):
         token=self.learning.configure(METER,0,True)["revision"]
         record=self.record(reject=True)
@@ -76,7 +174,7 @@ class LearningStoreTests(unittest.TestCase):
         self.assertEqual(self.fixture.readings.overview(METER),old)
         self.assertFalse(self.learning.snapshot(METER)["enabled"])
         self.assertEqual(self.learning.snapshot(METER)["examples"],[])
-        with self.store.connect() as db:self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],13)
+        with self.store.connect() as db:self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],14)
 
     def test_bulk_cleanup_exact_confirmed_snapshot_and_setting_cas(self):
         token=self.learning.configure(METER,0,True)["revision"]

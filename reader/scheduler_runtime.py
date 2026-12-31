@@ -780,7 +780,7 @@ class AcquisitionRuntime:
     def stop_learning(self):
         self._learning_stop.set()
 
-    def _schedule_learning(self,prepared,diagnostic,outcome,completed_at_ms):
+    def _schedule_learning(self,prepared,diagnostic,outcome,completed_at_ms,digit_pending=()):
         if (prepared.learning_token is None or self._learning_stop.is_set() or not outcome.frames):
             return
         observation=outcome.frames[-1].payload
@@ -789,6 +789,12 @@ class AcquisitionRuntime:
         if (not isinstance(observation,_Observation) or observation.image!=diagnostic.original
                 or not _LEARNING_RESERVE.acquire(blocking=False)):
             return
+        # Do not keep another large aligned frame for the learning worker.
+        # Only the last exact V2 pending observation's bounded raw metadata.
+        pending=digit_pending[-1] if digit_pending else None
+        if type(pending) is PendingDigitEvidence and pending.sequence==observation.sequence and pending.capture_digest==observation.image.digest:
+            pending=replace(pending,aligned_image=None)
+        else:pending=None
         self._learning_idle.clear()
         deadline=time.monotonic()+_LEARNING_BUDGET_SECONDS
         def current():return not self._learning_stop.is_set() and time.monotonic()<deadline
@@ -798,7 +804,7 @@ class AcquisitionRuntime:
                     self.learning.collect(prepared.fence,prepared.config,prepared.learning_token,observation.image,
                         sequence=observation.sequence,captured_at_ms=observation.sample.utc_ms,
                         clock_verified=observation.sample.verified,completed_at_ms=completed_at_ms,
-                        deadline=deadline,allowed=current)
+                        deadline=deadline,allowed=current,pending=pending)
             except Exception:
                 pass
             finally:
@@ -858,5 +864,5 @@ class AcquisitionRuntime:
         if recorded is True and diagnostic is not None:
             if digit_pending:
                 self._schedule_digit_evidence(prepared,diagnostic,digit_pending,accepted_digests,completed.utc_ms)
-            self._schedule_learning(prepared,diagnostic,outcome,completed.utc_ms)
+            self._schedule_learning(prepared,diagnostic,outcome,completed.utc_ms,digit_pending)
         return recorded

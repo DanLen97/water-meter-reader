@@ -1,6 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {canonicalLearningValue,parseLearningExample,parseLearningStatus} from '../web/learning.mjs';
+import {createHash} from 'node:crypto';
+import {canonicalLearningValue,parseLearningExample,parseLearningStatus,previewSha256Fallback,partialMaskComplete} from '../web/learning.mjs';
 const meter='11111111-1111-4111-8111-111111111111',id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const example={id,status:'pending',revision:0,attempt_status:'rejected',attempt_reason:'unresolved_region',attempt_completed_at_ms:1798636800000,sha256:'a'.repeat(64),width:640,height:96,suggested_raw_m3:'12.3',label_m3:null,resolution_m3:'0.001'};
 const snapshot={meter_id:meter,enabled:false,revision:0,pending_count:1,usage:{meter_count:1,max_meter_count:200,total_image_bytes:12000,max_total_image_bytes:67108864,full:false},examples:[example]};
@@ -27,4 +28,37 @@ test('exact meter and example metadata, null suggestion, label status and bounde
     {...snapshot,examples:Array(201).fill(example)}
   ])assert.throws(()=>parseLearningStatus(invalid,meter,{examples:true}));
   assert.equal(parseLearningStatus({...snapshot,usage:{...snapshot.usage,max_meter_count:1,full:true}},meter,{examples:true}).usage.full,true);
+});
+
+test('optical suggested display accepts only bounded positional digits and question marks, never canonicalizes unknowns',()=>{
+  const partial={...example,suggested_raw_m3:null,suggested_display:'00123.4?5'};
+  assert.deepEqual(parseLearningExample(partial),partial);
+  assert.equal(parseLearningExample({...partial,suggested_display:'00123.485'}).suggested_raw_m3,null);
+  assert.equal(parseLearningExample({...partial,suggested_display:null}).suggested_display,null);
+  assert.equal(parseLearningExample(example).suggested_display,undefined);
+  assert.equal(canonicalLearningValue(partial.suggested_display,partial.resolution_m3),null);
+  for(const display of ['????????','12,3',' 12.3','12.3 ','1e3','1.2.3','-1.2','1.'.concat('0'.repeat(7)),'0'.repeat(14),'abc','<img>',{},123])assert.throws(()=>parseLearningExample({...partial,suggested_display:display}));
+});
+test('bounded preview SHA-256 fallback matches known vectors and platform across padding and multi-block boundaries',()=>{
+  const utf8=new TextEncoder();
+  assert.equal(previewSha256Fallback(utf8.encode('')),'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855');
+  assert.equal(previewSha256Fallback(utf8.encode('abc')),'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad');
+  const million=new Uint8Array(1000000).fill(97);
+  assert.equal(previewSha256Fallback(million),'cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0');
+  for(const size of [1,55,56,57,63,64,65,119,120,127,128,129,1024,1048576]){
+    const bytes=Uint8Array.from({length:size+2},(_,i)=>(i*31+size)&255).subarray(1,size+1);
+    assert.equal(previewSha256Fallback(bytes),createHash('sha256').update(bytes).digest('hex'),String(size));
+  }
+  assert.throws(()=>previewSha256Fallback(new Uint8Array(1048577)));
+});
+
+test('partial mask requires explicit position count, including trailing and unknown leading zeros',()=>{
+  for(const [input,mask,valid] of [
+    ['00288.85','00288.85?',false],['288.850','00288.85?',true],['00288,857','00288.85?',true],
+    ['28.857','00288.85?',false],['00288.8570','00288.85?',false],['00288.85?','00288.85?',false],
+    ['88.123','00?88.123',false],['088.123','00?88.123',true],['988.123','00?88.123',true],
+    ['123.4','?123.4',false],['0123.4','?123.4',true],['9123,4','?123.4',true],
+    ['0','000?',true],['1.0','000?',false],['0.1','000.1?',false],['0.10','000.1?',true],
+    ['123.456','123.456',false],['1','?',false]
+  ])assert.equal(partialMaskComplete(input,mask),valid,input+' / '+mask);
 });

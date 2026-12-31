@@ -4,7 +4,7 @@ import {reasonText,timestampText} from './reading-history.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HASH=/^[a-f0-9]{64}$/;
-const MAX_ROWS=200,MAX_BYTES=64*1024*1024,MAX_JPEG=5*1024*1024,MAX_JSON=512*1024,MAX_ZIP=70*1024*1024;
+const MAX_ROWS=200,MAX_BYTES=64*1024*1024,MAX_JPEG=5*1024*1024,MAX_PREVIEW=1024*1024,MAX_JSON=512*1024,MAX_ZIP=70*1024*1024;
 const MAX_ML=9223372036854775807n;
 const POLL=10000;
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
@@ -22,6 +22,16 @@ export function canonicalLearningValue(value,resolution){
   const normalized=String(BigInt(whole))+(fraction.replace(/0+$/,'')?'.'+fraction.replace(/0+$/,''):'');
   const n=ml(normalized),r=ml(resolution);return n!==null&&r!==null&&r>0n&&n%r===0n?normalized:null;
 }
+const displayMask=v=>typeof v==='string'&&/^[0-9?]{1,13}(?:\.[0-9?]{1,6})?$/.test(v)&&/[0-9]/.test(v);
+/* Completing a partial positional display must not silently turn an omitted
+   fractional digit into zero or discard an unknown leading roller. Known
+   leading zeros may be omitted, but every unknown position is explicit. */
+export function partialMaskComplete(value,mask){
+  if(!displayMask(mask)||!mask.includes('?')||typeof value!=='string'||! /^\d{1,13}(?:[.,]\d{1,6})?$/.test(value.trim()))return false;
+  const [whole,fraction='']=value.trim().replace(',','.').split('.'),[maskWhole,maskFraction='']=mask.split('.');
+  const minimumWhole=Math.max(1,maskWhole.replace(/^0+/,'').length);
+  return whole.length>=minimumWhole&&fraction.length===maskFraction.length;
+}
 export function parseLearningExample(v){
   if(!object(v)||!id(v.id)||!statuses.includes(v.status)||!integer(v.revision)||!attempts.includes(v.attempt_status)||
      !isCode(v.attempt_reason)||!integer(v.attempt_completed_at_ms,253402300799999)||typeof v.sha256!=='string'||!HASH.test(v.sha256)||
@@ -29,9 +39,10 @@ export function parseLearningExample(v){
      ml(v.resolution_m3)===null||ml(v.resolution_m3)===0n||
      !(v.suggested_raw_m3===null||canonicalLearningValue(v.suggested_raw_m3,v.resolution_m3)===v.suggested_raw_m3)||
      !(v.label_m3===null||canonicalLearningValue(v.label_m3,v.resolution_m3)===v.label_m3)||
-     (v.status==='confirmed')!==(v.label_m3!==null))invalid();
+     (v.status==='confirmed')!==(v.label_m3!==null)||
+     (Object.hasOwn(v,'suggested_display')&&v.suggested_display!==null&&!displayMask(v.suggested_display)))invalid();
   const {id:exampleId,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,sha256,width,height,suggested_raw_m3,label_m3,resolution_m3}=v;
-  return {id:exampleId,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,sha256,width,height,suggested_raw_m3,label_m3,resolution_m3};
+  return {id:exampleId,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,sha256,width,height,suggested_raw_m3,label_m3,resolution_m3,...(Object.hasOwn(v,'suggested_display')?{suggested_display:v.suggested_display}:{})};
 }
 export function parseLearningStatus(v,meterId,{examples=false}={}){
   if(!id(meterId)||!object(v)||v.meter_id!==meterId||typeof v.enabled!=='boolean'||!integer(v.revision)||!integer(v.pending_count,MAX_ROWS)||!object(v.usage))invalid();
@@ -53,7 +64,7 @@ function localUrl(path,resourceUrl){
   const actual=new URL(resourceUrl(path),location.href);
   if(actual.href!==expected.href||actual.origin!==location.origin||actual.search||actual.hash)invalid();return actual.href;
 }
-async function bounded(path,{resourceUrl,method='GET',data,signal,type='application/json',limit=MAX_JSON,timeout=10000,expectedImage=null}){
+async function bounded(path,{resourceUrl,method='GET',data,signal,type='application/json',limit=MAX_JSON,timeout=10000,expectedImage=null,previewSource=null}){
   const controller=new AbortController(),cancel=()=>controller.abort();
   if(signal?.aborted)cancel();else signal?.addEventListener('abort',cancel,{once:true});
   const timer=setTimeout(cancel,timeout);
@@ -65,6 +76,13 @@ async function bounded(path,{resourceUrl,method='GET',data,signal,type='applicat
     if(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!==type){await response.body?.cancel().catch(()=>{});invalid();}
     if(expectedImage&&(response.headers.get('etag')!==String.fromCharCode(34)+expectedImage.sha256+String.fromCharCode(34)||
       response.headers.get('x-wmr-image-width')!==String(expectedImage.width)||response.headers.get('x-wmr-image-height')!==String(expectedImage.height))){await response.body?.cancel().catch(()=>{});invalid();}
+    let previewMetadata=null;
+    if(previewSource!==null){
+      const etag=/^"([a-f0-9]{64})"$/.exec(response.headers.get('etag')??''),widthText=response.headers.get('x-wmr-image-width')??'',heightText=response.headers.get('x-wmr-image-height')??'';
+      const width=Number(widthText),height=Number(heightText);
+      if(!etag||response.headers.get('x-wmr-source-sha256')!==previewSource||! /^[1-9][0-9]{0,3}$/.test(widthText)||! /^[1-9][0-9]{0,3}$/.test(heightText)||width>1200||height>720){await response.body?.cancel().catch(()=>{});invalid();}
+      previewMetadata={sha256:etag[1],width,height};
+    }
     const length=response.headers.get('content-length');
     if(length!==null&&(!/^\d+$/.test(length)||Number(length)>limit)){await response.body?.cancel().catch(()=>{});invalid();}
     if(!response.body)invalid();
@@ -73,7 +91,7 @@ async function bounded(path,{resourceUrl,method='GET',data,signal,type='applicat
     finally{reader.releaseLock();}
     const bytes=new Uint8Array(total);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.byteLength;}
     if(type==='application/json')return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
-    return bytes;
+    return previewMetadata?{bytes,metadata:previewMetadata}:bytes;
   }finally{clearTimeout(timer);signal?.removeEventListener('abort',cancel);}
 }
 const el=(tag,text,className)=>{const n=document.createElement(tag);if(text!==undefined)n.textContent=text;if(className)n.className=className;return n;};
@@ -125,6 +143,48 @@ async function originalImage(bytes,example){
     const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
     if([...digest].map(n=>n.toString(16).padStart(2,'0')).join('')!==example.sha256)invalid();
   }
+  return dataImage(bytes);
+}
+
+// Standard SHA-256 compression, bounded to the preview byte limit. WebCrypto
+// is not exposed on ordinary insecure LAN HTTP; the local fallback verifies
+// payload integrity against the response ETag, not transport authentication.
+const SHA256_K=new Uint32Array([0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+  0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+  0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+  0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+  0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+  0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+  0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+  0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2]);
+const rotr=(x,n)=>(x>>>n)|(x<<(32-n));
+const digestHex=bytes=>[...bytes].map(n=>n.toString(16).padStart(2,'0')).join('');
+export function previewSha256Fallback(bytes){
+  if(!(bytes instanceof Uint8Array)||bytes.length>MAX_PREVIEW)invalid();
+  const padded=new Uint8Array(Math.ceil((bytes.length+9)/64)*64);padded.set(bytes);padded[bytes.length]=128;
+  const view=new DataView(padded.buffer);view.setUint32(padded.length-4,bytes.length*8);
+  const h=new Uint32Array([0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19]),w=new Uint32Array(64);
+  for(let offset=0;offset<padded.length;offset+=64){
+    for(let i=0;i<16;i++)w[i]=view.getUint32(offset+i*4);
+    for(let i=16;i<64;i++){const a=w[i-15],b=w[i-2];w[i]=(w[i-16]+(rotr(a,7)^rotr(a,18)^(a>>>3))+w[i-7]+(rotr(b,17)^rotr(b,19)^(b>>>10)))>>>0;}
+    let [a,b,c,d,e,f,g,j]=h;
+    for(let i=0;i<64;i++){const t1=(j+(rotr(e,6)^rotr(e,11)^rotr(e,25))+((e&f)^((~e)&g))+SHA256_K[i]+w[i])>>>0;
+      const t2=((rotr(a,2)^rotr(a,13)^rotr(a,22))+((a&b)^(a&c)^(b&c)))>>>0;
+      j=g;g=f;f=e;e=(d+t1)>>>0;d=c;c=b;b=a;a=(t1+t2)>>>0;}
+    [a,b,c,d,e,f,g,j].forEach((value,i)=>h[i]=(h[i]+value)>>>0);
+  }
+  return [...h].map(n=>n.toString(16).padStart(8,'0')).join('');
+}
+async function previewImage({bytes,metadata}){
+  if(!(bytes instanceof Uint8Array)||bytes.length>MAX_PREVIEW)invalid();
+  const {width,height}=jpegHeaderDimensions(bytes);
+  if(width!==metadata.width||height!==metadata.height)invalid();
+  let hash;
+  try{if(globalThis.crypto?.subtle)hash=digestHex(new Uint8Array(await crypto.subtle.digest('SHA-256',bytes)));}catch{/* local fallback */}
+  if((hash??previewSha256Fallback(bytes))!==metadata.sha256)invalid();
+  return dataImage(bytes);
+}
+function dataImage(bytes){
   // Existing ingress CSP permits data images, not arbitrary remote or blob URLs.
   let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
   return 'data:image/jpeg;base64,'+btoa(binary);
@@ -182,12 +242,13 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   const controls=el('div',undefined,'learning-controls'),select=el('select');select.setAttribute('aria-label',t('Lernbilder filtern','Filter learning images'));
   const filters=Object.entries({pending:t('Offen','Pending'),confirmed:t('Bestätigt','Confirmed'),uncertain:t('Unsicher','Uncertain'),all:t('Alle','All')});
   for(const [key,label] of filters){const o=el('option',label);o.value=key;select.append(o);}select.value=filter;
-  const exportButton=btn(t('Bestätigte Bilder als ZIP','Download confirmed ZIP'),exportConfirmed);
+  const exportButton=btn(t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'),exportConfirmed,'primary');
+  exportButton.setAttribute('aria-label',t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'));
   const bulkButton=btn(t('Bestätigte Bilder löschen','Delete confirmed images'),()=>bulkDelete(),'danger-button');
   controls.append(select,exportButton);const list=el('div',undefined,'learning-example-list'),detail=el('div',undefined,'learning-editor'),examplesArea=el('div',undefined,'learning-examples-area');examplesArea.append(list,detail);
   const lower=el('div',undefined,'learning-storage-actions');lower.append(bulkButton);
   root.append(heading,el('p',t('Manuelle Bildbeschriftung · nur lokal gespeichert, kein Training auf diesem Server und keine Änderung von Messwerten.','Manual image labeling · stored locally only, no training on this server and no change to readings.'),'muted small'),info,cap,stateLine,actionStatus,controls,examplesArea,lower);
-  function closeEditor(){imageController?.abort();imageController=null;editor=null;selected=null;detail.replaceChildren();}
+  function closeEditor(){imageController?.abort();imageController=null;editor=null;selected=null;examplesArea.classList.remove('has-selection');detail.replaceChildren();}
   function showState(){
     refresh.disabled=loading||busy;
     if(!status){info.textContent='';controls.hidden=true;lower.hidden=true;cap.hidden=true;exportButton.disabled=true;bulkButton.disabled=true;select.disabled=true;return;}
@@ -207,7 +268,8 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
       const row=btn('',()=>{openExample(example);if(detail.childElementCount)detail.scrollIntoView({block:'nearest',behavior:'auto'});},'learning-example-row');row.setAttribute('aria-pressed',String(selected===example.id));row.disabled=busy;
       const label=el('span',statusLabel(language,example.status),'learning-example-state is-'+example.status);
       const time=el('time',timestampText(example.attempt_completed_at_ms,language));
-      const value=example.status==='confirmed'?formatVolume(language,example.label_m3):example.suggested_raw_m3===null?'—':t('Vorschlag: ','Suggestion: ')+formatVolume(language,example.suggested_raw_m3);
+      const suggestion=example.suggested_raw_m3??example.suggested_display??null;
+      const value=example.status==='confirmed'?formatVolume(language,example.label_m3):suggestion===null?'—':t('Vorschlag: ','Suggestion: ')+formatVolume(language,suggestion);
       row.append(label,time,el('span',value,'learning-example-value'));return row;
     });
     list.replaceChildren(...(rows.length?rows:[el('p',status.examples.length?t('Keine Bilder in diesem Filter.','No images in this filter.'):status.enabled?t('Noch keine Lernbilder gespeichert. Neue Bilder erscheinen nach einem Messversuch.','No learning images yet. New images appear after measurement attempts.'):t('Noch keine Lernbilder. Aktiviere die Lernphase in den Einstellungen, um neue Bilder zu sammeln.','No learning images yet. Enable Learning phase in Settings to collect new images.'),'muted small')]));
@@ -218,43 +280,73 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   }
   function setEditorBusy(){
     if(!editor)return;const lock=busy||blocked||editor.stale;
-    editor.input.disabled=lock;editor.confirm.disabled=lock||!editor.imageReady;editor.uncertain.disabled=lock;editor.remove.disabled=lock;
+    const incomplete=editor.input.value.includes('?')||(editor.partialMask!==null&&!partialMaskComplete(editor.input.value,editor.partialMask));
+    editor.input.disabled=lock;editor.confirm.disabled=lock||!editor.imageReady||incomplete;
+    editor.unknownWarning.hidden=!incomplete;editor.uncertain.disabled=lock;editor.remove.disabled=lock;editor.preview.disabled=busy;editor.original.disabled=busy;
   }
   function openExample(example){
     if(!active()||busy||!status?.examples.some(x=>x.id===example.id&&x.revision===example.revision))return;
     if(selected===example.id&&editor&&!editor.stale)return;
-    closeEditor();selected=example.id;paintList();
-    const title=el('h3',t('Originalbild prüfen','Review original image')),meta=el('p',statusLabel(language,example.status)+' · '+timestampText(example.attempt_completed_at_ms,language),'muted small');
+    closeEditor();selected=example.id;examplesArea.classList.add('has-selection');paintList();
+    const title=el('h3',t('Lernbild prüfen','Review learning image')),meta=el('p',statusLabel(language,example.status)+' · '+timestampText(example.attempt_completed_at_ms,language),'muted small');
     const reason=el('p',t('Messversuch: ','Measurement attempt: ')+reasonText(example.attempt_reason,language),'muted small');
-    const imageBox=el('div',undefined,'learning-image'),imageStatus=el('p',t('Originalbild wird geladen…','Loading original image…'),'muted small');
-    imageBox.append(imageStatus);
+    const imageBox=el('div',undefined,'learning-image'),imageNote=el('p',undefined,'learning-image-note muted small');imageNote.setAttribute('role','status');
     const zoom=btn(t('Vergrößern','Zoom in'),()=>{const enlarged=imageBox.classList.toggle('zoomed');zoom.textContent=enlarged?t('Einpassen','Fit image'):t('Vergrößern','Zoom in');zoom.setAttribute('aria-pressed',String(enlarged));},'quiet');zoom.disabled=true;zoom.setAttribute('aria-pressed','false');
-    const imageHead=el('div',undefined,'learning-image-head');imageHead.append(title,zoom);
+    const preview=btn(t('Ausschnitt','Preview'),()=>loadImage('preview')),original=btn(t('Original','Original'),()=>loadImage('original'));
+    const imageHead=el('div',undefined,'learning-image-head'),modes=el('div',undefined,'learning-image-modes');
+    modes.setAttribute('role','group');modes.setAttribute('aria-label',t('Bildansicht','Image view'));modes.append(preview,original);imageHead.append(modes,zoom);
     const form=el('div',undefined,'learning-label-form');
     if(example.suggested_raw_m3!==null)form.append(el('p',t('Optischer Vorschlag (nicht bestätigt): ','Optical suggestion (unconfirmed): ')+formatVolume(language,example.suggested_raw_m3),'muted small'));
+    else if(example.suggested_display!=null)form.append(el('p',t('Optische Anzeige (nicht bestätigt): ','Optical display (unconfirmed): ')+formatVolume(language,example.suggested_display),'muted small'));
     const label=el('label',t('Abgelesener Rohstand (m³)','Observed raw display (m³)'));label.htmlFor='learning-label-value';
     const input=el('input');input.id=label.htmlFor;input.type='text';input.inputMode='decimal';input.maxLength=21;input.autocomplete='off';
-    const initial=example.label_m3??(example.status==='pending'?example.suggested_raw_m3:null);
+    const initial=example.label_m3??example.suggested_raw_m3??example.suggested_display??null;
+    const partialMask=example.label_m3===null&&example.suggested_raw_m3===null&&example.suggested_display?.includes('?')?example.suggested_display:null;
     input.value=initial===null?'':language==='de'?initial.replace('.',','):initial;
     const resolution=el('p',t('Auflösung: ','Resolution: ')+formatVolume(language,example.resolution_m3),'muted small');
+    const unknownWarning=el('p',t('Unbekannte Ziffern (?) am Bild ablesen und ersetzen. Alle Stellen beibehalten, auch Nullen.','Read and replace unknown digits (?) from the image. Keep every position, including zeros.'),'learning-unknown small');unknownWarning.setAttribute('role','status');unknownWarning.hidden=true;
     const notice=el('p',undefined,'learning-action-status small');notice.setAttribute('role','status');
     const buttons=el('div',undefined,'learning-label-actions');
     const confirm=btn(example.status==='confirmed'?t('Beschriftung speichern','Save label'):t('Wert bestätigen','Confirm value'),()=>saveLabel('confirmed'),'primary');
-    const uncertain=btn(t('Als unsicher markieren','Mark uncertain'),()=>saveLabel('uncertain'));
+    const uncertain=btn(t('Als unsicher markieren','Mark uncertain'),()=>saveLabel('uncertain'),'quiet');
     const remove=btn(t('Bild löschen','Delete image'),()=>confirmAction(root,language,t('Lernbild löschen?','Delete learning image?'),t('Dieses Bild und seine Beschriftung werden endgültig gelöscht. Messwertverlauf und Einstellungen bleiben unverändert.','This image and label will be permanently deleted. Reading history and settings are unchanged.'),()=>deleteExample(example)),'danger-button');
-    buttons.append(confirm,uncertain,remove);form.append(label,input,resolution,notice,buttons);
-    detail.append(imageHead,meta,reason,imageBox,form);
-    editor={example,input,notice,confirm,uncertain,remove,stale:false,dirty:false,imageReady:false};
-    input.addEventListener('input',()=>{if(editor?.example.id===example.id){editor.dirty=true;resetEditorMessage();}});
-    setEditorBusy();
-    const imageSession=new AbortController();imageController=imageSession;
-    const live=()=>active()&&!imageSession.signal.aborted&&imageController===imageSession&&selected===example.id;
-    (async()=>{try{
-      const data=await bounded(examplePath(meterId,example.id)+'/image',{resourceUrl,signal:imageSession.signal,type:'image/jpeg',limit:MAX_JPEG,timeout:15000,expectedImage:example});
-      const src=await originalImage(data,example);if(!live())return;const image=el('img');image.alt=t('Gespeichertes Originalbild des Zählers','Retained original meter image');const rejectImage=()=>{if(live()){if(editor?.example.id===example.id){editor.imageReady=false;setEditorBusy();}imageBox.replaceChildren(el('p',t('Originalbild nicht verfügbar.','Original image unavailable.'),'muted'));zoom.disabled=true;}};
-      image.addEventListener('load',()=>{if(live()&&editor?.example.id===example.id){if(image.naturalWidth!==example.width||image.naturalHeight!==example.height){rejectImage();return;}editor.imageReady=true;setEditorBusy();}},{once:true});image.addEventListener('error',rejectImage,{once:true});
-      image.src=src;imageBox.replaceChildren(image);zoom.disabled=false;
-    }catch{if(live())imageBox.replaceChildren(el('p',t('Originalbild nicht verfügbar.','Original image unavailable.'),'muted'));}})();
+    const valueEntry=el('div',undefined,'learning-value-entry');valueEntry.append(input,confirm);
+    buttons.append(uncertain,remove);form.append(label,valueEntry,resolution,unknownWarning,notice,buttons);
+    detail.append(title,meta,reason,form,imageHead,imageNote,imageBox);
+    editor={example,input,notice,confirm,uncertain,remove,unknownWarning,partialMask,preview,original,stale:false,dirty:false,imageReady:false};
+    input.addEventListener('input',()=>{if(editor?.example.id===example.id){editor.dirty=true;resetEditorMessage();setEditorBusy();}});
+    async function loadImage(kind,fallback=false){
+      if(!active()||busy||editor?.example.id!==example.id)return;
+      imageController?.abort();const imageSession=new AbortController();imageController=imageSession;
+      const live=()=>active()&&!imageSession.signal.aborted&&imageController===imageSession&&selected===example.id&&editor?.example.id===example.id;
+      const isPreview=kind==='preview';editor.imageReady=false;setEditorBusy();
+      preview.setAttribute('aria-pressed',String(isPreview));original.setAttribute('aria-pressed',String(!isPreview));
+      imageBox.classList.remove('zoomed');zoom.textContent=t('Vergrößern','Zoom in');zoom.setAttribute('aria-pressed','false');zoom.disabled=true;
+      imageNote.textContent=fallback?t('Ausschnitt nicht verfügbar. Original wird geladen.','Preview unavailable. Loading original.'):'';
+      imageBox.replaceChildren(el('p',isPreview?t('Ausschnitt wird geladen…','Loading preview…'):t('Originalbild wird geladen…','Loading original image…'),'muted small'));
+      function rejectImage(){
+        if(!live())return;
+        if(isPreview){loadImage('original',true);return;}
+        editor.imageReady=false;setEditorBusy();zoom.disabled=true;
+        if(fallback)imageNote.textContent=t('Ausschnitt nicht verfügbar.','Preview unavailable.');
+        imageBox.replaceChildren(el('p',t('Originalbild nicht verfügbar.','Original image unavailable.'),'muted'));
+      }
+      try{
+        let src,metadata;
+        if(isPreview){const data=await bounded(examplePath(meterId,example.id)+'/preview',{resourceUrl,signal:imageSession.signal,type:'image/jpeg',limit:MAX_PREVIEW,timeout:15000,previewSource:example.sha256});
+          metadata=data.metadata;src=await previewImage(data);
+        }else{const data=await bounded(examplePath(meterId,example.id)+'/image',{resourceUrl,signal:imageSession.signal,type:'image/jpeg',limit:MAX_JPEG,timeout:15000,expectedImage:example});
+          metadata=example;src=await originalImage(data,example);}
+        if(!live())return;
+        const image=el('img');image.alt=isPreview?t('Ausschnitt des gespeicherten Zählerbilds','Cropped retained meter image'):t('Gespeichertes Originalbild des Zählers','Retained original meter image');
+        image.addEventListener('load',()=>{if(live()){
+          if(image.naturalWidth!==metadata.width||image.naturalHeight!==metadata.height){rejectImage();return;}
+          imageBox.replaceChildren(image);if(!image.isConnected)return;editor.imageReady=true;zoom.disabled=false;setEditorBusy();if(fallback)imageNote.textContent=t('Ausschnitt nicht verfügbar. Original wird angezeigt.','Preview unavailable. Showing original.');
+        }},{once:true});image.addEventListener('error',rejectImage,{once:true});
+        image.src=src;
+      }catch{rejectImage();}
+    }
+    setEditorBusy();loadImage('preview');
   }
   async function load(){
     if(!active()||loading||busy)return;const turn=mutationEpoch;loading=true;refresh.disabled=true;clearTimeout(timer);timer=null;
@@ -282,6 +374,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   }
   function saveLabel(kind){
     if(!editor||editor.stale||busy||blocked||(kind==='confirmed'&&!editor.imageReady))return;
+    if(kind==='confirmed'&&editor.partialMask!==null&&!partialMaskComplete(editor.input.value,editor.partialMask)){setEditorBusy();editor.input.focus();return;}
     const example=editor.example,label=kind==='confirmed'?canonicalLearningValue(editor.input.value,example.resolution_m3):null;
     if(kind==='confirmed'&&label===null){editor.notice.textContent=t('Gib einen exakten, nichtnegativen Rohstand passend zur Auflösung ein.','Enter an exact nonnegative raw display matching the resolution.');editor.notice.className='notice error';editor.input.focus();return;}
     mutate(async()=>{
