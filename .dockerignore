@@ -59,3 +59,4 @@
 !reader/learning_store.py
 !reader/learning_export.py
 !web/learning.mjs
+!reader/portable_config.py

@@ -1,6 +1,7 @@
 """Durable demo configuration, with integer millilitre storage."""
 from contextlib import contextmanager
 from pathlib import Path
+from uuid import uuid4
 import sqlite3
 import os
 import threading
@@ -9,6 +10,7 @@ import time
 from .volume import ML_PER_M3, parse_m3
 from .camera import invalid_source, source_origin
 from .images import VerifiedJpeg
+from .portable_config import PortableSetup
 from .calibration import (CalibrationError, validate_orientation, orientation_frame, validate_geometry,
                           geometry_anchors, project_anchored_geometry, validate_operation, require_compatible_baseline, validate_rollover_capacity)
 from .configuration import (default_state, encode_state, load_state, insert_state, save_state,
@@ -393,6 +395,68 @@ class Store:
             if meter is None:
                 return None
             return configuration_record(db, meter, load_state(db, meter_id), reference_meta(db, meter_id))
+
+    def portable_snapshot(self, meter_id):
+        # Reference, configuration and source metadata from one read snapshot;
+        # never select username/password values for an export.
+        with self.connect() as db:
+            db.execute("BEGIN")
+            meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
+            if meter is None:return None
+            state=load_state(db,meter_id)
+            row=db.execute("SELECT image,digest,width,height FROM meter_references WHERE meter_id=?",(meter_id,)).fetchone()
+            source=db.execute("SELECT name,url,username IS NOT NULL AS requires_credentials FROM sources WHERE id=?",(meter["source_id"],)).fetchone()
+            if row is None or source is None:
+                raise CalibrationError("Portable export requires a reference and camera source")
+            config=configuration_record(db,meter,state,reference_meta(db,meter_id))
+            image=VerifiedJpeg(row["image"],row["digest"],row["width"],row["height"])
+            return PortableSetup(config["name"],{**dict(source),"requires_credentials":bool(source["requires_credentials"])},
+                                 image,config["orientation"],{"digits":config["digits"],"dials":config["dials"]},config["operation"])
+
+    @staticmethod
+    def _portable_conflicts(db, setup):
+        return {"meter_name":db.execute("SELECT COUNT(*) FROM meters WHERE name=? COLLATE NOCASE",(setup.name,)).fetchone()[0],
+                "camera_name":db.execute("SELECT COUNT(*) FROM sources WHERE name=? COLLATE NOCASE",(setup.camera["name"],)).fetchone()[0],
+                "camera_url":db.execute("SELECT COUNT(*) FROM sources WHERE url=?",(setup.camera["url"],)).fetchone()[0]}
+
+    def preview_portable(self, setup):
+        with self.connect() as db:
+            db.execute("BEGIN")
+            return setup.review(self._portable_conflicts(db,setup))
+
+    def import_portable(self, setup, token, acknowledge_conflicts, credentials):
+        # Every import explicitly creates a separate source + meter, never
+        # reuses or overwrites an existing record, even on equal URL/name.
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            conflicts=self._portable_conflicts(db,setup)
+            if setup.review(conflicts)["review_token"]!=token:
+                raise ConfigurationConflict("Portable preview changed; review again")
+            if any(conflicts.values()) and not acknowledge_conflicts:
+                raise ConfigurationConflict("Confirm creating separate records despite existing matches")
+            if (db.execute("SELECT COUNT(*) FROM sources").fetchone()[0]>=1000 or
+                    db.execute("SELECT COUNT(*) FROM meters").fetchone()[0]>=1000):
+                raise OverflowError("Meter or camera source limit reached")
+            source_id,meter_id=str(uuid4()),str(uuid4())
+            image=setup.image
+            frame=orientation_frame({"width":image.width,"height":image.height},setup.orientation)
+            geometry={kind:[{**region,"id":uuid4().hex} for region in setup.geometry[kind]] for kind in ("digits","dials")}
+            operation={**setup.operation,"enabled":False,"ha_included":False}
+            baseline=parse_m3(operation["baseline_m3"])
+            state=default_state()
+            state.update(orientation=setup.orientation,**geometry,anchors=geometry_anchors(geometry,frame),
+                         operation={k:v for k,v in operation.items() if k!="baseline_m3"})
+            bump(state,geometry=True)
+            state["operation"]["rollover_capacity_m3"]=operation["rollover_capacity_m3"]
+            db.execute("INSERT INTO sources (id,name,url,username,password) VALUES (?,?,?,?,?)",
+                       (source_id,setup.camera["name"],setup.camera["url"],credentials["username"],credentials["password"]))
+            db.execute("INSERT INTO meters (id,name,baseline_ml,source_id) VALUES (?,?,?,?)",
+                       (meter_id,setup.name,baseline,source_id))
+            self._write_reference(db,meter_id,image)
+            insert_state(db,meter_id,state)
+            record_manual_baseline(db,meter_id,baseline,False,"portable_import_requires_review")
+            meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
+            return configuration_record(db,meter,state,reference_meta(db,meter_id))
 
     def proposal_snapshot(self, meter_id, expected_revision, expected_digest):
         # Read revision, geometry and original bytes in one SQLite snapshot.

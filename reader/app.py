@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .store import Store
+from .portable_config import PORTABLE_FIELDS, validate_portable, validate_local_credentials
 from .learning_store import LearningStore, LearningConflict
 from .reading_store import ReadingStore, ReadingConflict, Retention
 from .volume import parse_m3
@@ -874,6 +875,43 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         await run_in_threadpool(store.check_proposal_snapshot,meter_id,data["expected_revision"],
                                 data["reference_digest"],geometry_revision)
         return result
+
+    @app.get("/api/v1/meters/{meter_id}/portable")
+    async def export_portable(meter_id: str, request: Request):
+        check_meter_id(meter_id)
+        await claim_image_slot(request)
+        def run():
+            snapshot=store.portable_snapshot(meter_id)
+            if snapshot is None: return None
+            return validate_portable(snapshot.document(),normalize_name,camera_policy).document()
+        document=await run_in_threadpool(run)
+        if document is None: raise HTTPException(404,"Meter not found")
+        return JSONResponse(document,headers={"Cache-Control":"no-store"})
+
+    @app.post("/api/v1/meters/import/preview")
+    async def preview_portable(request: Request):
+        data=await calibration_body(request,reserve_image=True)
+        setup=await run_in_threadpool(validate_portable,data,normalize_name,camera_policy)
+        result=await run_in_threadpool(store.preview_portable,setup)
+        return JSONResponse(result,headers={"Cache-Control":"no-store"})
+
+    @app.post("/api/v1/meters/import",status_code=201)
+    async def import_portable(request: Request):
+        data=await calibration_body(request,reserve_image=True)
+        controls={"review_token","confirm_new","acknowledge_conflicts","credentials"}
+        if (data.keys()!=PORTABLE_FIELDS|controls or data["confirm_new"] is not True
+                or type(data["acknowledge_conflicts"]) is not bool
+                or not isinstance(data["review_token"],str)
+                or re.fullmatch(r"[0-9a-f]{64}",data["review_token"]) is None):
+            raise CalibrationError("Explicit portable import confirmation required")
+        setup=await run_in_threadpool(validate_portable,{k:v for k,v in data.items() if k in PORTABLE_FIELDS},normalize_name,camera_policy)
+        credentials=validate_local_credentials(setup,data["credentials"])
+        try:
+            result=await run_in_threadpool(store.import_portable,setup,data["review_token"],data["acknowledge_conflicts"],credentials)
+        except OverflowError as exc:
+            raise HTTPException(409,str(exc)) from exc
+        await refresh_runtime()
+        return JSONResponse(result,status_code=201,headers={"Cache-Control":"no-store"})
 
     @app.post("/api/v1/meters/setup", status_code=201)
     async def setup_meter(request: Request):
