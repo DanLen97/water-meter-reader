@@ -64,11 +64,34 @@ class CalibrationApiTests(unittest.TestCase):
             self.assertEqual(result["orientation"],BASE_ORIENTATION)
             self.assertEqual(result["digits"],[])
             self.assertEqual(result["dials"],[])
-            self.assertEqual(result["operation"],{**OPERATION,"max_rate_m3_per_hour":None,
+            self.assertEqual(result["operation"],{**OPERATION,"max_rate_m3_per_hour":None,"frames_per_attempt":2,"retry_count":1,
                                                  "ha_included":False,"baseline_m3":"12.345678",
                                                  "enabled":False,"rollover_capacity_m3":None,
                                                  "baseline_confirmed":False,"baseline_confirmation_error":"baseline_geometry_incomplete"})
             self.assertIsNone(result["resolution_ml"])
+
+    def test_new_defaults_do_not_reset_existing_persisted_operation_values(self):
+        from reader.store import Store
+        from reader.configuration import load_state,save_state
+        with self.client() as c:
+            demo=c.get("/api/v1/meters").json()["meters"][0]
+            path="/api/v1/meters/"+demo["id"]+"/configuration"
+            self.assertEqual((c.get(path).json()["operation"]["frames_per_attempt"],c.get(path).json()["operation"]["retry_count"]),(2,1))
+        # Simulate previously stored explicit settings in the old schema.
+        with Store(self.database).connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            state=load_state(db,demo["id"])
+            state["operation"].update(frames_per_attempt=3,retry_count=2)
+            save_state(db,demo["id"],state)
+            db.execute("PRAGMA user_version=6")
+        with self.client() as c:
+            existing=c.get(path).json()["operation"]
+            self.assertEqual((existing["frames_per_attempt"],existing["retry_count"]),(3,2))
+            created=c.post("/api/v1/meters",json={"name":"New synthetic","baseline_m3":None})
+            self.assertEqual(created.status_code,201,created.text)
+            fresh=c.get("/api/v1/meters/"+created.json()["id"]+"/configuration").json()["operation"]
+            self.assertEqual((fresh["frames_per_attempt"],fresh["retry_count"]),(2,1))
+            self.assertFalse(fresh["enabled"]);self.assertFalse(fresh["ha_included"])
 
     def test_setup_is_atomic_complete_and_reference_bytes_persist_after_restart(self):
         image=reference(499,801,6)  # decodes upright 801x499

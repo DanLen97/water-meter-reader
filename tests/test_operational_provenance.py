@@ -50,11 +50,12 @@ class OperationalStoreTests(unittest.TestCase):
     def decision(self,readings=None,*,operational=True,verified=True,raw=None,miss=False):
         readings=readings or self.readings
         config=self.store.get_configuration(METER)
-        fence=readings.prepare(METER,config["revision"],3)
+        frame_count=config["operation"]["frames_per_attempt"]
+        fence=readings.prepare(METER,config["revision"],frame_count)
         value=fence.snapshot.confirmed.raw_ml+1000 if raw is None else raw
         started=max(fence.snapshot.confirmed.observed_at_ms,fence.snapshot.watermark.observed_at_ms)+1000
         frames=[]
-        for i in range(3):
+        for i in range(frame_count):
             seq=fence.first_sequence+i
             regions=[]
             for j,r in enumerate(fence.layout.regions):
@@ -66,8 +67,8 @@ class OperationalStoreTests(unittest.TestCase):
             frames.append(Frame(METER,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
                 fence.capture_id(seq),seq,started+i*1000,tuple(regions),None if operational else 990_000,
                 not operational,registration_gate=operational))
-        attempt=Attempt(tuple(frames),started,started+2500,verified)
-        policy=replace(POLICY,adapter_policy_id=IDENTITY.policy_id) if operational else POLICY
+        attempt=Attempt(tuple(frames),started,started+(frame_count-1)*1000+500,verified)
+        policy=replace(POLICY,frame_count=frame_count,adapter_policy_id=IDENTITY.policy_id if operational else None)
         result=evaluate_burst(fence.snapshot,fence.layout,attempt,policy)
         return fence,result,attempt.completed_at_ms
 
@@ -136,6 +137,17 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertIsNone(overview["latest_attempt"]["optical_hint_m3"])
         self.assertEqual(self.readings.diagnostic_image(METER,event.observation_id,"overlay"),JPEG)
         self.assertFalse(self.commit(fence,decision,done),"reservation consumed exactly once")
+
+    def test_two_independent_frames_support_normal_new_default_policy(self):
+        cfg=self.store.get_configuration(METER)
+        fields={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        updated=self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**fields,"frames_per_attempt":2,"retry_count":1},"confirm_baseline":False})
+        self.assertEqual((updated["operation"]["frames_per_attempt"],updated["operation"]["retry_count"]),(2,1))
+        fence,decision,done=self.decision()
+        self.assertEqual(len(decision.candidates),2)
+        self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertTrue(self.commit(fence,decision,done))
+        self.assertEqual(self.readings.last_accepted(METER).provenance,IDENTITY.serialized)
 
     def test_clock_or_missing_evidence_cannot_create_provenance(self):
         for kwargs in ({"verified":False},{"miss":True}):
