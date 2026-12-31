@@ -150,6 +150,32 @@ jobs:
           test -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf || (sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core)
           python -u tests/release/qualify.py --requests 6 --interval 2 --memory-mib 512 \
             | tee "$RUNNER_TEMP/wmr-resource-qualification.json"
+      - name: Standalone demo camera and real Reader source smoke
+        timeout-minutes: 5
+        env:
+          WMR_PORT: "18080"
+          WMR_DEMO_PORT: "18081"
+          WMR_DEMO_NETWORK: "wmr-demo-ci-network"
+          WMR_DEMO_RATE_M3_PER_HOUR: "0"
+        run: |
+          set -euo pipefail
+          demo=(docker compose -p wmr-demo-ci -f compose.demo-camera.yaml)
+          linked=(docker compose -p wmr-demo-ci -f compose.yaml -f compose.demo-camera.yaml)
+          trap '"${linked[@]}" down --volumes' EXIT
+          # Camera runs independently without Reader or its data volume.
+          "${demo[@]}" up --build --wait --wait-timeout 60
+          curl --fail --silent --show-error --max-time 5 http://127.0.0.1:18081/snapshot.jpg >/dev/null
+          "${demo[@]}" down
+          # A fresh linked start also catches dynamic/static IP collisions.
+          "${linked[@]}" up --build --wait --wait-timeout 120
+          "${linked[@]}" exec -T reader python - --disposable < tools/demo_camera_smoke.py
+          "${linked[@]}" restart reader
+          for n in {1..30}; do
+            if curl --fail --silent http://127.0.0.1:18080/healthz >/dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent --show-error http://127.0.0.1:18080/healthz >/dev/null
+          "${linked[@]}" exec -T reader python - --verify-restart < tools/demo_camera_smoke.py
   haos:
     runs-on: ubuntu-latest
     steps:

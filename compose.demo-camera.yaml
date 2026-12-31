@@ -1,0 +1,38 @@
+# Standalone demo source only; never included in the normal Reader compose.
+# Use literal private IPv4 addresses because the Reader does not resolve camera DNS.
+services:
+  demo-camera:
+    build:
+      context: ./demo_camera
+    command:
+      - --bind
+      - "0.0.0.0"
+      - --port
+      - "8081"
+      - --start-m3
+      - "${WMR_DEMO_START_M3:-123.456}"
+      - --rate-m3-per-hour
+      - "${WMR_DEMO_RATE_M3_PER_HOUR:-0.12}"
+      - --pointers
+      - "${WMR_DEMO_POINTERS:-0}"
+      - "--glare=${WMR_DEMO_GLARE:-false}"
+      - "--blur=${WMR_DEMO_BLUR:-false}"
+    ports:
+      - "127.0.0.1:${WMR_DEMO_PORT:-8081}:8081"
+    networks:
+      default:
+        ipv4_address: "${WMR_DEMO_IP:-172.31.246.2}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    cpus: 0.5
+    pids_limit: 16
+    restart: "no"
+networks:
+  default:
+    name: "${WMR_DEMO_NETWORK:-wmr-demo-camera-network}"
+    ipam:
+      config:
+        - subnet: "${WMR_DEMO_SUBNET:-172.31.246.0/28}"
+          ip_range: "${WMR_DEMO_DYNAMIC_RANGE:-172.31.246.8/29}"
