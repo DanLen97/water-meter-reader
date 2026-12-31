@@ -9,6 +9,7 @@ from enum import StrEnum
 from typing import Literal
 
 from .volume import MAX_VOLUME_ML
+from .operational_identity import V2_OPERATIONAL_POLICY
 
 _MS_PER_HOUR = 3_600_000
 _PPM_MAX = 1_000_000
@@ -49,6 +50,7 @@ class Reason(StrEnum):
     REGION_UNRESOLVED = "unresolved_region"
     REGION_SIGNIFICANCE = "invalid_region_contribution"
     REGION_CONFIDENCE = "insufficient_region_confidence"
+    BURST_DISAGREEMENT = "burst_reading_disagreement"
     BACKWARD = "backward_without_capacity"
     FLOW = "max_flow_exceeded"
     ROLLOVER = "unwitnessed_or_false_rollover"
@@ -106,6 +108,8 @@ class RegionEvidence:
     contribution_ml: int | None
     confidence_ppm: int | None
     status: str
+    # The pinned V2 policy uses a raw model score, not calibrated confidence.
+    raw_score_ppm: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -120,6 +124,8 @@ class Frame:
     alignment_ppm: int | None
     carry_coherent: bool
     wrap_side: Literal["before", "after"] | None = None
+    # Boolean outcome of the reviewed static registration gate, not a score.
+    registration_gate: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -167,6 +173,7 @@ class Policy:
     substantial_jump_ml: int
     corroboration_window_ms: int
     wrap_window_ml: int
+    adapter_policy_id: str | None = None
 
     def __post_init__(self) -> None:
         for value in (self.max_ml_per_hour, self.min_spacing_ms, self.max_burst_span_ms,
@@ -180,6 +187,8 @@ class Policy:
             raise ValueError("Policy requires explicit positive quality thresholds")
         if self.min_spacing_ms * (self.frame_count - 1) > self.max_burst_span_ms:
             raise ValueError("Burst timing policy cannot permit the required captures")
+        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id):
+            raise ValueError("Unknown operational evidence policy")
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,8 +198,10 @@ class CompleteCandidate:
     capture_id: str
     capture_sequence: int
     observed_at_ms: int
-    minimum_confidence_ppm: int
-    alignment_ppm: int
+    minimum_confidence_ppm: int | None
+    alignment_ppm: int | None
+    minimum_raw_score_ppm: int | None = None
+    registration_gate: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -235,10 +246,24 @@ def _valid_observed_time(value: object) -> bool:
 
 
 def _compose_frame(layout: Layout, frame: Frame, policy: Policy) -> CompleteCandidate | Reason:
-    if not _int_between(frame.alignment_ppm, policy.min_alignment_ppm, _PPM_MAX):
-        return Reason.ALIGNMENT
-    if frame.carry_coherent is not True or frame.wrap_side not in (None, "before", "after"):
-        return Reason.CARRY
+    operational = policy.adapter_policy_id == V2_OPERATIONAL_POLICY.policy_id
+    if operational:
+        # Narrow static raw-digit contract: no dials, guessed carry, wrap,
+        # calibrated alignment score or calibrated digit confidence. Static
+        # registration must pass its gate and agreement is checked over the
+        # entire independent burst, not by manufacturing a phase assertion.
+        if (len(layout.regions) != 8 or any(r.kind != "roller" for r in layout.regions)
+                or any(a.weight_ml != b.weight_ml * 10 for a,b in zip(layout.regions,layout.regions[1:]))):
+            return Reason.REGIONS
+        if frame.registration_gate is not True or frame.alignment_ppm is not None:
+            return Reason.ALIGNMENT
+        if frame.carry_coherent is not False or frame.wrap_side is not None:
+            return Reason.CARRY
+    else:
+        if frame.registration_gate is not False or not _int_between(frame.alignment_ppm, policy.min_alignment_ppm, _PPM_MAX):
+            return Reason.ALIGNMENT
+        if frame.carry_coherent is not True or frame.wrap_side not in (None, "before", "after"):
+            return Reason.CARRY
     if not isinstance(frame.regions, tuple) or len(frame.regions) != len(layout.regions) or any(
             not isinstance(part, RegionEvidence) or not _identity(part.region_id) for part in frame.regions):
         return Reason.REGIONS
@@ -252,9 +277,15 @@ def _compose_frame(layout: Layout, frame: Frame, policy: Policy) -> CompleteCand
             return Reason.REGION_UNRESOLVED
         if not _int_between(evidence.contribution_ml, 0, 9 * region.weight_ml) or evidence.contribution_ml % region.weight_ml:
             return Reason.REGION_SIGNIFICANCE
-        if not _int_between(evidence.confidence_ppm, policy.min_confidence_ppm, _PPM_MAX):
+        if operational:
+            if evidence.confidence_ppm is not None or not _int_between(evidence.raw_score_ppm, max(900_000,policy.min_confidence_ppm), _PPM_MAX):
+                return Reason.REGION_CONFIDENCE
+        elif evidence.raw_score_ppm is not None or not _int_between(evidence.confidence_ppm, policy.min_confidence_ppm, _PPM_MAX):
             return Reason.REGION_CONFIDENCE
         total += evidence.contribution_ml
+    if operational:
+        return CompleteCandidate(total, frame.capture_id, frame.capture_sequence, frame.observed_at_ms,
+                                 None, None, min(part.raw_score_ppm for part in by_id.values()), True)
     return CompleteCandidate(total, frame.capture_id, frame.capture_sequence, frame.observed_at_ms,
                              min(part.confidence_ppm for part in by_id.values()), frame.alignment_ppm)
 
@@ -380,6 +411,8 @@ def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy:
         if isinstance(candidate, Reason):
             return reject(candidate)
         candidates.append(candidate)
+    if policy.adapter_policy_id == V2_OPERATIONAL_POLICY.policy_id and len({c.raw_ml for c in candidates}) != 1:
+        return reject(Reason.BURST_DISAGREEMENT)
     capacity = layout.capacity_ml
     elapsed = attempt.frames[-1].observed_at_ms - prior.observed_at_ms
     if capacity is not None and policy.max_ml_per_hour * elapsed >= capacity * _MS_PER_HOUR:

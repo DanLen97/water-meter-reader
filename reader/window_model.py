@@ -3,6 +3,7 @@ from dataclasses import dataclass
 import math
 import os
 import time
+from threading import RLock
 from typing import Callable
 
 from PIL import Image, ImageChops
@@ -30,6 +31,10 @@ class WindowDiagnosticObservation:
     evidence: WheelPhaseEvidence
     raw_candidate: int | None = None
     raw_confidence: float | None = None
+    # Raw localization metadata for a separate explicitly pinned policy.
+    center_presence: float | None = None
+    center_index: int | None = None
+    center_count: int | None = None
 
 
 def _unreadable(reason):
@@ -176,6 +181,8 @@ class WindowDiagnosticModel:
     def __init__(self, spec: WindowModelSpec, artifact: bytes, *,
                  session_factory: Callable | None = None):
         self.model_id = spec.model_id
+        self._identity_lock = RLock()
+        self._verified_spec = None
         self._worker = None
         self.session = None
         try:
@@ -198,10 +205,23 @@ class WindowDiagnosticModel:
     def available(self):
         return self._worker.available if self._worker is not None else self.session is not None
 
+    @property
+    def verified_spec(self):
+        # Only the trusted configured loader binds checked artifact + manifest
+        # bytes. A constructor, synthetic session or claimed model ID cannot.
+        with self._identity_lock:
+            return self._verified_spec
+
+    @property
+    def qualification_guard(self):
+        return self._identity_lock
+
     def close(self):
-        if self._worker is not None:
-            self._worker.close()
-        self.session = None
+        with self._identity_lock:
+            self._verified_spec = None
+            if self._worker is not None:
+                self._worker.close()
+            self.session = None
 
     def infer(self, strip, deadline=None):
         try:
@@ -253,17 +273,18 @@ class WindowDiagnosticModel:
             span = region.right-region.left
             middle = (region.left+region.right)/2
             matching = [(center*4, i) for center,i in centers if region.left <= center*4 < region.right]
-            raw_candidate = raw_confidence = None
+            raw_candidate = raw_confidence = center_presence = center_index = None
             if len(matching) > 1:
                 evidence = _unreadable("window_center_ambiguous")
             elif len(matching) != 1 or abs(matching[0][0]-middle) > .35*span:
                 evidence = _unreadable("window_center_unmatched")
             else:
                 i = matching[0][1]
+                center_presence,center_index = _sigmoid(presence[i]),i
                 evidence = _phase_evidence(outputs["digit"][:,i],outputs["phase"][:,i])
                 raw_candidate,raw_confidence = _raw_digit(outputs["digit"][:,i])
             result.append(WindowDiagnosticObservation(region.region_id,region.exponent,evidence,
-                                                       raw_candidate,raw_confidence))
+                                                       raw_candidate,raw_confidence,center_presence,center_index,len(centers)))
         return tuple(result)
 
 
@@ -274,7 +295,10 @@ def configured_window_model():
         return None
     try:
         spec, raw = load_package(PACKAGE_DIR, digest)
-        return WindowDiagnosticModel(spec, raw)
+        model = WindowDiagnosticModel(spec, raw)
+        with model.qualification_guard:
+            model._verified_spec = spec
+        return model
     except PhaseEngineUnavailable:
         # Never log operator paths, model metadata, or native exception text.
         return None
