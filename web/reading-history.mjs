@@ -132,7 +132,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const line=(label,value)=>node('p',`${label}: ${value}`,'small');
   const contextLabel=t('Plausibilitätsgestützt','Context-assisted');
   const contextExplanation=t('Der bestätigte vorherige Stand und die physikalisch möglichen Änderungen stützen unveränderte Stellen. Der Rohscore bleibt unverändert und ist keine kalibrierte Wahrscheinlichkeit.','The confirmed previous reading and physically possible changes support invariant positions. The raw score is unchanged and is not a calibrated probability.');
-  const contextMarker=()=>{const el=node('span',contextLabel,'context-assisted-marker');el.title=contextExplanation;return el;};
+  const contextMarker=(label=contextLabel)=>{const el=node('span',label,'context-assisted-marker');el.title=contextExplanation;return el;};
   const contextMatches=(r,a)=>r?.operational_policy_id===V2_CONTEXT_POLICY&&r.context_assisted===true&&a?.status==='accepted'&&a.context_assisted===true&&a.observation_id===r.observation_id;
   const contextScore=(r,a)=>contextMatches(r,a)?a.context_raw_score_ppm??null:null;
   const formattedRawScore=score=>new Intl.NumberFormat(locale,{maximumFractionDigits:4}).format(score/10000)+' / 100';
@@ -247,8 +247,9 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     updateManualButton();
     readoutActions.append(action);last.append(readoutActions,manualStatus);
     if(r)last.append(line(t('Messzeitpunkt','Reading time'),time(r.observed_at_ms)));
-    if(contextMatches(r,a)){
-      const provenance=node('p',undefined,'context-assisted-summary');provenance.append(contextMarker());
+    if(r?.operational_policy_id===V2_CONTEXT_POLICY&&r.context_assisted===true){
+      const provenance=node('p',undefined,'context-assisted-summary');
+      provenance.append(contextMarker(contextMatches(r,a)?contextLabel:t('Letzte bestätigte Messung: ','Last confirmed: ')+contextLabel));
       const raw=contextScore(r,a);if(raw!==null)provenance.append(node('span',t('Niedrigster Rohscore: ','Minimum raw score: ')+formattedRawScore(raw),'small'));
       last.append(provenance);
     }

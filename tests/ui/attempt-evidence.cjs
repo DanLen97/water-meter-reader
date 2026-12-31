@@ -163,19 +163,23 @@ test('contextual accepted history marks only the actual assisted roller and fram
     await row.locator('.digit-evidence-crop img').last().waitFor();
   });
 });
-test('overview labels only matching contextual accepted attempts, never newer failures',async()=>{
-  for(const latestFailed of [false,true])await withPage({historyView:false,contextual:true,latestFailed,width:320},async({page})=>{
-    await page.getByText('12.3 m³',{exact:true}).waitFor();
+test('overview retains last confirmed contextual provenance without attributing its score to a newer failure',async()=>{
+  for(const language of ['en','de'])for(const latestFailed of [false,true])await withPage({historyView:false,contextual:true,latestFailed,width:320,language},async({page})=>{
+    const de=language==='de',markerText=de?'Plausibilitätsgestützt':'Context-assisted';
+    const scoreText=de?'Niedrigster Rohscore: 73,1058 / 100':'Minimum raw score: 73.1058 / 100';
+    await page.getByText(de?'12,3 m³':'12.3 m³',{exact:true}).waitFor();
+    assert.equal(await page.getByText(de?'physikalisch m�glichen �nderungen':'The confirmed previous reading and physically possible changes',{exact:false}).count(),0);
     if(latestFailed){
-      assert(await page.getByText('Failed reading attempt',{exact:false}).isVisible());
-      assert.equal(await page.getByText('Context-assisted',{exact:true}).count(),0);
-      assert.equal(await page.getByText('Minimum raw score: 73.1058 / 100',{exact:true}).count(),0);
+      assert(await page.getByText(de?'Fehlgeschlagene Messung':'Failed reading attempt',{exact:false}).isVisible());
+      const marker=page.getByText((de?'Letzte bestätigte Messung: ':'Last confirmed: ')+markerText,{exact:true});assert(await marker.isVisible());
+      assert.match(await marker.getAttribute('title'),de?/keine kalibrierte Wahrscheinlichkeit/:/not a calibrated probability/);
+      assert.equal(await page.getByText(markerText,{exact:true}).count(),0);
+      assert.equal(await page.getByText(scoreText,{exact:true}).count(),0);
     }else{
-      assert(await page.getByText('Successful reading',{exact:false}).isVisible());
-      const marker=page.getByText('Context-assisted',{exact:true});assert(await marker.isVisible());
-      assert.match(await marker.getAttribute('title'),/not a calibrated probability/);
-      assert.equal(await page.getByText('The confirmed previous reading and physically possible changes',{exact:false}).count(),0);
-      assert(await page.getByText('Minimum raw score: 73.1058 / 100',{exact:true}).isVisible());
+      assert(await page.getByText(de?'Erfolgreiche Messung':'Successful reading',{exact:false}).isVisible());
+      const marker=page.getByText(markerText,{exact:true});assert(await marker.isVisible());
+      assert.match(await marker.getAttribute('title'),de?/keine kalibrierte Wahrscheinlichkeit/:/not a calibrated probability/);
+      assert(await page.getByText(scoreText,{exact:true}).isVisible());
     }
   });
 });
