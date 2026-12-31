@@ -117,7 +117,10 @@ function confirmAction(root,language,title,message,action){
 }
 async function originalImage(bytes,example){
   const {width,height}=jpegHeaderDimensions(bytes);
-  if(width!==example.width||height!==example.height)invalid();
+  // SOF dimensions are pre-orientation; VerifiedJpeg reports the upright
+  // EXIF-transposed size. Permit only these two candidates, then require
+  // the browser's decoded natural dimensions before enabling confirmation.
+  if(!((width===example.width&&height===example.height)||(width===example.height&&height===example.width)))invalid();
   if(globalThis.crypto?.subtle){
     const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));
     if([...digest].map(n=>n.toString(16).padStart(2,'0')).join('')!==example.sha256)invalid();
@@ -248,7 +251,8 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     const live=()=>active()&&!imageSession.signal.aborted&&imageController===imageSession&&selected===example.id;
     (async()=>{try{
       const data=await bounded(examplePath(meterId,example.id)+'/image',{resourceUrl,signal:imageSession.signal,type:'image/jpeg',limit:MAX_JPEG,timeout:15000,expectedImage:example});
-      const src=await originalImage(data,example);if(!live())return;const image=el('img');image.alt=t('Gespeichertes Originalbild des Zählers','Retained original meter image');image.addEventListener('load',()=>{if(live()&&editor?.example.id===example.id){editor.imageReady=true;setEditorBusy();}},{once:true});image.addEventListener('error',()=>{if(live()){if(editor?.example.id===example.id){editor.imageReady=false;setEditorBusy();}imageBox.replaceChildren(el('p',t('Originalbild nicht verfügbar.','Original image unavailable.'),'muted'));zoom.disabled=true;}},{once:true});
+      const src=await originalImage(data,example);if(!live())return;const image=el('img');image.alt=t('Gespeichertes Originalbild des Zählers','Retained original meter image');const rejectImage=()=>{if(live()){if(editor?.example.id===example.id){editor.imageReady=false;setEditorBusy();}imageBox.replaceChildren(el('p',t('Originalbild nicht verfügbar.','Original image unavailable.'),'muted'));zoom.disabled=true;}};
+      image.addEventListener('load',()=>{if(live()&&editor?.example.id===example.id){if(image.naturalWidth!==example.width||image.naturalHeight!==example.height){rejectImage();return;}editor.imageReady=true;setEditorBusy();}},{once:true});image.addEventListener('error',rejectImage,{once:true});
       image.src=src;imageBox.replaceChildren(image);zoom.disabled=false;
     }catch{if(live())imageBox.replaceChildren(el('p',t('Originalbild nicht verfügbar.','Original image unavailable.'),'muted'));}})();
   }

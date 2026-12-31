@@ -12,6 +12,12 @@ const ids=['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','bbbbbbbb-bbbb-4bbb-8bbb-bbbbb
 const digest=createHash('sha256').update(jpeg).digest('hex');
 const example=(i,add={})=>({id:ids[i],status:'pending',revision:0,attempt_status:'rejected',attempt_reason:'unresolved_region',attempt_completed_at_ms:1798636800000-i*1000,sha256:digest,width:640,height:96,suggested_raw_m3:null,label_m3:null,resolution_m3:'0.001',...add});
 const records=[{id:meter,name:'Main meter',mode:'demo',baseline_m3:null,source_id:null,acquisition_enabled:false},{id:other,name:'Garden meter',mode:'demo',baseline_m3:null,source_id:null,acquisition_enabled:true}];
+function exifRotated(bytes){
+  // Synthetic EXIF APP1, little-endian TIFF orientation 6 (90° clockwise).
+  const exif=Buffer.from('45786966000049492a0008000000010012010300010000000600000000000000','hex');
+  const app1=Buffer.alloc(4);app1[0]=255;app1[1]=225;app1.writeUInt16BE(exif.length+2,2);
+  return Buffer.concat([bytes.subarray(0,2),app1,exif,bytes.subarray(2)]);
+}
 const initialRows=()=>[example(0,{suggested_raw_m3:'12.3'}),example(1),example(2,{status:'confirmed',label_m3:'10.123'}),example(3,{status:'uncertain'})];
 function zipFile(content){
   const name=Buffer.from('manifest.json'),data=Buffer.from(content);
@@ -21,9 +27,11 @@ function zipFile(content){
   const end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);end.writeUInt32LE(central.length+name.length,12);end.writeUInt32LE(local.length+name.length+data.length,16);
   return Buffer.concat([local,name,data,central,name,end]);
 }
-async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false},run){
+async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-learning':'';
-  const states=new Map([[meter,{revision:0,enabled:false,examples:seeded?initialRows():[]}],[other,{revision:0,enabled:false,examples:[]}]]);
+  const original=exif?exifRotated(jpeg):jpeg,originalDigest=createHash('sha256').update(original).digest('hex');
+  const widthMeta=exif||swappedMetadata?96:640,heightMeta=exif||swappedMetadata?640:96;
+  const states=new Map([[meter,{revision:0,enabled:false,examples:seeded?initialRows().map(e=>({...e,sha256:originalDigest,width:widthMeta,height:heightMeta})):[]}],[other,{revision:0,enabled:false,examples:[]}]]);
   const requests=[],mutations=[],errors=[],escaped=[],external=[];
   let badImage=wrongImage,invalidList=false,zipExports=0;
   const snapshot=(id,include)=>{const s=states.get(id);const total=[...states.values()].reduce((sum,x)=>sum+x.examples.length*jpeg.length,0);return {meter_id:id,enabled:s.enabled,revision:s.revision,pending_count:s.examples.filter(e=>e.status==='pending').length,usage:{meter_count:s.examples.length,max_meter_count:200,total_image_bytes:total,max_total_image_bytes:67108864,full},...(include?{examples:s.examples}: {})};};
@@ -45,7 +53,7 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
         if(tail==='/learning')return reply(200,invalidList?{...snapshot(id,true),meter_id:other}:snapshot(id,true));
         if(tail==='/learning/export'){zipExports++;const bytes=zipFile(JSON.stringify({examples:s.examples.filter(e=>e.status==='confirmed').map(({id,revision})=>({id,revision}))}));res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="water-meter-learning.zip"'});return res.end(bytes);}
         const image=/^\/learning\/examples\/([^/]+)\/image$/.exec(tail);
-        if(image&&s.examples.some(e=>e.id===image[1])){res.writeHead(200,{'Content-Type':'image/jpeg',ETag:'"'+(badImage?'f'.repeat(64):digest)+'"','X-WMR-Image-Width':'640','X-WMR-Image-Height':'96','Content-Length':jpeg.length});return res.end(jpeg);}
+        if(image&&s.examples.some(e=>e.id===image[1])){res.writeHead(200,{'Content-Type':'image/jpeg',ETag:'"'+(badImage?'f'.repeat(64):originalDigest)+'"','X-WMR-Image-Width':String(widthMeta),'X-WMR-Image-Height':String(heightMeta),'Content-Length':original.length});return res.end(original);}
         return reply(404,{});
       }
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));mutations.push({method:req.method,route,body,intent:req.headers['x-wmr-intent']});
@@ -162,5 +170,20 @@ test('pending badge updates on acquisition and meter switch, cancels old polling
     await page.clock.runFor(20000);assert.equal(requests.filter(r=>r.route===('/api/v1/meters/'+meter+'/learning/status')).length,old);
     await page.locator('.desktop-nav .meter-nav').first().click();await page.locator('#tab-learning').click();await page.locator('.learning-example-row').first().click();
     await page.getByText('Original image unavailable.',{exact:true}).waitFor();assert(await page.getByRole('button',{name:'Confirm value'}).isDisabled());assert.equal(mutations.length,0);
+  });
+});
+
+test('EXIF-rotated rectangular JPEG matches authenticated upright dimensions; false swapped metadata cannot enable labeling',async()=>{
+  for(const rotated of [true,false])await withPage({seeded:true,exif:rotated,swappedMetadata:!rotated,deep:'#/meter/'+meter+'/learning'},async({page,mutations})=>{
+    await page.locator('.learning-example-row').first().click();
+    const confirm=page.getByRole('button',{name:'Confirm value'});
+    if(rotated){
+      await page.waitForFunction(()=>!document.querySelector('.learning-label-actions .primary').disabled);
+      assert.deepEqual(await page.locator('.learning-image img').evaluate(img=>[img.naturalWidth,img.naturalHeight]),[96,640]);
+      assert.equal(await confirm.isDisabled(),false);
+    }else{
+      await page.getByText('Original image unavailable.',{exact:true}).waitFor();assert(await confirm.isDisabled());assert.equal(await page.locator('.learning-image img').count(),0);
+    }
+    assert.equal(mutations.length,0);
   });
 });
