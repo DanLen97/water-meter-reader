@@ -11,6 +11,16 @@ These same-origin JSON POST requests are transient and do not write SQLite, capt
 
 Both return `reference` with raw SHA-256 `raw_digest`, expanded RGB `upright_digest` (includes dimensions), `orientation` and `revision` / `geometry_revision` (null for transient images). Each `regions` entry contains a `kind` of digit or dial, a normalized millionths `rect`, optional dial `center`, structural score in 0–10,000 basis points (not recognition confidence or probability), and `confirmed: false`. There is no inferred exponent, region ID, dial zero or direction. `status` is provisional, partial_or_unknown or manual, with machine-readable reasons. An empty list does not mean there are no digits or dials.
 
+The first pass uses bounded 640-pixel luminance and median filtering. Narrow
+wheel separators may disappear at that scale; red-background wheels may also
+be dark in luminance. A second bounded 960-pixel brightest-channel pass uses
+observed rectangular corners, real contrasting cell boundaries and regular
+neighbor spacing to recover additional candidate cells. It must preserve every
+cell already detected, and an ambiguous row is never selected arbitrarily.
+Recovered rows are reported as partial_or_unknown. The pass never divides a
+continuous, unseparated window based on a guessed count, nor recognizes the
+digits or their numerical significance. The user must still review every box.
+
 The original 5 MiB JPEG, 4,096-side and 4-million-pixel decode limits still apply. The expanded upright canvas is separately bounded to 5,800 pixels per side and 8 million pixels. Upload parsing uses existing bounded, strict JSON and same-origin guards. Only one proposal worker per service process; CPU work is off the event loop, with an 8-second caller deadline. A busy request gets 429 `proposal_busy`; a timeout gets 408 `proposal_timeout`. The finite worker retains its slot until actual completion, even if the request times out or is cancelled. This does not start a background scheduler or automatically retry.
 
 ## Canonical preparation and alignment

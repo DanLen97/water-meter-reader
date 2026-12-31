@@ -12,7 +12,7 @@ import re
 import struct
 from typing import Literal
 
-from PIL import Image, ImageFilter
+from PIL import Image, ImageChops, ImageFilter
 
 _NORMAL = 1_000_000
 _MAX_PIXELS = 8_000_000  # expanded upright canvas; input decoder is separately bounded
@@ -126,7 +126,7 @@ def _dedup(candidates: list[Candidate]) -> list[Candidate]:
             result.append(c)
     return result
 
-def _extract(gray: Image.Image) -> tuple[list[Candidate],list[Candidate],list[str]]:
+def _extract(gray: Image.Image, *, fine_digits=False) -> tuple[list[Candidate],list[Candidate],list[str]]:
     w,h=gray.size
     hist=gray.histogram()
     lo,hi=_percentile(hist,.01),_percentile(hist,.99)
@@ -135,21 +135,39 @@ def _extract(gray: Image.Image) -> tuple[list[Candidate],list[Candidate],list[st
     pixels=gray.tobytes()
     windows: list[Candidate]=[]
     circles: list[Candidate]=[]
-    for t in sorted(set(int(lo+(hi-lo)*f) for f in (.30,.48,.65))):
+    thresholds = (.30,.48,.65,.78,.85) if fine_digits else (.30,.48,.65)
+    for t in sorted(set(int(lo+(hi-lo)*f) for f in thresholds)):
         dark=pixels.translate(bytes(int(v<t) for v in range(256)))
         bright=dark.translate(b"\x01\x00"+bytes(range(2,256)))
         for x,y,r,b,n in _components(bright,w,h):
             ww,hh=r-x,b-y
-            if (x==0 or y==0 or r==w or b==h or not .022*w<=ww<=.19*w or
-                not .035*h<=hh<=.32*h or not .38<=ww/hh<=1.55 or n/(ww*hh)<.47):
+            if (x==0 or y==0 or r==w or b==h or not (.018 if fine_digits else .022)*w<=ww<=.19*w or
+                not .035*h<=hh<=.32*h or not (.28 if fine_digits else .38)<=ww/hh<=1.55 or n/(ww*hh)<.47):
                 continue
-            pad=max(1,round(min(ww,hh)*.08))
+            # A row of round dial interiors must never become roller
+            # cells. Support at three rectangular corners is required, not
+            # just a bright bounding-box fill fraction. Partial corner
+            # support allows a modest residual rotation.
+            bx,by=max(2,round(ww*.18)),max(2,round(hh*.18))
+            corners=[sum(sum(bright[yy*w+xx:yy*w+xx+bx])
+                         for yy in range(y0,y0+by))/(bx*by)
+                     for xx in (x,r-bx) for y0 in (y,b-by)]
+            if sum(c>=.35 for c in corners)<3:
+                continue
+            # Narrow separator evidence is lost when the normal wider border
+            # samples adjacent bright wheels. Require an actual one-pixel
+            # boundary on the higher-resolution, unfiltered pass.
+            pad=1 if fine_digits else max(1,round(min(ww,hh)*.08))
             if x<pad or y<pad or r+pad>w or b+pad>h:
                 continue
             score=(sum(sum(dark[yy*w+x:yy*w+r]) for yy in (*range(y-pad,y),*range(b,b+pad)))+
                    sum(sum(dark[yy*w+x-pad:yy*w+x])+sum(dark[yy*w+r:yy*w+r+pad]) for yy in range(y,b)))/(2*pad*(ww+hh))
             if score>=.62:
                 windows.append((x,y,r,b,score))
+        if fine_digits:
+            if len(windows)>_MAX_CANDIDATES:
+                raise _ComplexityLimit
+            continue
         for x,y,r,b,n in _components(dark,w,h):
             ww,hh=r-x,b-y
             if (x==0 or y==0 or r==w or b==h or not .045*w<=ww<=.3*w or
@@ -204,6 +222,29 @@ def _extract(gray: Image.Image) -> tuple[list[Candidate],list[Candidate],list[st
             reasons.append("ambiguous_digit_rows")
         else:
             digits=first
+    if fine_digits and digits:
+        # A recovered row must be supported by several separately observed
+        # cells with consistent pitch. Never invent missing cells or divide a
+        # contiguous band by an assumed wheel count.
+        centers=[(c[0]+c[2])/2 for c in digits]
+        gaps=[b-a for a,b in zip(centers,centers[1:])]
+        widths=[c[2]-c[0] for c in digits]
+        pitch=sorted(gaps)[len(gaps)//2] if gaps else 0
+        if (len(digits)<4 or not pitch or any(not .65*pitch<=g<=1.35*pitch for g in gaps)
+                or any(a[2]-b[0]>.12*min(wa,wb)
+                       for a,b,wa,wb in zip(digits,digits[1:],widths,widths[1:]))):
+            digits=[]
+        else:
+            # Even a slight residual roll can make the axis-aligned component
+            # boxes overlap. Clip only tiny overlaps between observed neighbors.
+            clipped=list(digits)
+            for i,(a,b) in enumerate(zip(digits,digits[1:])):
+                if a[2]>b[0]:
+                    edge=round((a[2]+b[0])/2)
+                    c=clipped[i];d=clipped[i+1]
+                    clipped[i]=(c[0],c[1],edge,c[3],c[4])
+                    clipped[i+1]=(edge,d[1],d[2],d[3],d[4])
+            digits=clipped
     circles=[c for c in circles if all(_iou(c,d)<.15 for d in digits)]
     if len(circles)>4:
         reasons.append("ambiguous_dial_count")
@@ -235,11 +276,41 @@ def propose_regions(image: Image.Image, reference: ProposalReference) -> Proposa
         digits,dials,reasons=_extract(gray)
     except _ComplexityLimit:
         return ProposalBatch(reference,(),"manual",tuple(base_reasons+["too_many_components"]))
+    digit_w,digit_h=w,h
+    # The normal 640px luminance/median pass runs first. For narrow
+    # separators and colored roller backgrounds, a bounded 960px unfiltered
+    # brightest-channel pass can recover additional *observed* cell borders.
+    # It must preserve every original cell and may not override ambiguity.
+    if not {"ambiguous_digit_rows", "ambiguous_dial_count", "low_contrast"}.intersection(reasons):
+        ratio=min(1,960/max(image.size))
+        fw,fh=max(1,round(image.width*ratio)),max(1,round(image.height*ratio))
+        red,green,blue=image.resize((fw,fh),Image.Resampling.BILINEAR).split()
+        fine=ImageChops.lighter(ImageChops.lighter(red,green),blue)
+        try:
+            fine_digits,_,fine_reasons=_extract(fine,fine_digits=True)
+        except _ComplexityLimit:
+            fine_digits,fine_reasons=[],[]
+        if "ambiguous_digit_rows" in fine_reasons:
+            # Fine evidence can expose a competing row invisible at coarse
+            # resolution. Do not retain the coarse winner in that case.
+            digits=[]
+            reasons.append("fine_digit_rows_ambiguous")
+        elif len(fine_digits)>len(digits):
+            def scaled(c,ww,hh):
+                return (c[0]/ww*_NORMAL,c[1]/hh*_NORMAL,c[2]/ww*_NORMAL,c[3]/hh*_NORMAL)
+            base=[scaled(c,w,h) for c in digits]
+            recovered=[scaled(c,fw,fh) for c in fine_digits]
+            # No unrelated larger row may replace already observed evidence.
+            matches=[{i for i,c in enumerate(recovered) if _iou(old,c)>.55} for old in base]
+            if all(len(m)==1 for m in matches) and len({i for choices in matches for i in choices})==len(base):
+                digits,digit_w,digit_h=fine_digits,fw,fh
+                dials=[c for c in dials if all(_iou(scaled(c,w,h),d)<.15 for d in recovered)]
+                reasons.append("fine_digit_boundaries")
     regions=[]
-    for kind,items in (("digit",digits),("dial",dials)):
+    for kind,items,rw,rh in (("digit",digits,digit_w,digit_h),("dial",dials,w,h)):
         for x,y,r,b,score in items:
-            xx,yy=round(x/w*_NORMAL),round(y/h*_NORMAL)
-            right,bottom=round(r/w*_NORMAL),round(b/h*_NORMAL)
+            xx,yy=round(x/rw*_NORMAL),round(y/rh*_NORMAL)
+            right,bottom=round(r/rw*_NORMAL),round(b/rh*_NORMAL)
             rect=(xx,yy,right-xx,bottom-yy)
             center=(round((x+r)/2/w*_NORMAL),round((y+b)/2/h*_NORMAL)) if kind=="dial" else None
             regions.append(RegionProposal(kind,rect,center,round(score*10000)))
