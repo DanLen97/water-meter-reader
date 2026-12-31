@@ -26,6 +26,7 @@ from .roller import DigitEngine
 from .tesseract_roller import TesseractDigitEngine
 from .wheel_phase import WheelPhaseEngine, UnavailableWheelPhaseEngine
 from .window_model import WindowDiagnosticModel, configured_window_model
+from .operational_identity import approved_operational_identity, operational_layout_supported
 from .configuration import ConfigurationConflict
 from .scheduler_runtime import AcquisitionRuntime, WindowDiagnosticVision, system_sample
 from .scheduler import ScheduleStatus
@@ -154,7 +155,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
-    readings = ReadingStore(store,Retention.from_environment(os.environ))
+    retention=Retention.from_environment(os.environ)
+    readings = ReadingStore(store,retention)
     mqtt_settings = MqttSettingsStore(store.path)
     web = web_dir if web_dir is not None else Path(__file__).resolve().parents[1] / 'web'
     camera_policy = camera_policy if camera_policy is not None else CameraPolicy()
@@ -168,9 +170,12 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     recognition_engine = digit_engine if digit_engine is not None else TesseractDigitEngine(
         Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata"))
     wheel_engine = phase_engine if phase_engine is not None else UnavailableWheelPhaseEngine()
-    # The optional window package is diagnostic-only, including acquisition.
-    # Its raw output never qualifies contributions or enters MQTT output.
+    # Only the normal, loader-owned exact reviewed package may activate the
+    # operational policy. Explicit injection remains a separate test seam;
+    # other packages and manual diagnostics never authorize production output.
     owns_window_model = window_model is None and phase_engine is None
+    normal_acquisition=(owns_window_model and start_scheduler and scheduled_capture is None
+                        and scheduled_recognize is None and scheduled_sample is system_sample)
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
@@ -184,6 +189,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     explicit_hosts = configured_hosts(os.environ.get("WMR_ALLOWED_HOSTS", ""))
     runtime=None
     mqtt_runtime=None
+    operational_identity=None
+    host_sampler=None
 
     async def scheduled_camera(source):
         return await fetch_jpeg(source,camera_policy,timeout_seconds=camera_timeout_seconds)
@@ -207,7 +214,11 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
 
     @asynccontextmanager
     async def lifespan(_app):
-        nonlocal runtime, window_model, mqtt_runtime
+        nonlocal runtime, window_model, mqtt_runtime, readings, operational_identity, host_sampler
+        # A restarted lifespan must not retain old authority if the package or
+        # clock policy is unavailable this time.
+        readings=ReadingStore(store,retention)
+        operational_identity=None;host_sampler=None
         await run_in_threadpool(store.initialize)
         await run_in_threadpool(readings.apply_retention)
         await run_in_threadpool(mqtt_settings.initialize)
@@ -216,18 +227,42 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         try:
             if owns_window_model:
                 window_model = await run_in_threadpool(configured_window_model)
+            recognize=(scheduled_recognize if scheduled_recognize is not None else
+                       (WindowDiagnosticVision(window_model) if window_model is not None else PhaseVision(UnavailableWheelPhaseEngine())))
+            sample=scheduled_sample
+            if normal_acquisition and window_model is not None and window_model.available:
+                identity=approved_operational_identity(getattr(window_model,"verified_spec",None))
+                if identity is not None:
+                    from .host_clock import HostClockSampler,HOST_CLOCK_POLICY_ID
+                    from .scheduler_runtime import WindowOperationalVision
+                    from .window_operational import operational_model_supported
+                    if identity.clock_policy==HOST_CLOCK_POLICY_ID and operational_model_supported(window_model):
+                        # Reviewed only for the exact local V2 package and a
+                        # host whose UTC is externally maintained/synchronized.
+                        # The sampler verifies bounded local continuity, never
+                        # claims independent NTP accuracy or changes the clock.
+                        host_sampler=HostClockSampler(assume_synchronized=True)
+                        recognize=WindowOperationalVision(window_model,identity=identity)
+                        sample=host_sampler
+                        readings=ReadingStore(store,retention,operational_identity=identity)
+                        operational_identity=identity
             if start_scheduler:
                 runtime=AcquisitionRuntime(store,readings,
                     capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
-                    recognize=scheduled_recognize if scheduled_recognize is not None else
-                        (WindowDiagnosticVision(window_model) if window_model is not None else PhaseVision(UnavailableWheelPhaseEngine())),
-                    sample=scheduled_sample,image_slots=image_slots,vision_slots=proposal_slots)
+                    recognize=recognize,sample=sample,image_slots=image_slots,vision_slots=proposal_slots)
                 await refresh_runtime()
                 task=asyncio.create_task(runtime.scheduler.run())
                 reconcile_task=asyncio.create_task(reconcile_periodically())
-            # Stock physical recognition/clock are not qualified for MQTT output.
-            # This independent worker can still complete authorized prior cleanup.
-            mqtt_runtime=MqttRuntime(mqtt_settings)
+            if operational_identity is None:
+                # No selected reviewed operational policy: authorized prior
+                # cleanup may still run, never production measurement output.
+                mqtt_runtime=MqttRuntime(mqtt_settings)
+            else:
+                model=window_model;identity=operational_identity;clock=host_sampler
+                def currently_qualified(config):
+                    return (operational_model_supported(model) and approved_operational_identity(model.verified_spec)==identity
+                            and clock.ready is True and operational_layout_supported(config))
+                mqtt_runtime=MqttRuntime(mqtt_settings,qualified=currently_qualified,operational_identity=identity)
             mqtt_task=asyncio.create_task(mqtt_runtime.run())
             yield
         finally:
@@ -330,10 +365,19 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @app.get("/api/v1/recognition-engine")
     def recognition_engine_status():
         available=window_model is not None and window_model.available
-        return {"phase":{"available":available,
+        result={"phase":{"available":available,
                          "model_id":window_model.model_id if available else None,
                          "diagnostic_only":True},
                 "stock":{"available":True,"diagnostic_only":True}}
+        # Explicit saved-reference tests remain diagnostic even when the
+        # separate normal operational acquisition policy is selected.
+        if operational_identity is not None:
+            result["operational"]={"available":bool(available and approved_operational_identity(
+                getattr(window_model,"verified_spec",None))==operational_identity),
+                "model_id":operational_identity.model_id,"policy_id":operational_identity.policy_id,
+                "clock_policy":operational_identity.clock_policy,"clock_ready":bool(host_sampler is not None and host_sampler.ready),
+                "scope":"eight_confirmed_rollers"}
+        return result
 
     @app.get("/api/v1/meters")
     def meters():

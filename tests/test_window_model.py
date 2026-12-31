@@ -114,6 +114,7 @@ class PackageTests(unittest.TestCase):
             spec,opened=load_package(folder,digest(raw))
             self.assertEqual(opened,artifact)
             self.assertEqual(spec.model_id,"synthetic-window-v9")
+            self.assertEqual(spec.manifest_sha256,digest(raw))
             with self.assertRaises(PhaseEngineUnavailable):
                 load_package(folder,"0"*64)
             (folder/"model.onnx").write_bytes(b"x"*len(artifact))

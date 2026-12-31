@@ -46,6 +46,9 @@ PUBLIC_BUILD_FILES = {
     "reader/model_package.py",
     "reader/window_model.py",
     "reader/window_worker.py",
+    "reader/operational_identity.py",
+    "reader/window_operational.py",
+    "reader/host_clock.py",
     "reader/wheel_phase_calibration.py",
 }
 

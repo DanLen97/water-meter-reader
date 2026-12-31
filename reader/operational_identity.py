@@ -40,7 +40,8 @@ OPERATIONAL_POLICIES=MappingProxyType({V2_OPERATIONAL_SPEC:V2_OPERATIONAL_POLICY
 
 def approved_operational_identity(spec):
     """Only a loader-verified exact spec may select a reviewed policy."""
-    return OPERATIONAL_POLICIES.get(spec) if type(spec) is WindowModelSpec else None
+    try:return OPERATIONAL_POLICIES.get(spec) if type(spec) is WindowModelSpec else None
+    except TypeError:return None
 
 
 def operational_layout_supported(configuration):
