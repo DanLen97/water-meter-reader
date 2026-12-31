@@ -78,7 +78,9 @@ The exact manifest and artifact activate the built-in restricted policy
 `own-window-rollover-v2-static-burst-v1` for explicitly enabled meters with
 exactly eight confirmed rollers and no dials. The host clock must actually be
 correctly synchronized; the local clock-continuity policy adds warm-up and
-monotonic safeguards, not an external proof of synchronization. Agreement
+monotonic safeguards, not an external proof of synchronization. New meter settings default to two independent images per attempt and one retry;
+existing saved settings remain unchanged. Eight uniquely assigned roller centers,
+raw digit evidence of at least 0.9 per roller, exact agreement
 between independent complete static reads, current alignment and all existing
 consensus, timing, configuration and plausibility gates is required. Failed
 checks retain only diagnostic evidence, including raw optical hints where

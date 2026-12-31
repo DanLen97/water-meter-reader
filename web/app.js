@@ -658,7 +658,7 @@ const calibrationEntries=new Map();
 const configurationUrl=id=>meterUrl(id)+"/configuration";
 const defaultOrientation=()=>({quarter_turns:0,fine_millidegrees:0});
 const emptyGeometry=()=>({digits:[],dials:[]});
-const defaultOperation=()=>({interval_seconds:300,max_rate_m3_per_hour:"",frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:"",confirmBaseline:false,enabled:false,rollover_capacity_m3:"",refreshBaseline:false});
+const defaultOperation=()=>({interval_seconds:300,max_rate_m3_per_hour:"",frames_per_attempt:2,retry_count:1,ha_included:false,baseline_m3:"",confirmBaseline:false,enabled:false,rollover_capacity_m3:"",refreshBaseline:false});
 const clone=value=>structuredClone(value);
 const sameOrientation=(a,b)=>a.quarter_turns===b.quarter_turns&&a.fine_millidegrees===b.fine_millidegrees;
 function calibrationEntry(id){
@@ -1424,8 +1424,8 @@ function operationView(entry,wizard=false){
   const fieldsHelp={
     interval_seconds:t("Abstand zwischen Messversuchen. Standard 300 s = 5 Minuten.","Time between measurement attempts. Default 300 s = 5 minutes."),
     max_rate_m3_per_hour:t("Bekannte Plausibilitätsgrenze laut Datenblatt des Zählers. Beispiel: 5 m³/h, nicht automatisch übernommen.","Known plausibility limit from the meter specification. Example: 5 m³/h, not automatically selected."),
-    frames_per_attempt:t("Anzahl unabhängiger Bilder je Versuch. Standard: 3.","Number of independent images per attempt. Default: 3."),
-    retry_count:t("Maximale Wiederholungen nach einem fehlerhaften Versuch. Standard: 2.","Maximum retries after a failed attempt. Default: 2."),
+    frames_per_attempt:t("Anzahl unabhängiger Bilder je Versuch. Standard: 2.","Number of independent images per attempt. Default: 2."),
+    retry_count:t("Maximale Wiederholungen nach einem fehlerhaften Versuch. Standard: 1.","Maximum retries after a failed attempt. Default: 1."),
     rollover_capacity_m3:t("Nur die exakt bekannte Überlaufgrenze des Zählwerks eingeben. Leer lassen, um Überläufe nicht automatisch zu berücksichtigen.","Enter only the exactly known rollover capacity of the display. Leave blank to disallow rollovers.")
   };
   const fieldFor=(label,key,opts={})=>{

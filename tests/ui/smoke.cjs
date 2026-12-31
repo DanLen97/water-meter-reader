@@ -598,6 +598,8 @@ test("guided calibration requires a reviewed reference, exact regions and explic
     assert.equal(calls[0].body.confirm_baseline,true);
     assert.equal(calls[0].body.digits.length,1);
     assert.equal(calls[0].body.operation.baseline_m3,"0.000001");
+    assert.equal(calls[0].body.operation.frames_per_attempt,2);
+    assert.equal(calls[0].body.operation.retry_count,1);
   });
 });
 
