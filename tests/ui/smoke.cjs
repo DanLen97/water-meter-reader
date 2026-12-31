@@ -207,7 +207,7 @@ async function withPage(width,language,run,fixtureOptions={}){
   if(process.env.PLAYWRIGHT_EXECUTABLE)options.executablePath=process.env.PLAYWRIGHT_EXECUTABLE;
   const browser=await chromium.launch(options);
   try{
-    const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:fixtureOptions.colorScheme??"light"});
+    const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:fixtureOptions.colorScheme??"light",timezoneId:fixtureOptions.timezoneId});
     if(fixtureOptions.clock)await page.clock.install();
     page.setDefaultTimeout(5000); const errors=[],external=[];
     page.on("pageerror",error=>errors.push(String(error)));
@@ -1910,8 +1910,14 @@ test('History diagnostic graph uses exact retained totals, local ranges, actual 
     await detail.getByText(new RegExp(total('288.853').replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))).waitFor();
     assert.equal(await chart.getByRole('button',{name:'24 h',exact:true}).getAttribute('aria-pressed'),'true');
     assert.match(await coverage.innerText(),/6 .*8/);assert(await chart.locator('.reading-chart-line').isVisible());
+    await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));
     assert.equal((await chart.locator('.reading-chart-line').getAttribute('d')).match(/M/g).length,2,'long actual gap must break the line');
     assert.equal(await chart.locator('.reading-chart-line').evaluate(el=>getComputedStyle(el).stroke),dark?'rgb(128, 180, 244)':'rgb(36, 86, 154)');
+    const legend=chart.getByRole('group',{name:de?'Legende':'Legend'});assert(await legend.getByText(de?'Bestätigte Messungen':'Confirmed readings',{exact:true}).isVisible());assert(await legend.getByText(de?'Lücke ohne bestätigte Messung':'Gap without confirmed readings',{exact:true}).isVisible());
+    assert(await chart.locator('.reading-chart-measured-band').isVisible());assert(await chart.locator('.reading-chart-gap-band').isVisible());
+    assert.equal(await chart.locator('.reading-chart-measured-band').evaluate(el=>getComputedStyle(el).fill),dark?'rgb(133, 215, 164)':'rgb(31, 105, 66)');
+    assert.equal(await chart.locator('.reading-chart-gap-fill').evaluate(el=>getComputedStyle(el).fill),dark?'rgb(255, 173, 178)':'rgb(163, 45, 57)');
+    assert.equal(await chart.locator('.reading-chart-gap-hatch').count(),1);
     assert(await chart.evaluate(el=>Boolean(el.compareDocumentPosition(document.querySelector('.history-content select'))&Node.DOCUMENT_POSITION_FOLLOWING)));
     await chart.getByRole('button',{name:'6 h',exact:true}).click();assert.match(await coverage.innerText(),/5 .*8/);
     await plot.focus();await page.keyboard.press('Home');assert.match(await detail.innerText(),new RegExp(total('288.83').replace('.','\\.')));
@@ -1943,7 +1949,32 @@ test('History graph aborts detached meter request, shows honest unavailable and 
     assert.equal(await chart.locator('.reading-chart-selected').count(),0);assert.doesNotMatch(await chart.innerText(),/12345|invalid/);
     const older={observed_at_ms:now-2*86400000,total_m3:'3.1'};setChartData(second,{meter_id:second,points:[older]});
     await page.getByRole('button',{name:'Refresh displayed data',exact:true}).click();await chart.getByText('No readings in this range',{exact:true}).waitFor();assert.equal(await chart.locator('.reading-chart-selected').count(),0);
-    await chart.getByRole('button',{name:'All',exact:true}).click();await chart.getByText('Only one reading in this range.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-detail').innerText(),/3\.1 m³/);assert.equal(await chart.locator('.reading-chart-line').count(),0);
+    await chart.getByRole('button',{name:'All',exact:true}).click();await chart.getByText('Only one reading in this range.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-detail').innerText(),/3\.1 m³/);assert.equal(await chart.locator('.reading-chart-line').count(),0);assert.equal(await chart.locator('.reading-chart-measured-band,.reading-chart-gap-band').count(),0);
     await page.getByRole('tab',{name:'Overview',exact:true}).click();await page.getByText('No confirmed reading yet',{exact:true}).waitFor();const before=requests.filter(r=>r.path.endsWith('/reading-series')).length;await page.clock.runFor(30000);assert.equal(requests.filter(r=>r.path.endsWith('/reading-series')).length,before);assert.equal(await page.locator('.reading-chart').count(),0);assert.equal(calls.length,0);
   },{second:true,ingress:true,clock:true,chartDelay:{id:first,ms:1500}});
+});
+
+
+test('History chart regular local ticks remain legible responsively and distinguish repeated DST times',async()=>{
+  let desktopCount;
+  for(const [width,ingress] of [[1440,false],[320,true]])await withPage(width,'de-DE',async({page,calls,setChartData})=>{
+    const id=initial.id,to=Date.parse('2026-02-18T18:05:00+01:00'),from=Date.parse('2026-02-18T15:25:00+01:00');
+    await page.clock.setFixedTime(new Date(to+600000));
+    setChartData(id,{meter_id:id,points:[{observed_at_ms:from,total_m3:'288.85'},{observed_at_ms:from+300000,total_m3:'288.851'},{observed_at_ms:to-300000,total_m3:'288.852'},{observed_at_ms:to,total_m3:'288.853'}]});
+    await page.getByRole('tab',{name:'Verlauf',exact:true}).click();const chart=page.locator('.reading-chart'),ticks=chart.locator('.reading-chart-time-tick');
+    await chart.locator('.reading-chart-detail').getByText(/288,853/).waitFor();await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));
+    const localTicks=await ticks.allTextContents();
+    if(width===1440){desktopCount=localTicks.length;assert(localTicks.includes('15:30')&&localTicks.includes('18:00'));assert(desktopCount>=6);}else{assert(localTicks.length<desktopCount);assert(localTicks.length>=1);}
+    let lastRight=-1;for(const tick of await ticks.evaluateAll(nodes=>nodes.map(el=>({time:Number(el.dataset.timeMs),x:el.getBoundingClientRect().x,right:el.getBoundingClientRect().right})))){assert(tick.time>=from&&tick.time<=to);assert(tick.x>=0&&tick.right<=width);assert(tick.x>=lastRight,'tick labels must not overlap');lastRight=tick.right;}
+    assert(await chart.locator('.reading-chart-gap-band').count()===1);
+    // October transition in Europe/Vienna: 02:00 happens twice. Both ticks
+    // must use actual elapsed time with distinct local UTC offsets.
+    if(width===1440){
+      const a=Date.parse('2026-10-25T01:45:00+02:00'),b=Date.parse('2026-10-25T03:15:00+01:00');
+      await page.clock.setFixedTime(new Date(b+600000));setChartData(id,{meter_id:id,points:[{observed_at_ms:a,total_m3:'288.85'},{observed_at_ms:b,total_m3:'288.86'}]});
+      await page.getByRole('button',{name:'Angezeigte Daten aktualisieren',exact:true}).click();await chart.locator('.reading-chart-detail').getByText(/288,86/).waitFor();
+      const labels=await ticks.allTextContents();assert(labels.some(l=>l.includes('02:00')&&l.includes('+2')));assert(labels.some(l=>l.includes('02:00')&&l.includes('+1')));assert.equal(new Set(labels).size,labels.length);await chart.locator('svg').focus();await page.keyboard.press('Home');assert.match(await chart.locator('.reading-chart-detail').innerText(),/GMT\+2/);await page.keyboard.press('End');assert.match(await chart.locator('.reading-chart-detail').innerText(),/GMT\+1/);
+    }
+    assert.equal(calls.length,0);
+  },{ingress,clock:true,timezoneId:'Europe/Vienna'});
 });

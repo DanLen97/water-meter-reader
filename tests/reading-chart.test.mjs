@@ -37,3 +37,31 @@ test('empty, flat, same-time and one-point states never fabricate trends or zero
   const flat=chartGeometry(parseSeries(series([point(now-300000,'17.42'),point(now,'17.42')]),meter),320);assert.equal(flat.points[0].y,flat.points[1].y);assert.equal(flat.ticks.length,1);
   const tied=chartGeometry(parseSeries(series([point(now,'17.42'),point(now,'17.43')]),meter),320);assert.equal(tied.points[0].x,tied.points[1].x);assert.equal(tied.line,'');assert.equal(nearestPoint(tied,tied.points[1].x,tied.points[1].y),1);
 });
+
+test('measurement and gap bands share exactly the broken line interval boundaries',()=>{
+  const data=parseSeries(series([point(now-4*3600000,'1'),point(now-4*3600000+300000,'2'),point(now-4*3600000+600000,'3'),point(now-300000,'4'),point(now,'5')]),meter);
+  const g=chartGeometry(data,720);
+  assert.deepEqual(g.measuredBands,[{from:g.points[0].x,to:g.points[2].x},{from:g.points[3].x,to:g.points[4].x}]);
+  assert.deepEqual(g.gapBands,[{from:g.points[2].x,to:g.points[3].x}]);
+  assert.equal(g.measuredBands[0].from,g.left);assert.equal(g.measuredBands.at(-1).to,g.right);
+  const single=chartGeometry(data.slice(0,1),720);assert.deepEqual(single.measuredBands,[]);assert.deepEqual(single.gapBands,[]);
+  const tied=chartGeometry(parseSeries(series([point(now,'1'),point(now,'2')]),meter),720);assert.deepEqual(tied.gapBands,[]);
+});
+test('local-time ticks are regular, within observed extent, and adapt to mobile width',()=>{
+  const from=new Date(2026,1,18,15,25).getTime(),to=new Date(2026,1,18,18,5).getTime();
+  const data=parseSeries(series([point(from,'288.853'),point(to,'288.854')]),meter);
+  const wide=chartGeometry(data,720),narrow=chartGeometry(data,280);
+  assert.deepEqual(wide.timeTicks.map(t=>[new Date(t.time).getHours(),new Date(t.time).getMinutes()]),[[15,30],[16,0],[16,30],[17,0],[17,30],[18,0]]);
+  assert(narrow.timeTicks.length<wide.timeTicks.length);assert(narrow.timeTicks.length>=1);
+  for(const g of [wide,narrow])for(const tick of g.timeTicks){assert(tick.time>=from&&tick.time<=to);assert(tick.x>=g.left&&tick.x<=g.right);}
+  const single=chartGeometry(data.slice(0,1),280);assert.deepEqual(single.timeTicks.map(t=>t.time),[from]);
+});
+
+test('regular five-minute accepted series highlights one missing confirmation but tolerates ordinary jitter',()=>{
+  const data=parseSeries(series([0,5,10,16.5,26.5,31.5,36.5].map((minute,i)=>point(now+minute*60000,String(i+1)))),meter);
+  const g=chartGeometry(data,720);
+  assert.deepEqual(g.gapBands,[{from:g.points[3].x,to:g.points[4].x}]);
+  assert.equal(g.line.match(/M/g).length,2);
+  // Two gaps provide too little evidence for a historical cadence inference.
+  const sparse=chartGeometry(data.slice(2,5),720);assert.deepEqual(sparse.gapBands,[]);
+});
