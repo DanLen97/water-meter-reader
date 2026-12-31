@@ -1202,7 +1202,7 @@ test('global MQTT settings are off by default, validate private broker and requi
 test('MQTT stale settings conflict requires explicit reload and never silently reuses credentials',async()=>{
   await withPage(400,'de-DE',async({page,haCalls,setHaConflict})=>{
     await page.getByRole('button',{name:'Home Assistant Integration'}).click();
-    await page.getByText('Es ist noch kein Modell für automatische Messungen ausgewählt und an realen Zählern qualifiziert. Aktivieren speichert nur die Freigabe; es garantiert keine Home-Assistant-Entitäten oder neue Ausgabe.',{exact:true}).waitFor();
+    await page.getByText('Nur die freigegebene V2-Messrichtlinie für acht bestätigte Walzen ohne Zeiger kann nach bestandenen Prüfungen Messwerte veröffentlichen. Aktivieren speichert nur die Freigabe; es garantiert keine Home-Assistant-Entitäten oder neue Ausgabe.',{exact:true}).waitFor();
     await page.getByLabel('MQTT-Broker-URL').fill('mqtt://192.168.5.10');
     setHaConflict();await page.getByRole('button',{name:'MQTT-Einstellungen speichern'}).click();
     await page.getByText('MQTT-Einstellungen wurden geändert. Lade den gespeicherten Stand neu und prüfe ihn.',{exact:true}).waitFor();
@@ -1433,7 +1433,7 @@ test('latest rejected optical hint and diagnostic images are visible in overview
     await page.getByText('Optischer Vorschlag (nicht bestätigt): 12,345678 m³',{exact:true}).waitFor();
     await page.locator('.last-attempt > summary').click();
     await page.getByText('Grund: Zeitbasis nicht für bestätigte Messungen qualifiziert',{exact:true}).waitFor();
-    await page.getByText('Das ist eine Sicherheitsvoraussetzung, kein Hinweis auf eine falsch eingestellte Uhr.',{exact:true}).waitFor();
+    await page.getByText('Die Zeitprüfung schützt die Messungen. Prüfe die Zeitsynchronisation des Hosts; diese Meldung allein beweist keine falsche Uhrzeit.',{exact:true}).waitFor();
     assert.equal(await page.locator('.readout').filter({hasText:'12,345678 m³'}).count(),0);
     for(const label of ['Originalbild','Erkennungs-Markierungen']){
       await page.getByRole('button',{name:label==='Originalbild'?'Original':'Erkennung',exact:true}).click();
