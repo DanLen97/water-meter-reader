@@ -33,6 +33,7 @@
 !reader/dial_calibration.py
 !web/recognition-diagnostic.mjs
 !web/reading-history.mjs
+!web/attempt-evidence.mjs
 !reader/wheel_phase.py
 !reader/wheel_phase_calibration.py
 !reader/phase_carry.py

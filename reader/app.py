@@ -361,6 +361,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     def reading_history_javascript():
         return asset("reading-history.mjs","application/javascript")
 
+    @app.get("/attempt-evidence.mjs")
+    def attempt_evidence_javascript():
+        return asset("attempt-evidence.mjs","application/javascript")
+
     @app.get("/healthz")
     def health():
         return {"status": "ok"}
