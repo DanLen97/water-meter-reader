@@ -191,8 +191,8 @@ def _legacy_mask(row):
             or evidence["acquisition_revision"]!=row["acquisition_revision"]):return None
     frame=evidence["frame"]
     if (frame["capture_digest"]!=row["sha256"] or frame["capture_sequence"]!=str(row["capture_sequence"])
-            or frame["frame_index"]!=row["frame_index"] or frame["aligned"] is not True or
-            tuple((d["region_id"],d["exponent"]) for d in frame["digits"])!=places):return None
+            or frame["frame_index"]!=row["frame_index"] or frame["aligned"] is not True
+            or frame["alignment_reason"]!="aligned" or tuple((d["region_id"],d["exponent"]) for d in frame["digits"])!=places):return None
     count=frame["center_count"]
     indexes=Counter(d["center_index"] for d in frame["digits"] if d["center_index"] is not None)
     if not integer(count,0,96) or len(indexes)>count:return None
@@ -211,9 +211,11 @@ def migrate_learning_display(db):
     if "suggested_display" not in {r[1] for r in db.execute("PRAGMA table_info(learning_examples)")}:
         db.execute("""ALTER TABLE learning_examples ADD COLUMN suggested_display TEXT
                       CHECK(suggested_display IS NULL OR length(suggested_display) BETWEEN 1 AND 20)""")
-    # Existing diagnostics retain at most 50 pairs globally, with up to 10
-    # frames each. Only the exact last frame of each retained pair is eligible;
-    # no images read, no current calibration or model, no inference at upgrade.
+    # Existing diagnostics retain at most 50 pairs per meter plus a separate
+    # global byte cap, with up to 10 frames each. Only the exact last frame of
+    # each retained pair is eligible; no images read, no current calibration
+    # or model, no inference at upgrade. Skip legacy derivation entirely if
+    # the bounded metadata query finds more than 500 candidate pairs.
     # Start with the small retained diagnostic table, then indexed exact
     # parent/example lookups; never scan all historical learning examples.
     frames=db.execute("""SELECT observation_id,frame_index,metadata FROM reading_digit_evidence d
@@ -308,7 +310,8 @@ _FIELDS="""id,status,revision,attempt_status,attempt_reason,attempt_completed_at
 def example_dto(row):
     display=row["suggested_display"]
     if (type(display) is not str or len(display)>MAX_DISPLAY_CHARS or
-            not re.fullmatch(r"[0-9?]{1,13}(?:\.[0-9?]{1,6})?",display)):
+            not re.fullmatch(r"[0-9?]{1,13}(?:\.[0-9?]{1,6})?",display) or
+            not any(c in "0123456789" for c in display)):
         display=None
     return {"id":row["id"],"status":row["status"],"revision":row["revision"],
             "attempt_status":row["attempt_status"],"attempt_reason":row["attempt_reason"],

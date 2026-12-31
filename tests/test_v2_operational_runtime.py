@@ -302,6 +302,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(learning.image(METER,eid),self.images[3])
         # Exact identity/placement failures abstain, never pick another frame.
         cases=[("frame","capture_digest","f"*64),("frame","capture_sequence",str(fence.first_sequence)),
+               ("frame","alignment_reason","alignment_failed"),
                ("root","calibration_revision","c"*64),("root","acquisition_revision","d"*64),
                ("root","meter_id","aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),("root","observation_id","bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
                ("digit","region_id","unassigned")]

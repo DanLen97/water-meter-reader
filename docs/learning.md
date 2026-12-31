@@ -54,7 +54,8 @@ pruning. Schema v14 adds this nullable field; existing pending examples can
 derive it only at upgrade from exact same-meter/observation/capture sequence
 and digest plus matching calibration/acquisition identities and captured
 place geometry in still-retained last-frame metadata. No label is changed;
-without trustworthy metadata the mask stays null.
+without trustworthy metadata the mask stays null. Legacy derivation is also
+skipped entirely if more than 500 candidate retained pairs are present.
 
 ## Review and export
 

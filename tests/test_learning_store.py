@@ -141,6 +141,18 @@ class LearningStoreTests(unittest.TestCase):
             self.assertLess(sum(abs(a-b) for a,b in zip(target,expected)),75)
         self.assertIsNone(render_learning_preview(JPEG,document))
 
+    def test_malformed_all_unknown_mask_is_unavailable_not_zeros(self):
+        from reader.learning_store import _display_mask
+        token=self.learning.configure(METER,0,True)["revision"]
+        self.assertTrue(self.append(self.record(),token))
+        example=self.learning.snapshot(METER)["examples"][0]
+        with self.store.connect() as db:
+            db.execute("UPDATE learning_examples SET suggested_display=? WHERE id=?",("?????.???",example["id"]))
+        self.assertIsNone(self.learning.snapshot(METER)["examples"][0]["suggested_display"])
+        # Positional scaling could add zeros outside the captured places,
+        # but with no actually recognized digit it must produce no mask.
+        self.assertIsNone(_display_mask(tuple((str(i),12-i) for i in range(8)),[None]*8))
+
     def test_caps_and_stale_geometry_do_not_change_mandatory_history(self):
         token=self.learning.configure(METER,0,True)["revision"]
         record=self.record(reject=True)
