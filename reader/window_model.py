@@ -23,7 +23,7 @@ class WindowRegion:
 
 @dataclass(frozen=True)
 class WindowDiagnosticObservation:
-    """Saved-reference display evidence; raw digits never reach phase carry."""
+    """Display-only optical evidence; raw digits never reach phase carry."""
     region_id: str
     exponent: int
     evidence: WheelPhaseEvidence
@@ -135,7 +135,7 @@ def _phase_evidence(digit_logits, phase_logits):
     raw = dict(raw_phase_tenth=top, group_mass=min(1.,group), missing_mass=phase[100], masses=masses)
     if p_digit == 10 or digit[p_digit] < .8:
         return WheelPhaseEvidence("uncertain", "window_digit_uncertain", **raw)
-    if phase[100] >= masses[top] or group < .8:
+    if phase[100] >= masses[top] or group < .8 or sum(value==masses[top] for value in masses)!=1:
         return WheelPhaseEvidence("uncertain", "window_phase_uncertain", **raw)
     settled = kind == "settled" and top == d*10
     transition = kind == "transition" and d*10+2 <= top <= d*10+8
@@ -156,7 +156,7 @@ def _phase_evidence(digit_logits, phase_logits):
 
 
 class WindowDiagnosticModel:
-    """A session loaded once. Only saved-reference diagnostic code consumes it."""
+    """A session loaded once for saved-reference and aligned live diagnostics."""
     def __init__(self, spec: WindowModelSpec, artifact: bytes, *, session_factory: Callable = _session):
         self.model_id = spec.model_id
         try:
@@ -194,6 +194,7 @@ class WindowDiagnosticModel:
             raise PhaseEngineUnavailable("Window diagnostic inference unavailable") from None
 
     def recognize_reference(self, image, configuration, deadline):
+        """Consume only a verified saved reference or aligned reference-space observation."""
         frame, geometry = confirmed_geometry(configuration)
         digits = geometry["digits"]
         def all_rejected(reason):

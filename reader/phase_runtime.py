@@ -116,6 +116,25 @@ def _plan(frame,geometry):
     return tuple(items),"ok"
 
 
+def _window_plan(frame,geometry):
+    # The window model consumes the bounding strip, including gaps between
+    # calibrated wheel cells. Mask and verify the whole strip, not just cells.
+    boxes=[_pixel_box(frame,region["rect"]) for region in geometry["digits"]]
+    if not boxes:
+        return None,"window_geometry_invalid"
+    strip=(min(b[0] for b in boxes),min(b[1] for b in boxes),
+           max(b[2] for b in boxes),max(b[3] for b in boxes))
+    if not all(_inside(frame,x,y,2) for x,y in _corners(strip)):
+        return None,"context_outside_reference"
+    parts=[_Crop("window",strip,strip,True)]
+    for region in geometry["dials"]:
+        cell=_pixel_box(frame,region["rect"])
+        if not all(_inside(frame,x,y,2) for x,y in _corners(cell)):
+            return None,"dial_outside_reference"
+        parts.append(_Crop(region["id"],cell,cell,False))
+    return tuple(parts),"ok"
+
+
 def _mask(frame,box):
     left,top,right,bottom=box
     x=left*NORMALIZED//frame.width
@@ -126,20 +145,25 @@ def _mask(frame,box):
 
 
 def align_phase_observation(reference:VerifiedJpeg,observation:VerifiedJpeg,configuration:dict):
-    """Mask full changing contexts and align only actual source pixels.
+    """Align actual doubled wheel contexts and dials, never canvas padding."""
+    return _align_context_observation(reference,observation,configuration,_plan)
 
-    Returns AlignmentResult, canonical aligned image or None, and crop plan
-    or None. The original-cell-only alignment path is insufficient here:
-    doubled wheel contexts must be masked during matching, and every full
-    context corner must stay in the actual transformed observation footprint.
-    """
+
+def align_window_observation(reference:VerifiedJpeg,observation:VerifiedJpeg,configuration:dict):
+    """Align the full real window strip (including wheel gaps) and dials."""
+    return _align_context_observation(reference,observation,configuration,_window_plan)
+
+
+def _align_context_observation(reference,observation,configuration,plan_builder):
+    """Mask and verify every sampled changing context, with common transform bounds."""
+
     try:
         frame,geometry=confirmed_geometry(configuration)
         if configuration["reference"]!={"digest":reference.digest,"width":reference.width,"height":reference.height}:
             return AlignmentResult(False,"unconfirmed_reference"),None,None
         if (reference.width,reference.height)!=(observation.width,observation.height):
             return AlignmentResult(False,"unsupported_canvas"),None,None
-        plan,reason=_plan(frame,geometry)
+        plan,reason=plan_builder(frame,geometry)
         if plan is None:
             return AlignmentResult(False,reason),None,None
         upright_ref=oriented_image(reference,configuration["orientation"])

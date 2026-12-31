@@ -74,6 +74,8 @@ class SyntheticSession:
             outputs["presence"][0,19]=20
         if self.bad_output=="unmatched":
             outputs["presence"][0,15]=-20
+        if self.bad_output=="tied_phase":
+            outputs["phase"][0,71,15]=20
         if self.bad_output=="low_phase":
             outputs["phase"][0,100,15]=20
         if self.bad_output=="unknown_digit":
@@ -201,12 +203,13 @@ class ModelTests(unittest.TestCase):
                 self.assertEqual(stock.calls,0)
                 self.assertEqual(client.get(path).json(),config)
                 self.assertEqual(client.get(path.removesuffix("/configuration")).json()["mode"],"demo")
-                session.bad_output="low_phase"
-                row=client.post(path+"/test-recognition",json=body).json()["regions"][0]
-                self.assertEqual(row["status"],"uncertain")
-                self.assertIsNone(row["candidate"])
-                self.assertEqual(row["raw_candidate"],7)
-                self.assertAlmostEqual(row["raw_confidence"],1.)
+                for uncertain_phase in ("low_phase","tied_phase"):
+                    session.bad_output=uncertain_phase
+                    row=client.post(path+"/test-recognition",json=body).json()["regions"][0]
+                    self.assertEqual(row["status"],"uncertain")
+                    self.assertIsNone(row["candidate"])
+                    self.assertEqual(row["raw_candidate"],7)
+                    self.assertAlmostEqual(row["raw_confidence"],1.)
                 for bad in ("unknown_digit","tied_digit"):
                     session.bad_output=bad
                     row=client.post(path+"/test-recognition",json=body).json()["regions"][0]

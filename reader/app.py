@@ -26,7 +26,7 @@ from .tesseract_roller import TesseractDigitEngine
 from .wheel_phase import WheelPhaseEngine, UnavailableWheelPhaseEngine
 from .window_model import WindowDiagnosticModel, configured_window_model
 from .configuration import ConfigurationConflict
-from .scheduler_runtime import AcquisitionRuntime, system_sample
+from .scheduler_runtime import AcquisitionRuntime, WindowDiagnosticVision, system_sample
 from .phase_runtime import PhaseVision
 from .mqtt_settings import MqttSettingsStore, mqtt_settings_router
 from .mqtt_runtime import MqttRuntime
@@ -166,8 +166,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     recognition_engine = digit_engine if digit_engine is not None else TesseractDigitEngine(
         Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata"))
     wheel_engine = phase_engine if phase_engine is not None else UnavailableWheelPhaseEngine()
-    # The optional window package is diagnostic-only. It is never passed to
-    # scheduled acquisition, qualification, the reading store or MQTT output.
+    # The optional window package is diagnostic-only, including acquisition.
+    # Its raw output never qualifies contributions or enters MQTT output.
     if window_model is None and phase_engine is None:
         window_model = configured_window_model()
 
@@ -212,7 +212,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if start_scheduler:
             runtime=AcquisitionRuntime(store,readings,
                 capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
-                recognize=scheduled_recognize if scheduled_recognize is not None else PhaseVision(UnavailableWheelPhaseEngine()),
+                recognize=scheduled_recognize if scheduled_recognize is not None else
+                    (WindowDiagnosticVision(window_model) if window_model is not None else PhaseVision(UnavailableWheelPhaseEngine())),
                 sample=scheduled_sample,image_slots=image_slots,vision_slots=proposal_slots)
             await refresh_runtime()
             task=asyncio.create_task(runtime.scheduler.run())

@@ -29,7 +29,7 @@ from .reading_store import AttemptFence, DiagnosticPair, ReadingConflict, Readin
 from .roller import EngineUnavailable, RollerPolicy
 from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, GuardedLease, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
 from .vision import align_observation
-from .phase_runtime import PhaseVision
+from .phase_runtime import PhaseVision, align_window_observation
 from .store import MAX_ENABLED_METERS
 from .volume import parse_m3, MAX_VOLUME_ML
 
@@ -129,7 +129,8 @@ async def _blocking(fn, *args, **kwargs):
         raise
 
 
-def _diagnostic_overlay(observation: VerifiedJpeg, aligned: Image.Image | None, config: dict, reason: str) -> VerifiedJpeg:
+def _diagnostic_overlay(observation: VerifiedJpeg, aligned: Image.Image | None, config: dict, reason: str,
+                        *, raw_digits: dict[str, int | None] | None = None) -> VerifiedJpeg:
     # If alignment is unavailable, the raw orientation is shown without ROI
     # boxes. Do not depict an invented registration or inferred reading.
     if aligned is None:
@@ -144,8 +145,13 @@ def _diagnostic_overlay(observation: VerifiedJpeg, aligned: Image.Image | None, 
             r=region["rect"]; w,h=preview.size
             coords=(r["x"]*w//1_000_000,r["y"]*h//1_000_000,(r["x"]+r["width"])*w//1_000_000,(r["y"]+r["height"])*h//1_000_000)
             draw.rectangle(coords,outline=(255,200,40),width=2)
+            if raw_digits is not None and region["id"] in raw_digits:
+                digit=raw_digits[region["id"]]
+                draw.text((coords[0]+3,max(20,coords[1]+3)),"?" if digit is None else str(digit),
+                          fill="white",stroke_width=2,stroke_fill="black")
     draw.rectangle((0,0,preview.width,18),fill=(28,33,36))
-    draw.text((4,3),"Diagnostic only: "+reason[:48],fill="white")
+    heading="Diagnostic only: " if raw_digits is None else "Raw digit diagnostic only: "
+    draw.text((4,3),heading+reason[:48],fill="white")
     output=io.BytesIO();preview.save(output,"JPEG",quality=80,exif=b"")
     return verify_jpeg(output.getvalue())
 
@@ -189,6 +195,44 @@ class LocalVision:
         reason=alignment.reason if aligned is None else "local_recognition"
         overlay=_diagnostic_overlay(observation,aligned,config,reason)
         return FrameEvidence(evidence.regions,evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side,overlay)
+
+
+class WindowDiagnosticVision:
+    """Opt-in observed-window diagnostics; no resolver or qualified output seam.
+
+    The already prepared fence and bounded optical registration must be valid
+    before model inference. Raw classifier output can annotate the retained
+    diagnostic overlay, but all consensus contributions stay unknown.
+    """
+    def __init__(self,model):
+        self.model=model
+
+    def __call__(self,reference,observation,config,*,fence,deadline,make_overlay=True):
+        if time.monotonic()>=deadline:
+            raise AttemptFailure("evaluation_timeout")
+        PhaseVision._check_fence(reference,config,fence)
+        if verify_jpeg(observation.data)!=observation:
+            raise AttemptFailure("image_invalid")
+        alignment,aligned,_=align_window_observation(reference,observation,config)
+        if time.monotonic()>=deadline:
+            raise AttemptFailure("evaluation_timeout")
+        raw_digits={region["id"]:None for region in config["digits"]}
+        reason=alignment.reason
+        if aligned is not None:
+            observed=self.model.recognize_reference(aligned,config,deadline)
+            if time.monotonic()>=deadline:
+                raise AttemptFailure("evaluation_timeout")
+            for item in observed:
+                if item.region_id in raw_digits and type(item.raw_candidate) is int and 0<=item.raw_candidate<=9:
+                    raw_digits[item.region_id]=item.raw_candidate
+            reason="unqualified window model"
+            if all(value is None for value in raw_digits.values()):
+                reason="window evidence unavailable"
+        overlay=_diagnostic_overlay(observation,aligned,config,reason,raw_digits=raw_digits) if make_overlay else None
+        if time.monotonic()>=deadline:
+            raise AttemptFailure("evaluation_timeout")
+        return FrameEvidence(tuple(RegionEvidence(region["id"],None,None,"unknown")
+                                   for region in config["digits"]+config["dials"]),None,False,overlay=overlay)
 
 
 def safe_camera(policy: CameraPolicy):
@@ -358,8 +402,12 @@ class AcquisitionRuntime:
                         deadline=deadline,make_overlay=index==len(observations)-1)
                     converted.append(evidence)
                 else:
-                    evidence=(adapter(reference,observation.image,config,deadline=deadline)
-                              if isinstance(adapter,LocalVision) else adapter(reference,observation.image,config))
+                    if isinstance(adapter,WindowDiagnosticVision):
+                        evidence=adapter(reference,observation.image,config,fence=fence,deadline=deadline,
+                                         make_overlay=index==len(observations)-1)
+                    else:
+                        evidence=(adapter(reference,observation.image,config,deadline=deadline)
+                                  if isinstance(adapter,LocalVision) else adapter(reference,observation.image,config))
                     if not isinstance(evidence,FrameEvidence):raise AttemptFailure("invalid_evidence",retryable=False)
                     converted.append(Frame(fence.snapshot.meter_id,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
                         fence.capture_id(observation.sequence),observation.sequence,observation.sample.utc_ms,evidence.regions,
