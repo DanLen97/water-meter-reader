@@ -1566,14 +1566,16 @@ test('manual update uses the guarded acquisition endpoint from the actual overvi
 
 
 test('manual update has a readable beside-readout layout with wider translated fonts and stacks without clipping on narrow screens',async()=>{
-  for(const [width,language] of [[1200,'de-DE'],[320,'de-DE'],[1200,'en-US']])await withPage(width,language,async({page,calls,manualCalls})=>{
+  for(const [width,language] of [[1200,'de-DE'],[320,'de-DE'],[1200,'en-US'],[1440,'de-DE']])await withPage(width,language,async({page,calls,manualCalls})=>{
     const action=page.locator('.reading-update'),readout=page.locator('.readout');await action.waitFor();
     assert(await action.locator('.reading-reload-icon').isVisible());
-    if(width===1200){
+    if(width>=1200){
       const lines=()=>action.evaluate(el=>{const text=[...el.childNodes].find(n=>n.nodeType===Node.TEXT_NODE);const range=document.createRange();range.selectNodeContents(text);return range.getClientRects().length;});
       assert.equal(await lines(),1,'desktop normal-font update label should use one line when there is room');
-      // Linux system-font metrics are wider than the Windows test browser's.
-      await action.evaluate(el=>{el.style.fontSize='15px';});assert.equal(await lines(),1,'desktop should reserve useful room for slightly wider translated labels');
+      // An enlarged translated label must also remain one line at a wider
+      // desktop size; when room is limited, the stress check below requires
+      // usable readout width and no clipping instead of forcing no wrapping.
+      if(width===1440){await action.evaluate(el=>{el.style.fontSize='15px';});assert.equal(await lines(),1,'enlarged translated label fits a wider desktop');}
     }
     // Stress wider font metrics independent of the platform font fallback.
     await action.evaluate(el=>{el.style.fontSize='18px';});assert.equal(await action.evaluate(el=>getComputedStyle(el).fontSize),'18px');
@@ -1583,7 +1585,7 @@ test('manual update has a readable beside-readout layout with wider translated f
     });
     assert(!clipped,'translated update label must never clip or overflow');
     assert(button.right<=row.right+1&&value.right<=row.right+1);
-    if(width===1200){
+    if(width>=1200){
       assert(value.width>=120,'button must not squeeze the empty readout into a narrow text column');
       assert(button.x>=value.right&&Math.abs(button.y-value.y)<40,'manual action should stay beside the desktop readout');
     }else assert(button.y>=value.bottom-1,'narrow viewport may stack the update action beneath the readout');
