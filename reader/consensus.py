@@ -9,10 +9,11 @@ from enum import StrEnum
 from typing import Literal
 
 from .volume import MAX_VOLUME_ML
-from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY
 from .physics_context import bound_proof
 from .last_center import bound_proof as bound_last_center_proof
 from .roller_corroboration import bound_proof as bound_roller_proof
+from .manual_bootstrap import bound_proof as bound_bootstrap_proof
 
 _MS_PER_HOUR = 3_600_000
 _PPM_MAX = 1_000_000
@@ -34,6 +35,7 @@ class Status(StrEnum):
 
 class Reason(StrEnum):
     COHERENT = "coherent_complete_burst"
+    MANUAL_BOOTSTRAP = "manual_bootstrap_burst"
     ROLLER_CORROBORATED = "roller_corroborated_burst"
     BASELINE_REQUIRED = "manual_baseline_required"
     INVALID_BASELINE = "invalid_baseline"
@@ -191,7 +193,7 @@ class Policy:
             raise ValueError("Policy requires explicit positive quality thresholds")
         if self.min_spacing_ms * (self.frame_count - 1) > self.max_burst_span_ms:
             raise ValueError("Burst timing policy cannot permit the required captures")
-        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id):
+        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id,V2_BOOTSTRAP_POLICY.policy_id):
             raise ValueError("Unknown operational evidence policy")
 
 
@@ -382,7 +384,7 @@ def _corroborates(provisional: Provisional | None, snapshot: Snapshot, layout: L
 
 
 def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy: Policy,
-                   provisional: Provisional | None = None, *, physics_context=None,last_center_context=None,roller_context=None) -> Decision:
+                   provisional: Provisional | None = None, *, physics_context=None,last_center_context=None,roller_context=None,bootstrap_context=None) -> Decision:
     """Evaluate complete coherent captures against the prior confirmed value.
 
     The acquisition seam supplies fresh, independently captured IDs/timestamps.
@@ -411,6 +413,16 @@ def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy:
     if _same_provisional_context(provisional, snapshot, layout, policy) and any(
             frame.capture_id in provisional.capture_ids for frame in attempt.frames):
         return reject(Reason.REPLAY)
+    if policy.adapter_policy_id==V2_BOOTSTRAP_POLICY.policy_id:
+        if physics_context is not None or last_center_context is not None or roller_context is not None or provisional is not None:
+            return reject(Reason.REGION_UNRESOLVED)
+        proof=bound_bootstrap_proof(bootstrap_context,snapshot,layout,attempt,policy)
+        if proof is None:return reject(Reason.REGION_UNRESOLVED)
+        frame=attempt.frames[proof.observation_index]
+        accepted=AcceptedReading(snapshot.meter_id,snapshot.calibration_revision,snapshot.acquisition_revision,
+            proof.raw_ml,proof.raw_ml,frame.observed_at_ms,frame.capture_id,frame.capture_sequence)
+        return Decision(Status.ACCEPTED,Reason.MANUAL_BOOTSTRAP,watermark,accepted)
+    if bootstrap_context is not None:return reject(Reason.REGION_UNRESOLVED)
     if policy.adapter_policy_id==V2_ROLLER_POLICY.policy_id:
         if physics_context is not None or last_center_context is not None or provisional is not None:
             return reject(Reason.REGION_UNRESOLVED)

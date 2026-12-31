@@ -250,7 +250,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertNotIn("partial_corroboration",dto["last_accepted"])
         self.assertNotIn("partial_corroboration",dto["latest_attempt"])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],15)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],16)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM reading_last_center_evidence").fetchone()[0],0)
 
     def test_context_writer_rederives_bound_proof_and_mqtt_revalidates(self):
@@ -320,7 +320,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),old)
         self.assertNotIn("roller_corroboration",self.readings.overview(METER)["last_accepted"])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],15)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],16)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM reading_roller_evidence").fetchone()[0],0)
 
     def test_v9_migration_does_not_invent_clock_anchor_for_old_v1_events(self):
@@ -384,7 +384,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],15)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],16)
             self.assertEqual(tuple(db.execute("SELECT duration_ms,model_score_ppm FROM reading_attempts").fetchone()),(None,None))
 
     def test_exact_registry_and_confirmed_physical_scope(self):
@@ -411,7 +411,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],15)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],16)
             self.assertEqual(tuple(db.execute("SELECT provenance,accepted_digests FROM last_accepted").fetchone()),(None,None))
 
     def test_provenance_required_raw_gates_static_burst_and_accepted_pair(self):

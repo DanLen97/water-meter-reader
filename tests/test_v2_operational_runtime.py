@@ -71,6 +71,11 @@ class EightDigitSession(SyntheticSession):
                     outputs['digit'][0,digit,center]=-20;outputs['digit'][0,10,center]=20
                 elif fault=="conflict":
                     outputs['digit'][0,digit,center]=0;outputs['digit'][0,3,center]=1
+                elif fault in ("bootstrap_weak","bootstrap_strong"):
+                    import math
+                    probability=.8859 if fault=="bootstrap_weak" else .9521
+                    outputs['digit'][0,digit,center]=math.log(probability/(1-probability))
+                    outputs['digit'][0,3,center]=0
                 elif fault=="weak":
                     outputs['digit'][0,digit,center]=1;outputs['digit'][0,3,center]=0
             # Phase head deliberately diffuse; raw class alone can be used by
@@ -461,6 +466,74 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_large_rotated_reference_over_cap_keeps_metadata_and_acceptance(self):
         await self.rotated_reference_sheet_case(3,[True,True,False])
+
+    async def test_manual_bootstrap_actual_model_and_restart_no_chaining(self):
+        await self._bootstrap_actual(1)
+
+    async def test_manual_bootstrap_strong_first_actual_timestamp(self):
+        await self._bootstrap_actual(0)
+
+    async def _bootstrap_actual(self,strong_index):
+        from reader.operational_identity import V2_BOOTSTRAP_POLICY
+        from reader.mqtt_settings import MqttSettingsStore
+        from reader.mqtt_runtime import publication_snapshot
+        owner=self
+        class CheckedStore(CommittingStore):
+            def record(self,fence,decision,*,lease_check,**kwargs):
+                proof=kwargs.get("bootstrap_context")
+                if proof is not None:
+                    for invalid in (None,replace(proof,baseline_ms=proof.baseline_ms-1),
+                        replace(proof,started_mono_ms=proof.started_mono_ms-1),
+                        replace(proof,identity=replace(proof.identity,manual_event="old")),
+                        replace(proof,clock_verified=False),
+                        replace(proof,frames=(replace(proof.frames[0],digest="a"*64),proof.frames[1]))):
+                        owner.assertFalse(ReadingStore.record(self,fence,decision,lease_check=lease_check,**{**kwargs,"bootstrap_context":invalid}))
+                return super().record(fence,decision,lease_check=lease_check,**kwargs)
+        self.readings=CheckedStore(self.store)
+        cfg=self.store.get_configuration(METER)
+        op={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**op,"frames_per_attempt":2,"baseline_m3":"0.001","ha_included":True},"confirm_baseline":True})
+        self.clock.advance(5)
+        faults=((2+strong_index,7,"bootstrap_strong"),(3-strong_index,7,"bootstrap_weak"))
+        fence,decision,allowed,record=await self.execute(frame_indexes=(1,2),roller_faults=faults,duplicate=True)
+        self.assertTrue(allowed);self.assertEqual(decision.reason,Reason.REPLAY)
+        self.assertIsNone(self.readings.last_accepted(METER))
+        self.clock.advance(5)
+        fence,decision,allowed,record=await self.execute(frame_indexes=(1,2),roller_faults=faults)
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        self.assertEqual(decision.reason,Reason.MANUAL_BOOTSTRAP)
+        self.assertEqual(decision.candidates,())
+        event=self.readings.last_accepted(METER)
+        self.assertEqual(event.provenance,V2_BOOTSTRAP_POLICY.serialized)
+        self.assertEqual(event.raw_ml,1000)
+        self.assertEqual(event.capture_sequence,fence.first_sequence+strong_index)
+        self.assertEqual(event.observed_at_ms,record["bootstrap_context"].frames[strong_index].time_ms)
+        self.assertEqual(decision.watermark.sequence,fence.last_sequence)
+        dto=self.readings.overview(METER)
+        self.assertTrue(dto["last_accepted"]["manual_bootstrap"])
+        self.assertTrue(dto["latest_attempt"]["manual_bootstrap"])
+        timings=dto["latest_attempt"]["stage_timings_ms"]
+        self.assertEqual(sum(timings.values()),dto["latest_attempt"]["duration_ms"])
+        self.assertIn("recognition",timings)
+        self.assertTrue(885890<=dto["latest_attempt"]["bootstrap_weak_score_ppm"]<=885910)
+        detail=self.readings.digit_evidence(METER,event.observation_id)
+        self.assertIsNotNone(detail);self.assertEqual(detail["policy_id"],V2_BOOTSTRAP_POLICY.policy_id)
+        self.assertEqual(detail["frames"][1-strong_index]["digits"][-1]["reason"],"low_raw_score")
+        settings=MqttSettingsStore(self.store.path);settings.initialize()
+        settings.patch(settings.public()["revision"],{"url":"mqtt://192.168.10.2","enabled":True})
+        output=lambda:next(m for m in publication_snapshot(settings,lambda _:True,operational_identity=V2_OPERATIONAL_POLICY)[1].meters if m.meter_id==METER)
+        self.assertFalse(output().publication_allowed)
+        with self.store.connect() as db:self.assertEqual(db.execute("SELECT COUNT(*) FROM reading_bootstrap_evidence").fetchone()[0],1)
+        self.clock.advance(5)
+        fence,decision,allowed,record=await self.execute(frame_indexes=(3,4),roller_faults=faults)
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+        self.assertIsNone(fence.bootstrap_identity);self.assertIsNone(fence.context_latest)
+        self.assertEqual(self.readings.last_accepted(METER),event)
+        self.clock.advance(5)
+        _,decision,allowed,_=await self.execute(frame_indexes=(5,6))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(self.readings.last_accepted(METER).provenance,V2_OPERATIONAL_POLICY.serialized)
+        self.assertTrue(output().publication_allowed)
 
     async def test_last_center_actual_model_rejects_initial_and_nonqualifying_partial(self):
         self.readings=CommittingStore(self.store)

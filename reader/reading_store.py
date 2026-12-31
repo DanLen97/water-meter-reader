@@ -27,8 +27,8 @@ from .consensus import (
 from .images import VerifiedJpeg, verify_jpeg
 from .digit_evidence import (CapturedDigitEvidence, MAX_FRAMES, MAX_SHEET_BYTES,
                              prepare_retained_frames, evidence_envelope, verified_sheet)
-from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY, operational_layout_supported
-from .digit_evidence import contextualize_retained_frames,label_last_center_frames,label_roller_frames
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY, operational_layout_supported
+from .digit_evidence import contextualize_retained_frames,label_last_center_frames,label_roller_frames,label_bootstrap_frames
 from .physics_context import (Identity as ContextIdentity,Prior as ContextPrior,Context as PhysicsContext,
     operational_limits,context_proof,native_attempt,serialize_context,deserialize_context)
 from .last_center import (LastCenterContext,last_center_proof,native_attempt as last_center_attempt,
@@ -36,6 +36,7 @@ from .last_center import (LastCenterContext,last_center_proof,native_attempt as 
 from .consensus import Policy,evaluate_burst
 from .roller_corroboration import RollerContext,roller_proof,native_attempt as roller_attempt,serialize_context as serialize_roller,deserialize_context as deserialize_roller
 from .window_operational import roller_bounds
+from .manual_bootstrap import BootstrapContext,bootstrap_proof,serialize_context as serialize_bootstrap,deserialize_context as deserialize_bootstrap
 from .store import Store
 from .volume import MAX_VOLUME_ML
 from .attempt_timing import MAX_ATTEMPT_DURATION_MS, STAGES, normalize_stages
@@ -181,6 +182,8 @@ class AttemptFence:
     context_latest: ContextPrior | None = None
     context_anchor: ContextPrior | None = None
     clock_session: str | None = None
+    bootstrap_identity: ContextIdentity | None = None
+    bootstrap_start: tuple[int,int] | None = None
 
     def capture_id(self, sequence: int) -> str:
         if not _integer(sequence,self.first_sequence,self.last_sequence):
@@ -305,6 +308,13 @@ def create_roller_evidence_table(db):
         observation_index INTEGER NOT NULL CHECK(typeof(observation_index)='integer' AND observation_index IN (0,1)),
         sources TEXT NOT NULL CHECK(length(sources)=17))""")
     db.execute("CREATE INDEX IF NOT EXISTS roller_by_meter ON reading_roller_evidence(meter_id)")
+
+
+def create_bootstrap_evidence_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS reading_bootstrap_evidence(
+        observation_id TEXT PRIMARY KEY, meter_id TEXT UNIQUE NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+        proof TEXT NOT NULL CHECK(length(proof) BETWEEN 1 AND 32768),
+        proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256)=64))""")
 
 
 def create_context_evidence_table(db):
@@ -728,6 +738,37 @@ def roller_event_valid(db,event,context):
     return True
 
 
+def _bootstrap_identity(db,context,row):
+    if (row is None or not context.operational_layout or context.frame_count!=2 or context.layout.capacity_ml is not None
+            or (row["raw_ml"],row["total_ml"],row["observed_at_ms"])!=(context.manual_raw_ml,context.manual_raw_ml,context.manual_at_ms)
+            or _last(db,context.meter_id) is not None
+            or db.execute("SELECT 1 FROM accepted_history WHERE meter_id=? LIMIT 1",(context.meter_id,)).fetchone()
+            or db.execute("SELECT 1 FROM reading_bootstrap_evidence WHERE meter_id=?",(context.meter_id,)).fetchone()):
+        return None
+    return _physics_identity(context)
+
+
+def _verify_bootstrap(db,fence,context,row,decision,evidence,completed,digests):
+    identity=_bootstrap_identity(db,context,row)
+    if (identity is None or identity!=fence.bootstrap_identity or type(evidence) is not BootstrapContext or evidence.identity!=identity
+            or evidence.clock_session!=fence.clock_session or evidence.bounds!=context.roller_geometry
+            or (evidence.started_ms,evidence.started_mono_ms)!=fence.bootstrap_start
+            or (evidence.baseline_ml,evidence.baseline_ms)!=(context.manual_raw_ml,context.manual_at_ms)
+            or evidence.limits!=operational_limits(context.layout,context.frame_count,context.max_ml_per_hour)
+            or evidence.completed_ms!=completed):
+        return None
+    proof=bootstrap_proof(evidence)
+    if (proof is None or tuple(f.digest for f in evidence.frames)!=digests
+            or tuple(f.sequence for f in evidence.frames)!=tuple(range(fence.first_sequence,fence.last_sequence+1))
+            or any(f.capture_id!=fence.capture_id(f.sequence) for f in evidence.frames)):return None
+    p=evidence.limits
+    policy=Policy(p.max_ml_per_hour,p.frame_count,900000,900000,p.min_spacing_ms,p.max_span_ms,p.max_age_ms,
+        p.long_gap_ms,min(MAX_VOLUME_ML,max(1,p.resolution_ml*10)),300000,min(MAX_VOLUME_ML,max(1,p.resolution_ml*2)),V2_BOOTSTRAP_POLICY.policy_id)
+    if (not isinstance(decision,Decision) or decision.status!=Status.ACCEPTED or
+            evaluate_burst(fence.snapshot,fence.layout,roller_attempt(evidence,fence.layout),policy,bootstrap_context=evidence)!=decision):return None
+    return proof
+
+
 def _check_bound(fence,context,row):
     return (row is not None and row["active_attempt_id"]==fence.observation_id
             and row["active_acquisition"]==context.acquisition_revision
@@ -785,12 +826,12 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason,proven
         return ("provisional" if decision.status==Status.CORROBORATION_REQUIRED else "rejected",
                 decision.reason.value,watermark,None,candidate_raw,quality)
     reading=decision.accepted
-    if provenance==V2_ROLLER_POLICY:
+    if provenance in (V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY):
         # The already rederived durable proof authorizes a fused reading,
         # not a complete candidate. Retain the actual accepted value/time and
         # consume both captures without inventing any native candidate.
         prior=fence.snapshot.confirmed
-        if (not isinstance(reading,AcceptedReading) or decision.candidates or decision.reason!=Reason.ROLLER_CORROBORATED
+        if (not isinstance(reading,AcceptedReading) or decision.candidates or decision.reason!=(Reason.MANUAL_BOOTSTRAP if provenance==V2_BOOTSTRAP_POLICY else Reason.ROLLER_CORROBORATED)
                 or decision.provisional is not None or reading.meter_id!=context.meter_id
                 or reading.calibration_revision!=context.layout.calibration_revision or reading.acquisition_revision!=context.acquisition_revision
                 or not _integer(reading.capture_sequence,fence.first_sequence,fence.last_sequence)
@@ -861,8 +902,9 @@ class ReadingStore:
             create_context_evidence_table(db)
             create_last_center_evidence_table(db)
             create_roller_evidence_table(db)
+            create_bootstrap_evidence_table(db)
 
-    def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None,clock_session=None)->AttemptFence:
+    def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None,clock_session=None,bootstrap_start=None)->AttemptFence:
         """Reserve never-reused capture sequences and snapshot current eligibility.
 
         A new reservation supersedes an unfinished earlier reservation. The
@@ -903,7 +945,9 @@ class ReadingStore:
             latest,anchor=_physics_priors(db,context,row,clock_session) if self._operational_identity==V2_OPERATIONAL_POLICY else (None,None)
             return AttemptFence(oid,generation,context.source_revision,context.reference_digest,
                     context.geometry_revision,context.manual_event_id,first,final,_snapshot(context,row),context.layout,
-                    previous.accepted_digests if previous else (),latest,anchor,clock_session if _clock_session(clock_session) else None)
+                    previous.accepted_digests if previous else (),latest,anchor,clock_session if _clock_session(clock_session) else None,
+                    _bootstrap_identity(db,context,row) if self._operational_identity==V2_OPERATIONAL_POLICY and _clock_session(clock_session) else None,
+                    bootstrap_start if type(bootstrap_start) is tuple and len(bootstrap_start)==2 and all(_integer(v) for v in bootstrap_start) else None)
 
     def confirm_resume(self,meter_id,generation,reference_digest,manual_event_id,previous_observation_id):
         """Explicit owner-reviewed physical replacement/resume, not a reading.
@@ -935,7 +979,7 @@ class ReadingStore:
                lease_check:Callable[[],bool],diagnostic:DiagnosticPair|None=None,
                provenance:OperationalIdentity|None=None,accepted_digests:tuple[str,...]=(),
                duration_ms:int|None=None,physics_context:PhysicsContext|None=None,clock_session=None,clock_monotonic_ms=None,
-               last_center_context:LastCenterContext|None=None,roller_context:RollerContext|None=None,
+               last_center_context:LastCenterContext|None=None,roller_context:RollerContext|None=None,bootstrap_context:BootstrapContext|None=None,
                stage_timings_ms:dict|None=None)->bool:
         """Atomically consume an outcome. False means stale/already committed.
 
@@ -973,13 +1017,13 @@ class ReadingStore:
             # persisted layout and never accept with missing or foreign metadata.
             if provenance is not None and (type(provenance) is not OperationalIdentity
                     or self._operational_identity!=V2_OPERATIONAL_POLICY
-                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY) or not context.operational_layout):
+                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY) or not context.operational_layout):
                 return False
             if (isinstance(decision,Decision) and decision.status==Status.ACCEPTED
-                    and self._operational_identity is not None and provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY)):
+                    and self._operational_identity is not None and provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY)):
                 return False
             if clock_session is not None and (not _clock_session(clock_session) or clock_session!=fence.clock_session
-                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY) or not _integer(clock_monotonic_ms)):
+                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY) or not _integer(clock_monotonic_ms)):
                 return False
             if clock_monotonic_ms is not None and clock_session is None:return False
             if provenance==V2_CONTEXT_POLICY:
@@ -1001,6 +1045,11 @@ class ReadingStore:
                 fused=_verify_roller(db,fence,context,row,decision,roller_context,completed_at_ms,accepted_digests)
                 if fused is None or roller_context.frames[fused.observation_index].monotonic_ms!=clock_monotonic_ms:return False
             elif roller_context is not None:return False
+            if provenance==V2_BOOTSTRAP_POLICY:
+                if clock_session is None:return False
+                bootstrap=_verify_bootstrap(db,fence,context,row,decision,bootstrap_context,completed_at_ms,accepted_digests)
+                if bootstrap is None or bootstrap_context.frames[bootstrap.observation_index].monotonic_ms!=clock_monotonic_ms:return False
+            elif bootstrap_context is not None:return False
             status,reason,watermark,event,candidate_raw,quality=_decision_fields(
                 fence,context,decision,completed_at_ms,failed_reason,provenance)
             # Real native acceptance must bind one distinct verified capture
@@ -1059,6 +1108,10 @@ class ReadingStore:
                 db.execute("INSERT INTO reading_roller_evidence VALUES(?,?,?,?,?,?,?,?)",(event.observation_id,event.meter_id,
                     encoded_roller,hashlib.sha256(encoded_roller.encode()).hexdigest(),fused.minimum_raw_score_ppm,
                     fused.last_score_ppm,fused.observation_index,json.dumps(fused.sources,separators=(",",":"))))
+            if event is not None and provenance==V2_BOOTSTRAP_POLICY:
+                encoded_bootstrap=serialize_bootstrap(bootstrap_context)
+                db.execute("INSERT INTO reading_bootstrap_evidence VALUES(?,?,?,?)",(event.observation_id,event.meter_id,
+                    encoded_bootstrap,hashlib.sha256(encoded_bootstrap.encode()).hexdigest()))
             db.execute("""UPDATE reading_state SET raw_ml=?,total_ml=?,observed_at_ms=?,watermark_sequence=?,
                           watermark_at_ms=?,active_attempt_id=NULL,active_acquisition=NULL,consecutive_failures=?
                           WHERE meter_id=?""",
@@ -1125,11 +1178,11 @@ class ReadingStore:
                 event=_event(db.execute("SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?",
                                         (meter_id,observation_id)).fetchone())
                 if attempt["status"]=="accepted":
-                    if (event is None or event.provenance not in (V2_OPERATIONAL_POLICY.serialized,V2_CONTEXT_POLICY.serialized,V2_LAST_CENTER_POLICY.serialized,V2_ROLLER_POLICY.serialized)
+                    if (event is None or event.provenance not in (V2_OPERATIONAL_POLICY.serialized,V2_CONTEXT_POLICY.serialized,V2_LAST_CENTER_POLICY.serialized,V2_ROLLER_POLICY.serialized,V2_BOOTSTRAP_POLICY.serialized)
                             or event.calibration_revision!=fence.snapshot.calibration_revision
                             or event.acquisition_revision!=fence.snapshot.acquisition_revision
-                            or (not fence.first_sequence<=event.capture_sequence<=fence.last_sequence if event.provenance in (V2_LAST_CENTER_POLICY.serialized,V2_ROLLER_POLICY.serialized)
-                                else event.capture_sequence!=fence.last_sequence) or (attempt["candidate_raw_ml"] is not None if event.provenance==V2_ROLLER_POLICY.serialized else event.raw_ml!=attempt["candidate_raw_ml"])
+                            or (not fence.first_sequence<=event.capture_sequence<=fence.last_sequence if event.provenance in (V2_LAST_CENTER_POLICY.serialized,V2_ROLLER_POLICY.serialized,V2_BOOTSTRAP_POLICY.serialized)
+                                else event.capture_sequence!=fence.last_sequence) or (attempt["candidate_raw_ml"] is not None if event.provenance in (V2_ROLLER_POLICY.serialized,V2_BOOTSTRAP_POLICY.serialized) else event.raw_ml!=attempt["candidate_raw_ml"])
                             or event.accepted_digests!=accepted_digests):
                         return False
                     if event.provenance==V2_CONTEXT_POLICY.serialized:
@@ -1159,6 +1212,20 @@ class ReadingStore:
                         if evidence is None or tuple(f.sequence for f in evidence.frames)!=tuple(range(fence.first_sequence,fence.last_sequence+1)):
                             return False
                         rows=label_roller_frames(rows,evidence)
+                        if not rows:return False
+                    elif event.provenance==V2_BOOTSTRAP_POLICY.serialized:
+                        stored=db.execute("SELECT proof,proof_sha256 FROM reading_bootstrap_evidence WHERE meter_id=? AND observation_id=?",
+                            (meter_id,observation_id)).fetchone()
+                        if stored is None or hashlib.sha256(stored["proof"].encode()).hexdigest()!=stored["proof_sha256"]:return False
+                        evidence=deserialize_bootstrap(stored["proof"])
+                        if (evidence is None or evidence.identity!=_physics_identity(context) or evidence.bounds!=context.roller_geometry
+                                or (evidence.baseline_ml,evidence.baseline_ms)!=(context.manual_raw_ml,context.manual_at_ms)
+                                or evidence.limits!=operational_limits(context.layout,context.frame_count,context.max_ml_per_hour)
+                                or tuple(f.digest for f in evidence.frames)!=event.accepted_digests
+                                or tuple(f.sequence for f in evidence.frames)!=tuple(range(fence.first_sequence,fence.last_sequence+1))):return False
+                        proof=bootstrap_proof(evidence);selected=evidence.frames[proof.observation_index]
+                        if (proof.raw_ml,proof.raw_ml,selected.sequence,selected.time_ms)!=(event.raw_ml,event.total_ml,event.capture_sequence,event.observed_at_ms):return False
+                        rows=label_bootstrap_frames(rows,evidence)
                         if not rows:return False
                 elif event is not None or accepted_digests:
                     return False
@@ -1247,15 +1314,19 @@ class ReadingStore:
         elif event.provenance==V2_ROLLER_POLICY.serialized and _valid_digests(event.accepted_digests,2):
             result["operational_policy_id"]=V2_ROLLER_POLICY.policy_id
             result["roller_corroboration"]=True
+        elif event.provenance==V2_BOOTSTRAP_POLICY.serialized and _valid_digests(event.accepted_digests,2):
+            result["operational_policy_id"]=V2_BOOTSTRAP_POLICY.policy_id
+            result["manual_bootstrap"]=True
         return result
 
     @staticmethod
     def _attempt_rows(db,meter_id,limit):
-        return db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,(d.observation_id IS NOT NULL) AS has_diagnostic,
+        return db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,b.proof AS bootstrap_proof,b.proof_sha256 AS bootstrap_sha256,(d.observation_id IS NOT NULL) AS has_diagnostic,
                     EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence
                     FROM reading_attempts a LEFT JOIN reading_diagnostics d USING(observation_id)
                     LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
                     LEFT JOIN reading_roller_evidence r ON r.observation_id=a.observation_id AND r.meter_id=a.meter_id
+                    LEFT JOIN reading_bootstrap_evidence b ON b.observation_id=a.observation_id AND b.meter_id=a.meter_id
                     WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT ?""",(meter_id,limit)).fetchall()
 
     @staticmethod
@@ -1287,6 +1358,13 @@ class ReadingStore:
                 if type(sources) is list and len(sources)==8 and all(type(v) is int and v in (1,2,3) for v in sources):
                     result["roller_sources"]=sources
             except (TypeError,ValueError):pass
+        encoded=row["bootstrap_proof"]
+        if row["status"]=="accepted" and row["reason"]==Reason.MANUAL_BOOTSTRAP.value and type(encoded) is str and hashlib.sha256(encoded.encode()).hexdigest()==row["bootstrap_sha256"]:
+            context=deserialize_bootstrap(encoded)
+            if context is not None:
+                proof=bootstrap_proof(context)
+                result.update(manual_bootstrap=True,bootstrap_weak_score_ppm=proof.weak_score_ppm,
+                    bootstrap_strong_score_ppm=proof.strong_score_ppm,bootstrap_capture_index=proof.observation_index)
         return result
 
     def request_anchor(self,meter_id,expected_revision):
@@ -1334,11 +1412,12 @@ class ReadingStore:
             manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
                               (meter_id,)).fetchone()
             recent=self._attempt_rows(db,meter_id,1)
-            diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,1 AS has_diagnostic,
+            diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,b.proof AS bootstrap_proof,b.proof_sha256 AS bootstrap_sha256,1 AS has_diagnostic,
                 EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence
                 FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
                 LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
                     LEFT JOIN reading_roller_evidence r ON r.observation_id=a.observation_id AND r.meter_id=a.meter_id
+                    LEFT JOIN reading_bootstrap_evidence b ON b.observation_id=a.observation_id AND b.meter_id=a.meter_id
                 WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT 1""",(meter_id,)).fetchone()
             result={"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
                     "latest_attempt":self._attempt_dto(recent[0]) if recent else None,

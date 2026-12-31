@@ -53,6 +53,10 @@ V2_ROLLER_POLICY=OperationalIdentity(
 )
 
 
+V2_BOOTSTRAP_POLICY=OperationalIdentity(
+    "own-window-rollover-v2-static-burst-manual-bootstrap-v1",V2_OPERATIONAL_POLICY.model_id,
+    V2_OPERATIONAL_POLICY.model_sha256,V2_OPERATIONAL_POLICY.manifest_sha256,V2_OPERATIONAL_POLICY.clock_policy)
+
 V2_OPERATIONAL_SPEC=WindowModelSpec(V2_OPERATIONAL_POLICY.model_id,852044,V2_OPERATIONAL_POLICY.model_sha256,
                                     V2_OPERATIONAL_POLICY.manifest_sha256)
 OPERATIONAL_POLICIES=MappingProxyType({V2_OPERATIONAL_SPEC:V2_OPERATIONAL_POLICY})

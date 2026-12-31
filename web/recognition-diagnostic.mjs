@@ -275,3 +275,5 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
 }
 
 export const V2_ROLLER_POLICY="own-window-rollover-v2-static-burst-roller-corroboration-v1";
+
+export const V2_BOOTSTRAP_POLICY="own-window-rollover-v2-static-burst-manual-bootstrap-v1";
