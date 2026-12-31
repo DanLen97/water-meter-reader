@@ -56,6 +56,15 @@ class ReadingStoreTests(unittest.TestCase):
     def commit(self,fence,decision,done,**kwargs):
         return self.readings.record(fence,decision,completed_at_ms=done,lease_check=kwargs.pop("lease_check",lambda:True),**kwargs)
 
+    def test_invalid_optional_duration_abstains_without_changing_acceptance(self):
+        fence=self.prepare();decision,done=self.evaluate(fence,[2_400_000]*3)
+        self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertTrue(self.commit(fence,decision,done,duration_ms=True))
+        attempt=self.readings.attempts(METER)[0]
+        self.assertIsNone(attempt.duration_ms)
+        self.assertIsNone(attempt.model_score_ppm)
+        self.assertEqual(self.readings.last_accepted(METER).raw_ml,2_400_000)
+
     def test_real_sqlite_commit_is_inside_lease_guard(self):
         import threading
         from contextlib import contextmanager

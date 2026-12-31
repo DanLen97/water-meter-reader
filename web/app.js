@@ -245,15 +245,26 @@ function openIntegration(routeMode="push",fromRoute=false) {
 function meterStatus(meter){
   return meter.acquisition_enabled===true?t("Geplant aktiv","Scheduled active"):meter.acquisition_enabled===false?t("Pausiert","Paused"):t("Lokal","Local");
 }
-function closeMeterAction(){if(state.mutation)return;const id=state.meterAction?.meter.id;state.meterAction=null;render();if(id){const buttons=[...workspace.querySelectorAll(".meter-menu-trigger")];buttons.find(b=>b.offsetParent!==null&&b.getAttribute("data-meter-id")===id)?.focus();}}
-async function openMeterAction(meter,kind){
+function closeMeterAction(){
+  if(state.mutation)return;
+  const action=state.meterAction,id=action?.meter.id;state.meterAction=null;render();
+  if(!id)return;
+  const visible=b=>b.offsetParent!==null&&!b.disabled&&b.dataset.meterId===id;
+  if(action.origin==="header"){
+    const key=["pause","resume"].includes(action.kind)?"acquisition":action.kind;
+    const target=[...workspace.querySelectorAll(".meter-title-actions button")].find(b=>visible(b)&&b.dataset.meterAction===key);
+    if(target){target.focus();return;}
+  }
+  [...workspace.querySelectorAll(".meter-menu-trigger")].find(visible)?.focus();
+}
+async function openMeterAction(meter,kind,origin="menu"){
   if(state.mutation||state.loading||state.page==="wizard"||state.meterAction)return;
   if(kind==="edit") {if(state.selectedId!==meter.id||state.page!=="meter")await selectMeter(meter.id,{tab:"config",step:0});else if(state.record?.id===meter.id){state.configStep=0;selectTab("config",true);}return;}
   const entry=calibrationEntries.get(meter.id);
   if(Object.values(entry?.dirty??{}).some(Boolean)||state.uncertainSaves.has(meter.id)){
     showToast(t("Bitte speichere oder verwirf zuerst die Konfigurationsänderungen dieses Zählers.","Save or discard this meter’s configuration changes first."));return;
   }
-  const action={meter,kind,config:null,loading:true,error:null,name:meter.name};state.meterAction=action;render();
+  const action={meter,kind,origin,config:null,loading:true,error:null,name:meter.name};state.meterAction=action;render();
   try{
     const config=configurationRecord(await request(configurationUrl(meter.id)),meter.id);
     if(state.meterAction!==action)return;
@@ -312,6 +323,23 @@ function meterMenu(meter){
   pop.append(choice(t("Umbenennen","Rename"),"rename"),choice(t("Konfiguration bearbeiten","Edit configuration"),"edit"));if(meter.acquisition_enabled!==null)pop.append(choice(meter.acquisition_enabled?t("Pausieren","Pause"):t("Fortsetzen","Resume"),meter.acquisition_enabled?"pause":"resume"));pop.append(choice(t("Löschen","Delete"),"delete","danger"));
   const menu=element("div",{className:"meter-menu"},trigger,pop);menu.addEventListener("keydown",event=>{if(event.key==="Escape"&&!pop.hidden){pop.hidden=true;trigger.setAttribute("aria-expanded","false");trigger.focus();}});return menu;
 }
+function meterTitleActions(meter){
+  const run=kind=>{
+    if(state.page!=="meter"||state.selectedId!==meter.id||state.record?.id!==meter.id)return;
+    // The title control shares the exact revision-guarded dialog and mutation
+    // path used by the sidebar; only the focus-return origin is different.
+    openMeterAction(state.record,kind,"header");
+  };
+  const enabled=meter.acquisition_enabled;
+  const choice=(label,fullLabel,kind,key=kind,extra={})=>button(label,()=>run(kind),{
+    "aria-label":fullLabel,"data-meter-id":meter.id,"data-meter-action":key,disabled:state.mutation,...extra});
+  const acquisition=enabled===null?choice(t("Betrieb unbekannt","Acquisition unknown"),t("Betriebsstatus nicht verfügbar","Acquisition status unavailable"),"pause","acquisition",{disabled:true}):
+    choice(enabled?t("Pausieren","Pause"):t("Fortsetzen","Resume"),enabled?t("Geplante Messungen pausieren","Pause scheduled measurements"):t("Geplante Messungen fortsetzen","Resume scheduled measurements"),enabled?"pause":"resume","acquisition");
+  return element("div",{className:"meter-title-actions",role:"group","aria-label":t("Aktionen für diesen Zähler","Actions for this meter")},
+    choice(t("Umbenennen","Rename"),t("Zähler umbenennen","Rename meter"),"rename"),
+    acquisition,
+    choice(t("Löschen","Delete"),t("Zähler löschen","Delete meter"),"delete","delete",{className:"meter-title-delete"}));
+}
 function meterNavigation() {
   const desktop=element("div",{className:"desktop-nav"},element("div",{className:"rail-heading"},element("h2",{},t("Wasserzähler","Water meters"))));
   for(const meter of state.meters){const selected=state.page==="meter"&&state.selectedId===meter.id;
@@ -332,6 +360,11 @@ function applyLiveAcquisition(id,enabled){
   if(typeof enabled!=="boolean"||state.mutation||state.page!=="meter"||state.tab!=="overview"||state.record?.id!==id||state.record.acquisition_enabled===enabled)return;
   const record={...state.record,acquisition_enabled:enabled};replaceRecord(record);
   const heading=workspace.querySelector(".meter-detail > .detail-head p");if(heading){heading.textContent=meterStatus(record);heading.className=enabled?"meter-active":"";}
+  const actions=workspace.querySelector(".meter-title-actions");if(actions){
+    const focused=actions.contains(document.activeElement)?document.activeElement.dataset.meterAction:null;
+    const updated=meterTitleActions(record);actions.replaceWith(updated);
+    if(focused)[...updated.querySelectorAll("button")].find(b=>b.dataset.meterAction===focused&&!b.disabled)?.focus();
+  }
   const rail=workspace.querySelector(".rail");if(rail)rail.replaceWith(meterNavigation());
 }
 function overviewView(record) {
@@ -1642,7 +1675,7 @@ function detailView() {
   if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),()=>openWizard(),{className:"primary"}));
   const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
   return element("div",{className:"detail meter-detail"},
-    element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),
+    element("header",{className:"detail-head meter-title-head"},element("div",{className:"meter-title"},element("h1",{},record.name),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),meterTitleActions(record)),
     element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
     element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
 }

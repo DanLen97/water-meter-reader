@@ -258,7 +258,10 @@ input,select {width:100%;min-width:0;padding:8px}
 .reading-now{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:12px 0}.reading-request-status{flex:1;min-width:120px;color:var(--muted);font-size:12px}.reading-load-status{color:var(--muted);min-height:1em}.status-icon{display:inline-block;min-width:1em;text-align:center;margin-right:4px}.history-time{font-variant-numeric:tabular-nums;color:var(--muted)}
 .region-editor-flow{display:grid;gap:10px;min-width:0}.field-help-wrap:hover .field-tooltip,.field-help-wrap:focus-within .field-tooltip{display:block}
 
-.readout-actions{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:5px 0}.readout-actions .readout{flex:1;min-width:0}.readout-actions .reading-now{flex:none;margin:0}.reading-request-status{margin:5px 0}.reading-summary .readout.empty{font:600 19px/1.3 system-ui,sans-serif;letter-spacing:0}.rotation-controls{display:grid;grid-template-columns:1fr;align-items:start}.baseline-reset{margin:8px 0}.field-help-wrap{justify-self:start}
+/* Reserve readable space for both the value and localized action. An
+   intrinsically wider button (spinner, font or translation) must not squeeze
+   the readout; flex naturally stacks the action where both cannot fit. */
+.readout-actions{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;flex-wrap:wrap;margin:5px 0}.readout-actions .readout{flex:1 1 8rem;min-width:0}.readout-actions .reading-now{flex:0 1 11.5rem;min-width:0;max-width:100%;margin:0}.reading-request-status{margin:5px 0}.reading-summary .readout.empty{font:600 19px/1.3 system-ui,sans-serif;letter-spacing:0}.rotation-controls{display:grid;grid-template-columns:1fr;align-items:start}.baseline-reset{margin:8px 0}.field-help-wrap{justify-self:start}
 
 .field-label-row{display:flex;align-items:center;gap:6px;min-width:0}.field-label-row label{min-width:0;overflow-wrap:anywhere}
 
@@ -303,3 +306,36 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 /* Keep the independent configuration-step navigation reachable as well. */
 #meter-panel:has(>.content>.stepper){scroll-padding-block-start:3.5rem}
 #meter-panel>.content>.stepper{position:sticky;top:0;z-index:4;background:var(--bg)}
+
+/* Selected meter header actions (#30): share existing guarded dialogs. */
+.meter-title-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px 18px;flex-wrap:wrap}
+.meter-title{flex:1 1 180px;min-width:0}
+.meter-title-actions{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;min-width:0;max-width:100%}
+.meter-title-actions button{white-space:normal;overflow-wrap:anywhere;max-width:100%;padding:7px 10px}
+.meter-title-delete{color:var(--bad);border-color:var(--line)}
+.meter-title-delete:hover:not(:disabled){border-color:var(--bad)}
+@media(max-width:620px){.meter-title-head{gap:8px}.meter-title{flex-basis:100%}.meter-title-actions{justify-content:flex-start}.meter-title-actions button{padding:7px 9px}}
+/* End selected meter header actions. */
+
+/* Compact measurement overview and history (#30). Status stays in text and
+   the history summary remains a native keyboard-accessible disclosure. */
+.reading-load-status:empty,.reading-request-status:empty{display:none}
+.reading-success{font-size:13px;font-weight:650;margin-top:8px}
+.current-attempt-note{font-size:12px;font-weight:400;color:var(--muted);margin:8px 0 0;overflow-wrap:anywhere}
+.current-attempt-note .history-status{font-weight:650}.current-attempt-reason::before{content:" · "}
+.schedule-status{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 10px;align-items:baseline}
+.schedule-status h3,.schedule-status p{margin:0}
+.schedule-state{text-align:right;font-size:12px;color:var(--muted);font-weight:500;overflow-wrap:anywhere}
+.schedule-time{grid-column:1/-1;font-size:15px;font-weight:650;color:var(--text);font-variant-numeric:tabular-nums}
+.photo-caption{display:flex;align-items:baseline;justify-content:space-between;gap:5px 12px;flex-wrap:wrap}
+.reading-update{display:inline-flex;align-items:center;justify-content:center;gap:7px;white-space:normal;min-width:0;max-width:100%;overflow-wrap:anywhere}
+.reading-spinner{box-sizing:border-box;display:inline-block;flex:none;width:13px;height:13px;border:2px solid currentColor;border-right-color:transparent;border-radius:50%;visibility:hidden}
+.reading-update[aria-busy=true] .reading-spinner{visibility:visible;animation:reading-spin .85s linear infinite}
+@keyframes reading-spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.reading-update[aria-busy=true] .reading-spinner{animation:none}}
+.history-row summary{list-style:none}.history-row summary::-webkit-details-marker{display:none}
+.history-row summary:focus-visible{outline:2px solid var(--accent);outline-offset:3px}
+.history-chevron{display:inline-block;flex:none;width:8px;height:8px;border-right:2px solid currentColor;border-bottom:2px solid currentColor;color:var(--muted);transform:rotate(-45deg);margin:0 6px 0 2px}
+.history-row[open]>summary>.history-chevron{transform:rotate(45deg)}
+.history-model-score{font-size:12px;white-space:nowrap;flex:none}
+@media(max-width:620px){.history-row summary .history-chevron{margin-left:auto}.history-model-score{order:2}.history-reason{order:3;flex-basis:100%}.schedule-status{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}}

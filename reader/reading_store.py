@@ -29,6 +29,7 @@ from .store import Store
 from .volume import MAX_VOLUME_ML
 
 _MAX_MS = MAX_VOLUME_ML
+MAX_ATTEMPT_DURATION_MS = (1 << 53) - 1  # exact public JSON integer
 _REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
 _EPOCH = datetime(1970,1,1,tzinfo=timezone.utc)
 
@@ -142,6 +143,8 @@ class AttemptRecord:
     consecutive_failures: int
     has_diagnostic: bool
     optical_hint_ml: int | None = None
+    duration_ms: int | None = None
+    model_score_ppm: int | None = None
 
 
 @dataclass(frozen=True)
@@ -221,7 +224,12 @@ def create_reading_tables(db):
             reason TEXT NOT NULL CHECK(length(reason) BETWEEN 1 AND 64),
             candidate_raw_ml INTEGER CHECK(candidate_raw_ml>=0),
             quality_ppm INTEGER CHECK(quality_ppm BETWEEN 0 AND 1000000),
-            consecutive_failures INTEGER NOT NULL CHECK(consecutive_failures>=0))""",
+            consecutive_failures INTEGER NOT NULL CHECK(consecutive_failures>=0),
+            duration_ms INTEGER CHECK(duration_ms IS NULL OR
+                (typeof(duration_ms)='integer' AND duration_ms BETWEEN 0 AND 9007199254740991)),
+            model_score_ppm INTEGER CHECK(model_score_ppm IS NULL OR
+                (typeof(model_score_ppm)='integer' AND model_score_ppm BETWEEN 900000 AND 1000000
+                 AND status='accepted' AND quality_ppm IS NULL)))""",
         """CREATE TABLE IF NOT EXISTS reading_diagnostics (
             observation_id TEXT PRIMARY KEY REFERENCES reading_attempts(observation_id) ON DELETE CASCADE,
             original BLOB NOT NULL, overlay BLOB NOT NULL,
@@ -260,6 +268,20 @@ def migrate_operational_provenance(db):
             db.execute(f"ALTER TABLE {table} ADD COLUMN provenance TEXT CHECK(provenance IS NULL OR length(provenance)<=1024)")
         if "accepted_digests" not in columns:
             db.execute(f"ALTER TABLE {table} ADD COLUMN accepted_digests TEXT CHECK(accepted_digests IS NULL OR length(accepted_digests)<=671)")
+
+
+def migrate_attempt_metadata(db):
+    """v7 -> v8: nullable observational metadata; never infer older attempts."""
+    columns={row[1] for row in db.execute("PRAGMA table_info(reading_attempts)")}
+    if "duration_ms" not in columns:
+        db.execute("""ALTER TABLE reading_attempts ADD COLUMN duration_ms INTEGER
+                   CHECK(duration_ms IS NULL OR
+                         (typeof(duration_ms)='integer' AND duration_ms BETWEEN 0 AND 9007199254740991))""")
+    if "model_score_ppm" not in columns:
+        db.execute("""ALTER TABLE reading_attempts ADD COLUMN model_score_ppm INTEGER
+                   CHECK(model_score_ppm IS NULL OR
+                         (typeof(model_score_ppm)='integer' AND model_score_ppm BETWEEN 900000 AND 1000000
+                          AND status='accepted' AND quality_ppm IS NULL))""")
 
 
 def _optical_hint_value(hint, fence, original, overlay):
@@ -497,6 +519,7 @@ class ReadingStore:
             create_reading_tables(db)
             migrate_optical_hints(db)
             migrate_operational_provenance(db)
+            migrate_attempt_metadata(db)
 
     def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None)->AttemptFence:
         """Reserve never-reused capture sequences and snapshot current eligibility.
@@ -568,7 +591,8 @@ class ReadingStore:
 
     def record(self,fence:AttemptFence,decision:Decision|None,*,completed_at_ms:int,failed_reason=None,
                lease_check:Callable[[],bool],diagnostic:DiagnosticPair|None=None,
-               provenance:OperationalIdentity|None=None,accepted_digests:tuple[str,...]=())->bool:
+               provenance:OperationalIdentity|None=None,accepted_digests:tuple[str,...]=(),
+               duration_ms:int|None=None)->bool:
         """Atomically consume an outcome. False means stale/already committed.
 
         Accepted history, durable last event, accepted baseline and watermark
@@ -577,6 +601,8 @@ class ReadingStore:
         """
         if not _integer(completed_at_ms) or not isinstance(fence,AttemptFence):
             raise ValueError("Invalid attempt completion")
+        # Optional display metadata must never change a consensus outcome.
+        if not _integer(duration_ms,0,MAX_ATTEMPT_DURATION_MS):duration_ms=None
         pair=None;hint_ml=None
         if diagnostic is not None:
             if not isinstance(diagnostic,DiagnosticPair):
@@ -625,8 +651,16 @@ class ReadingStore:
             if completed_at_ms<row["observed_at_ms"] or completed_at_ms<row["watermark_at_ms"]:
                 raise ValueError("Completion timestamp predates prior verified observation")
             failures=0 if event else min(MAX_VOLUME_ML,row["consecutive_failures"]+1)
-            db.execute("""INSERT INTO reading_attempts VALUES(?,?,?,?,?,?,?,?)""",
-                       (fence.observation_id,context.meter_id,completed_at_ms,status,reason,candidate_raw,quality,failures))
+            # Native V2 candidates already passed every existing raw-score
+            # and identity gate. Report only the minimum actual raw model
+            # score of the full accepted burst, never an accuracy probability.
+            model_score=(min(c.minimum_raw_score_ppm for c in decision.candidates)
+                         if event is not None and provenance==V2_OPERATIONAL_POLICY else None)
+            db.execute("""INSERT INTO reading_attempts(observation_id,meter_id,completed_at_ms,status,reason,
+                           candidate_raw_ml,quality_ppm,consecutive_failures,duration_ms,model_score_ppm)
+                           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                       (fence.observation_id,context.meter_id,completed_at_ms,status,reason,candidate_raw,quality,
+                        failures,duration_ms,model_score))
             if event:
                 fields=(event.observation_id,event.meter_id,event.raw_ml,event.total_ml,event.observed_at_ms,
                         event.calibration_revision,event.acquisition_revision,event.capture_sequence,event.provenance,encoded_digests)
@@ -728,6 +762,7 @@ class ReadingStore:
         return {"observation_id":row["observation_id"],"completed_at_ms":row["completed_at_ms"],
                 "status":row["status"],"reason":row["reason"],
                 "candidate_raw_m3":format_m3(row["candidate_raw_ml"]),"quality_ppm":row["quality_ppm"],
+                "duration_ms":row["duration_ms"],"model_score_ppm":row["model_score_ppm"],
                 "optical_hint_m3":format_m3(row["optical_hint_ml"]),
                 "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"])}
 
