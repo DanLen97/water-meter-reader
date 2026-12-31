@@ -468,6 +468,12 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         await self.rotated_reference_sheet_case(3,[True,True,False])
 
     async def test_manual_bootstrap_actual_model_and_restart_no_chaining(self):
+        await self._bootstrap_actual(1)
+
+    async def test_manual_bootstrap_strong_first_actual_timestamp(self):
+        await self._bootstrap_actual(0)
+
+    async def _bootstrap_actual(self,strong_index):
         from reader.operational_identity import V2_BOOTSTRAP_POLICY
         from reader.mqtt_settings import MqttSettingsStore
         from reader.mqtt_runtime import publication_snapshot
@@ -488,7 +494,11 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         op={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
         self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**op,"frames_per_attempt":2,"baseline_m3":"0.001","ha_included":True},"confirm_baseline":True})
         self.clock.advance(5)
-        faults=((2,7,"bootstrap_weak"),(3,7,"bootstrap_strong"))
+        faults=((2+strong_index,7,"bootstrap_strong"),(3-strong_index,7,"bootstrap_weak"))
+        fence,decision,allowed,record=await self.execute(frame_indexes=(1,2),roller_faults=faults,duplicate=True)
+        self.assertTrue(allowed);self.assertEqual(decision.reason,Reason.REPLAY)
+        self.assertIsNone(self.readings.last_accepted(METER))
+        self.clock.advance(5)
         fence,decision,allowed,record=await self.execute(frame_indexes=(1,2),roller_faults=faults)
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
         self.assertEqual(decision.reason,Reason.MANUAL_BOOTSTRAP)
@@ -496,14 +506,16 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         event=self.readings.last_accepted(METER)
         self.assertEqual(event.provenance,V2_BOOTSTRAP_POLICY.serialized)
         self.assertEqual(event.raw_ml,1000)
-        self.assertEqual(event.capture_sequence,fence.last_sequence)
+        self.assertEqual(event.capture_sequence,fence.first_sequence+strong_index)
+        self.assertEqual(event.observed_at_ms,record["bootstrap_context"].frames[strong_index].time_ms)
+        self.assertEqual(decision.watermark.sequence,fence.last_sequence)
         dto=self.readings.overview(METER)
         self.assertTrue(dto["last_accepted"]["manual_bootstrap"])
         self.assertTrue(dto["latest_attempt"]["manual_bootstrap"])
         self.assertTrue(885890<=dto["latest_attempt"]["bootstrap_weak_score_ppm"]<=885910)
         detail=self.readings.digit_evidence(METER,event.observation_id)
         self.assertIsNotNone(detail);self.assertEqual(detail["policy_id"],V2_BOOTSTRAP_POLICY.policy_id)
-        self.assertEqual(detail["frames"][0]["digits"][-1]["reason"],"low_raw_score")
+        self.assertEqual(detail["frames"][1-strong_index]["digits"][-1]["reason"],"low_raw_score")
         settings=MqttSettingsStore(self.store.path);settings.initialize()
         settings.patch(settings.public()["revision"],{"url":"mqtt://192.168.10.2","enabled":True})
         output=lambda:next(m for m in publication_snapshot(settings,lambda _:True,operational_identity=V2_OPERATIONAL_POLICY)[1].meters if m.meter_id==METER)
