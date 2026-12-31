@@ -1,0 +1,122 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const http=require('node:http');
+const fs=require('node:fs/promises');
+const path=require('node:path');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
+const {meter,observation,other,calibration,acquisition,evidence,sheet}=require('../attempt-evidence-fixture.cjs');
+
+const attempt={observation_id:observation,status:'rejected',reason:'burst_reading_disagreement',candidate_raw_m3:'12.3',quality_ppm:null,optical_hint_m3:null,consecutive_failures:1,completed_at_ms:1798636800000,has_diagnostic:false,has_digit_evidence:true};
+const legacy={...attempt,observation_id:other,completed_at_ms:1798636700000,reason:'camera_timeout',status:'failed',candidate_raw_m3:null};delete legacy.has_digit_evidence;
+const accepted={observation_id:observation,raw_m3:'12.3',total_m3:'12.3',observed_at_ms:1798636800000,calibration_revision:calibration,acquisition_revision:acquisition};
+
+async function withPage({language='en',width=360,ingress=true,metadata=evidence(),metadataStatus=200,invalidSheet=false,acceptedReading=false,mode='disagreement'}={},run){
+  const prefix=ingress?'/api/hassio_ingress/synthetic-digit-evidence':'';
+  const base='/api/v1/meters/'+meter+'/attempts/'+observation+'/digit-evidence';
+  const requests=[],external=[];
+  const files={};
+  for(const name of ['reading-history.mjs','recognition-diagnostic.mjs','calibration-geometry.mjs','attempt-evidence.mjs','styles.css'])files['/'+name]=await fs.readFile(path.join(__dirname,'../../web',name));
+  const historyAttempt=acceptedReading?{...attempt,status:'accepted',reason:'coherent_complete_burst'}:{...attempt,reason:mode==='incomplete'?'unresolved_region':attempt.reason};
+  const server=http.createServer((req,res)=>{
+    const url=new URL(req.url,'http://localhost');requests.push({path:url.pathname,method:req.method});
+    if(!url.pathname.startsWith(prefix+'/')){res.writeHead(404);return res.end();}
+    const local=url.pathname.slice(prefix.length);
+    if(files[local]){res.writeHead(200,{'Content-Type':local.endsWith('.css')?'text/css':'text/javascript'});return res.end(files[local]);}
+    if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="./styles.css"><main></main><script type="module">import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:true,resourceUrl,request:async(p,method='GET')=>{const r=await fetch(resourceUrl(p),{method});if(!r.ok)throw Error('fixture');return r.json()}}));</script>`);}
+    if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:acceptedReading?[accepted]:[],attempts:[historyAttempt,legacy]}));}
+    if(local===base&&req.method==='GET'){
+      res.writeHead(metadataStatus,{'Content-Type':'application/json'});
+      return res.end(JSON.stringify(metadata));
+    }
+    if(local.startsWith(base+'/')&&local.endsWith('/sheet')&&req.method==='GET'){
+      res.writeHead(200,{'Content-Type':'image/jpeg'});
+      return res.end(invalidSheet?Buffer.from('not a jpeg'):sheet);
+    }
+    res.writeHead(404);res.end();
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  let browser;
+  try{
+    browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_EXECUTABLE,headless:true});
+    const page=await browser.newPage({viewport:{width,height:800}});
+    const origin='http://127.0.0.1:'+server.address().port;
+    await page.route('**/*',route=>{
+      const url=route.request().url();
+      if(url.startsWith(origin+'/')||url.startsWith('data:'))return route.continue();
+      if(!(process.platform==='win32'&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==='1'&&new URL(url).hostname==='me.kis.v2.scr.kaspersky-labs.com'))external.push(url);
+      return route.abort();
+    });
+    await page.goto(origin+prefix+'/');
+    await run({page,requests,base:prefix+base,prefix});
+    assert.deepEqual(external,[]);
+    assert(requests.every(r=>r.method==='GET'&&r.path.startsWith(prefix+'/')));
+    assert((await page.evaluate(()=>document.documentElement.scrollWidth))<=width+1,'unexpected horizontal overflow');
+  }finally{if(browser)await browser.close();await new Promise(resolve=>server.close(resolve));}
+}
+
+test('retained V2 digit evidence is lazy, displays both captures and differentiates the actual conflicting position',async()=>{
+  for(const [language,width,ingress] of [['en',1200,false],['de',320,true]])await withPage({language,width,ingress},async({page,requests,base})=>{
+    const row=page.locator('.history-row').first();await row.waitFor();assert.equal(await row.getAttribute('open'),null);
+    assert.equal(requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).length,0);
+    await row.locator(':scope > summary').click();
+    const disclosure=row.locator('.digit-evidence-disclosure');
+    assert.equal(await disclosure.getAttribute('open'),null);
+    assert.equal(requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).length,0);
+    await disclosure.locator('summary').click();
+    await row.locator('.digit-evidence-frame').nth(1).waitFor();
+    assert.equal(await row.locator('.digit-evidence-card').count(),16);
+    assert.equal(await row.locator('.digit-evidence-card-failed').count(),2);
+    assert.equal(await row.locator('.digit-evidence-card-failed .digit-evidence-value').allTextContents().then(x=>x.join(',')),'3,7');
+    await row.locator('.digit-evidence-crop img').last().waitFor();
+    assert.equal(await row.locator('.digit-evidence-crop img').count(),16);
+    assert.equal(await row.locator('.digit-evidence-crop img').nth(7).evaluate(img=>img.style.left),'-700%');
+    const before=requests.filter(r=>r.path===base||r.path.startsWith(base+'/'));
+    assert.deepEqual(before.map(r=>r.path),[base,base+'/0/sheet',base+'/1/sheet']);
+    assert(await row.getByText(language==='de'?'Rohscores sind keine kalibrierten Wahrscheinlichkeiten.':'Raw scores are not calibrated accuracy probabilities.',{exact:false}).isVisible());
+    assert(await row.getByText(language==='de'?'Rohziffer weicht in der Serie ab.':'Raw digit differs across burst.',{exact:true}).first().isVisible());
+    await row.locator(':scope > summary').click();
+    await page.waitForFunction(()=>document.querySelector('.digit-evidence-body').childElementCount===0);
+    const old=page.locator('.history-row').last();await old.locator(':scope > summary').click();
+    assert(await old.getByText(language==='de'?'Keine gespeicherten Zifferndetails verfügbar.':'No retained digit evidence available.',{exact:true}).isVisible());
+    assert.equal(requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).length,3);
+  });
+});
+
+test('incomplete frame shows actual low score, ambiguous center and below-gate center; bad sheet does not conceal text',async()=>{
+  await withPage({metadata:evidence('incomplete'),mode:'incomplete',invalidSheet:true},async({page,requests,base})=>{
+    const row=page.locator('.history-row').first();await row.locator(':scope > summary').click();
+    await row.locator('.digit-evidence-disclosure summary').click();
+    const frame=row.locator('.digit-evidence-frame').nth(1);await frame.waitFor();
+    assert(await frame.getByText('Raw score: 82 / 100',{exact:true}).isVisible());
+    assert(await frame.getByText('Raw score below threshold',{exact:false}).isVisible());
+    assert(await frame.getByText('Wheel center ambiguous',{exact:false}).isVisible());
+    assert(await frame.getByText('Center score below threshold.',{exact:true}).isVisible());
+    assert(await frame.getByText('Detected wheel centers: 7 / 8 required',{exact:true}).isVisible());
+    await frame.getByText('Crop unavailable.',{exact:true}).last().waitFor();
+    assert.equal(await frame.locator('.digit-evidence-card-failed').count(),3);
+    assert.equal(await frame.locator('.digit-evidence-crop img').count(),0);
+    assert(requests.some(r=>r.path===base+'/1/sheet'));
+  });
+});
+
+test('pruned, wrong-identity or malformed evidence never fetches a crop or invents a digit',async()=>{
+  for(const [metadata,metadataStatus] of [[evidence(),404],[{...evidence(),meter_id:other},200],[{...evidence(),observation_id:other},200],[{...evidence(),frames:[{...evidence().frames[0],digits:[]}]},200],[{oversize:'x'.repeat(132000)},200]])await withPage({metadata,metadataStatus},async({page,requests,base})=>{
+    const row=page.locator('.history-row').first();await row.locator(':scope > summary').click();
+    await row.locator('.digit-evidence-disclosure summary').click();
+    await row.getByText('No retained digit evidence available.',{exact:true}).waitFor();
+    assert.equal(await row.locator('.digit-evidence-card').count(),0);
+    assert.deepEqual(requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).map(x=>x.path),[base]);
+  });
+});
+
+test('accepted row shows only its exact retained evidence, not an independent crop-based reading',async()=>{
+  await withPage({metadata:evidence('complete'),acceptedReading:true},async({page,requests,base})=>{
+    const row=page.locator('.history-row').first();await row.locator(':scope > summary').click();
+    await row.locator('.digit-evidence-disclosure summary').click();
+    await row.locator('.digit-evidence-crop img').last().waitFor();
+    assert.equal(await row.locator('.digit-evidence-card-failed').count(),0);
+    assert.equal(await row.getByText('12.3 m³',{exact:true}).count(),1);
+    assert(await row.getByText('The V2 model evaluates the whole digit strip.',{exact:false}).isVisible());
+    assert.equal(requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).length,3);
+  });
+});
