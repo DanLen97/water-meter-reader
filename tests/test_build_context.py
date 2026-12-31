@@ -32,6 +32,7 @@ PUBLIC_BUILD_FILES = {
     "web/index.html",
     "web/reading-history.mjs",
     "web/attempt-evidence.mjs",
+    "web/reading-chart.mjs",
     "web/app.js",
     "web/calibration-geometry.mjs",
     "web/styles.css",

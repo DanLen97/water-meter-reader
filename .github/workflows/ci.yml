@@ -50,6 +50,7 @@ jobs:
           curl --fail --silent --show-error http://127.0.0.1:8080/calibration-geometry.mjs >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/recognition-diagnostic.mjs >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/reading-history.mjs >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/reading-chart.mjs >/dev/null
           curl --fail --silent --show-error http://127.0.0.1:8080/api/v1/meters
       - name: Verify bundled stock OCR against a synthetic digit
         run: |

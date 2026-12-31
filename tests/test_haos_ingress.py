@@ -25,7 +25,7 @@ class IngressTests(unittest.TestCase):
 
     def test_authenticated_peer_and_prefix_assets_json_and_mutation(self):
         with self.client() as c:
-            for path in ("/","/app.js","/styles.css","/attempt-evidence.mjs","/api/v1/meters","/api/v1/recognition-engine","/api/v1/home-assistant"):
+            for path in ("/","/app.js","/styles.css","/attempt-evidence.mjs","/reading-chart.mjs","/api/v1/meters","/api/v1/recognition-engine","/api/v1/home-assistant"):
                 r=c.get(path,headers=HEADERS);self.assertEqual(r.status_code,200,r.text[:200])
                 self.assertIn("frame-ancestors 'self'",r.headers["content-security-policy"])
                 self.assertEqual(r.headers["cache-control"],"no-store")

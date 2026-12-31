@@ -31,6 +31,7 @@ async function fixture(options={}) {
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   if(options.extraSource)sourceRecords.set("77777777-7777-4777-8777-777777777777",{id:"77777777-7777-4777-8777-777777777777",name:"Second camera",url:"http://192.168.10.9/snapshot.jpg",has_credentials:false,revision:0});
   const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[],manualCalls=[];let manualReading=null;let liveSchedule=options.schedule;let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const chartData=new Map();
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
@@ -91,6 +92,11 @@ async function fixture(options={}) {
       const id=url.pathname.split('/')[4],config=configFor(id);const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));manualCalls.push(body);
       if(!config?.operation.enabled||body.expected_revision!==config.revision)return reply(409,{detail:'configuration_conflict'});
       const anchor=(manualReading||options.readingData)?.attempt?.observation_id??null;manualReading=options.manualReading??null;return reply(202,{meter_id:id,status:'scheduled',anchor_observation_id:anchor});
+    }
+    if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/reading-series$/.test(url.pathname)){
+      const id=url.pathname.split('/')[4];if(!meterRecords.has(id))return reply(404,{detail:'missing meter'});
+      const value=chartData.has(id)?chartData.get(id):{meter_id:id,points:[]};if(options.chartDelay?.id===id)await new Promise(resolve=>setTimeout(resolve,options.chartDelay.ms));
+      return reply(value===null?503:200,value);
     }
     if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/(reading|history)$/.test(url.pathname)){
       const id=url.pathname.split('/')[4],record=meterRecords.get(id);if(!record)return reply(404,{detail:'missing meter'});
@@ -187,13 +193,13 @@ async function fixture(options={}) {
       if(mismatchDetail&&meter){mismatchDetail=false;return reply(200,{...meter,id:"33333333-3333-4333-8333-333333333333"});}
       return meter?reply(200,meter):reply(404,{error:"not_found"});
     }
-    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/recognition-diagnostic.mjs":"recognition-diagnostic.mjs","/reading-history.mjs":"reading-history.mjs","/styles.css":"styles.css"};
+    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/recognition-diagnostic.mjs":"recognition-diagnostic.mjs","/reading-history.mjs":"reading-history.mjs","/reading-chart.mjs":"reading-chart.mjs","/styles.css":"styles.css"};
     const asset=assets[url.pathname];
     if(asset){try {const data=await fs.readFile(path.join(web,asset));res.writeHead(200,{"Content-Type":/\.m?js$/.test(asset)?"text/javascript":asset.endsWith(".css")?"text/css":"text/html"});return res.end(data);}catch{return reply(404,{error:"asset_not_found"});}}
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,manualCalls,setSchedule:value=>{liveSchedule=value;},setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,manualCalls,setSchedule:value=>{liveSchedule=value;},setChartData:(id,value)=>{chartData.set(id,value);},setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -201,7 +207,7 @@ async function withPage(width,language,run,fixtureOptions={}){
   if(process.env.PLAYWRIGHT_EXECUTABLE)options.executablePath=process.env.PLAYWRIGHT_EXECUTABLE;
   const browser=await chromium.launch(options);
   try{
-    const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:"light"});
+    const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:fixtureOptions.colorScheme??"light"});
     if(fixtureOptions.clock)await page.clock.install();
     page.setDefaultTimeout(5000); const errors=[],external=[];
     page.on("pageerror",error=>errors.push(String(error)));
@@ -1885,4 +1891,59 @@ test('workspace settings route remains accessible after a failed meter list and 
     assert.equal(requests.filter(r=>r.path==='/api/v1/meters'&&r.method==='GET').length,2);
     assert.equal(requests.filter(r=>!['GET','HEAD'].includes(r.method)).length,0);
   },{failList:true,hash:'#/settings/home-assistant'});
+});
+
+
+test('History diagnostic graph uses exact retained totals, local ranges, actual point details and state-preserving refresh',async()=>{
+  const h=3600000;
+  for(const [width,language,ingress,dark] of [[1200,'en-US',false,false],[320,'de-DE',true,true]])await withPage(width,language,async({page,calls,requests,setChartData})=>{
+    const de=language==='de-DE',id=initial.id,now=await page.evaluate(()=>Date.now());
+    const values=[[-8*24*h,'288.8'],[-6*24*h,'288.81'],[-23*h,'288.82'],[-5*h,'288.83'],[-5*h+300000,'288.831'],[-h,'288.85'],[-h+300000,'288.851'],[-h+600000,'288.853']];
+    const points=values.map(([dt,total_m3])=>({observed_at_ms:now+dt,total_m3}));
+    setChartData(id,{meter_id:id,points});
+    await page.getByText(de?'Noch keine bestätigte Messung':'No confirmed reading yet',{exact:true}).waitFor();
+    assert.equal(await page.locator('.reading-chart').count(),0);assert.equal(requests.filter(r=>r.path.endsWith('/reading-series')).length,0);
+    assert.equal(await page.locator('html').getAttribute('data-theme'),dark?'dark':'light');
+    await page.getByRole('tab',{name:de?'Verlauf':'History',exact:true}).click();
+    const chart=page.locator('.reading-chart'),plot=chart.locator('svg'),detail=chart.locator('.reading-chart-detail'),coverage=chart.locator('.reading-chart-coverage');
+    const total=(v)=>de?v.replace('.',',')+' m³':v+' m³';
+    await detail.getByText(new RegExp(total('288.853').replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))).waitFor();
+    assert.equal(await chart.getByRole('button',{name:'24 h',exact:true}).getAttribute('aria-pressed'),'true');
+    assert.match(await coverage.innerText(),/6 .*8/);assert(await chart.locator('.reading-chart-line').isVisible());
+    assert.equal((await chart.locator('.reading-chart-line').getAttribute('d')).match(/M/g).length,2,'long actual gap must break the line');
+    assert.equal(await chart.locator('.reading-chart-line').evaluate(el=>getComputedStyle(el).stroke),dark?'rgb(128, 180, 244)':'rgb(36, 86, 154)');
+    assert(await chart.evaluate(el=>Boolean(el.compareDocumentPosition(document.querySelector('.history-content select'))&Node.DOCUMENT_POSITION_FOLLOWING)));
+    await chart.getByRole('button',{name:'6 h',exact:true}).click();assert.match(await coverage.innerText(),/5 .*8/);
+    await plot.focus();await page.keyboard.press('Home');assert.match(await detail.innerText(),new RegExp(total('288.83').replace('.','\\.')));
+    const firstBox=await chart.locator('.reading-chart-selected').boundingBox();await page.keyboard.press('End');assert.match(await detail.innerText(),new RegExp(total('288.853').replace('.','\\.')));
+    await page.mouse.move(firstBox.x+firstBox.width/2,firstBox.y+firstBox.height/2);assert.match(await detail.innerText(),new RegExp(total('288.83').replace('.','\\.')));
+    await chart.getByRole('button',{name:de?'Alle':'All',exact:true}).click();assert.match(await coverage.innerText(),/^8 /);await plot.focus();await page.keyboard.press('Home');assert.match(await detail.innerText(),new RegExp(total('288.8').replace('.','\\.')));
+    await chart.getByRole('button',{name:de?'7 Tage':'7 d',exact:true}).click();assert.match(await coverage.innerText(),/7 .*8/);
+    const newest={observed_at_ms:now-1000,total_m3:'288.854'};setChartData(id,{meter_id:id,points:[...points,newest]});
+    const refresh=page.getByRole('button',{name:de?'Angezeigte Daten aktualisieren':'Refresh displayed data',exact:true});await page.locator('.meter-data-refresh:not([disabled])').waitFor();await refresh.click();
+    await detail.getByText(new RegExp(total('288.854').replace('.','\\.'))).waitFor();assert.equal(await chart.getByRole('button',{name:de?'7 Tage':'7 d',exact:true}).getAttribute('aria-pressed'),'true');
+    const later={observed_at_ms:now+20000,total_m3:'288.855'};setChartData(id,{meter_id:id,points:[...points,newest,later]});await page.clock.runFor(30000);await detail.getByText(new RegExp(total('288.855').replace('.','\\.'))).waitFor();
+    // A malformed foreign response can neither replace this graph nor mark
+    // the independent History readback stale. Previous graph is labeled stale.
+    setChartData(id,{meter_id:'66666666-6666-4666-8666-666666666666',points:[{observed_at_ms:now,total_m3:'9999'}]});await refresh.click();
+    await chart.locator('.reading-chart-status').getByText(de?'Graph konnte nicht aktualisiert werden. Zuletzt geladene Messungen.':'Graph refresh failed. Showing previously fetched readings.',{exact:true}).waitFor();
+    assert.match(await detail.innerText(),new RegExp(total('288.855').replace('.','\\.')));assert.doesNotMatch(await chart.innerText(),/9999/);await page.locator('.meter-data-refresh:not([disabled])').waitFor();
+    assert.equal(await page.locator('.meter-data-refresh').getAttribute('data-refresh-state'),'ready');assert.equal(calls.length,0);
+  },{ingress,clock:true,colorScheme:dark?'dark':'light'});
+});
+
+test('History graph aborts detached meter request, shows honest unavailable and no-data or single-point states, and never fetches in Overview',async()=>{
+  const first=initial.id,second='66666666-6666-4666-8666-666666666666',rangePath=id=>'/api/v1/meters/'+id+'/reading-series';
+  await withPage(320,'en-US',async({page,calls,requests,setChartData})=>{
+    const now=await page.evaluate(()=>Date.now());setChartData(first,{meter_id:first,points:[{observed_at_ms:now-1000,total_m3:'12345.6'}]});setChartData(second,{meter_id:second,points:[{observed_at_ms:now,total_m3:'invalid'}]});
+    const oldRequest=page.waitForRequest(r=>r.url().endsWith(rangePath(first)));await page.getByRole('tab',{name:'History',exact:true}).click();await oldRequest;
+    const aborted=page.waitForEvent('requestfailed',{predicate:r=>r.url().endsWith(rangePath(first))});await page.getByLabel('Select water meter',{exact:true}).selectOption(second);
+    assert.match((await aborted).failure()?.errorText??'',/ERR_ABORTED/);await page.getByText('No confirmed reading yet',{exact:true}).waitFor();assert.equal(await page.locator('.reading-chart').count(),0);
+    await page.getByRole('tab',{name:'History',exact:true}).click();const chart=page.locator('.reading-chart');await chart.getByText('Reading trend unavailable.',{exact:true}).waitFor();
+    assert.equal(await chart.locator('.reading-chart-selected').count(),0);assert.doesNotMatch(await chart.innerText(),/12345|invalid/);
+    const older={observed_at_ms:now-2*86400000,total_m3:'3.1'};setChartData(second,{meter_id:second,points:[older]});
+    await page.getByRole('button',{name:'Refresh displayed data',exact:true}).click();await chart.getByText('No readings in this range',{exact:true}).waitFor();assert.equal(await chart.locator('.reading-chart-selected').count(),0);
+    await chart.getByRole('button',{name:'All',exact:true}).click();await chart.getByText('Only one reading in this range.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-detail').innerText(),/3\.1 m³/);assert.equal(await chart.locator('.reading-chart-line').count(),0);
+    await page.getByRole('tab',{name:'Overview',exact:true}).click();await page.getByText('No confirmed reading yet',{exact:true}).waitFor();const before=requests.filter(r=>r.path.endsWith('/reading-series')).length;await page.clock.runFor(30000);assert.equal(requests.filter(r=>r.path.endsWith('/reading-series')).length,before);assert.equal(await page.locator('.reading-chart').count(),0);assert.equal(calls.length,0);
+  },{second:true,ingress:true,clock:true,chartDelay:{id:first,ms:1500}});
 });

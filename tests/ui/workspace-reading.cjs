@@ -9,30 +9,33 @@ const hint={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',status:'reject
 const failed={...hint,observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'failed',reason:'camera_timeout',optical_hint_m3:null,completed_at_ms:1798636860000,has_diagnostic:false};
 const accepted={observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',raw_m3:'12.34',total_m3:'1234.56',observed_at_ms:1798636740000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
 function snapshot(attempt,diagnostic){return {meter_id:meter,last_accepted:null,latest_attempt:attempt,latest_diagnostic:diagnostic,manual_baseline_m3:'99.99',manual_baseline_confirmed:false,manual_event_id:null,resume_required:false};}
-async function withPanel({language='en',history=false,reading=snapshot(hint,hint),missingImage=false,manualResult=202,manualReading=null,manualAnchor=undefined,manualResponse=undefined,paused=false,configuration={id:meter,revision:7,operation:{enabled:true}},configurationDelay=0,readingDelay=0,clock=false,modelStatus=null,historyData=null,historyDelay=0,width=360,ingress=true},fn){
-  const prefix=ingress?'/api/hassio_ingress/synthetic-reading':'',requests=[];let current=reading,model=modelStatus,currentHistory=historyData??{meter_id:meter,readings:[accepted],attempts:[hint,failed]};
+async function withPanel({language='en',history=false,reading=snapshot(hint,hint),missingImage=false,manualResult=202,manualReading=null,manualAnchor=undefined,manualResponse=undefined,paused=false,configuration={id:meter,revision:7,operation:{enabled:true}},configurationDelay=0,readingDelay=0,clock=false,modelStatus=null,historyData=null,historyDelay=0,seriesData=null,seriesDelay=0,ignoreChartAbort=false,width=360,ingress=true},fn){
+  const prefix=ingress?'/api/hassio_ingress/synthetic-reading':'',requests=[];let current=reading,model=modelStatus,currentHistory=historyData??{meter_id:meter,readings:[accepted],attempts:[hint,failed]},currentSeries=seriesData??{meter_id:meter,points:[]},seriesDelayMs=seriesDelay;
   const script=await fs.readFile(path.join(__dirname,'../../web/reading-history.mjs'));
+  const chartScript=await fs.readFile(path.join(__dirname,'../../web/reading-chart.mjs'));
   const recognitionScript=await fs.readFile(path.join(__dirname,'../../web/recognition-diagnostic.mjs'));
   const style=await fs.readFile(path.join(__dirname,'../../web/styles.css'));
   const server=http.createServer((req,res)=>{
     const url=new URL(req.url,'http://localhost');requests.push({path:url.pathname,method:req.method,body:null});
     const local=url.pathname.slice(prefix.length);
     if(!url.pathname.startsWith(prefix+'/')){res.writeHead(404);return res.end();}
+    if(local==='/reading-chart.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(chartScript);}
     if(local==='/reading-history.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(script);}
     if(local==='/recognition-diagnostic.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(recognitionScript);}
     if(local==='/api/v1/recognition-engine'&&model!==null){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify(model));}
     if(local==='/styles.css'){res.writeHead(200,{'Content-Type':'text/css'});return res.end(style);}
-    if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><link rel=stylesheet href=./styles.css><link rel=icon href="data:,"><button id=refresh-test>Refresh displayed data test</button><main id=meter-panel></main><script type=module>import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:${history},paused:${paused},resourceUrl,registerRefresh:refresh=>document.querySelector('#refresh-test').addEventListener('click',refresh),onRefreshState:state=>{const el=document.querySelector('#refresh-test');el.disabled=state.pending||state.blocked;el.dataset.last=state.lastSuccessMs??'';el.dataset.pending=String(state.pending);el.dataset.failed=String(state.failed);},request:async(p,method='GET',data,signal)=>{const r=await fetch(resourceUrl(p),{method,signal,...(data?{body:JSON.stringify(data)}:{})});if(!r.ok){const e=new Error('test response');e.status=r.status;throw e;}return r.json()}}));</script>`);}
+    if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><link rel=stylesheet href=./styles.css><link rel=icon href="data:,"><button id=refresh-test>Refresh displayed data test</button><main id=meter-panel></main><script type=module>import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:${history},paused:${paused},resourceUrl,registerRefresh:refresh=>document.querySelector('#refresh-test').addEventListener('click',refresh),onRefreshState:state=>{const el=document.querySelector('#refresh-test');el.disabled=state.pending||state.blocked;el.dataset.last=state.lastSuccessMs??'';el.dataset.pending=String(state.pending);el.dataset.failed=String(state.failed);},request:async(p,method='GET',data,signal)=>{const r=await fetch(resourceUrl(p),{method,cache:'no-store',signal:${ignoreChartAbort}&&p.endsWith('/reading-series')?undefined:signal,...(data?{body:JSON.stringify(data)}:{})});if(!r.ok){const e=new Error('test response');e.status=r.status;throw e;}return r.json()}}));</script>`);}
     if(local.endsWith('/configuration')&&req.method==='GET'){return setTimeout(()=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(configuration));},configurationDelay);}
     if(local.endsWith('/request-now')&&req.method==='POST'){let body='';req.on('data',v=>body+=v);return req.on('end',()=>{requests.findLast(x=>x.path===url.pathname).body=JSON.parse(body);const anchor=manualAnchor===undefined?current.latest_attempt?.observation_id??null:manualAnchor;if(manualReading)current=manualReading;res.writeHead(manualResult,{'Content-Type':'application/json'});res.end(JSON.stringify(manualResponse===undefined?{meter_id:meter,status:'scheduled',anchor_observation_id:anchor}:manualResponse));});}
     if(local.endsWith('/reading')){return setTimeout(()=>{res.writeHead(current===null?503:200,{'Content-Type':'application/json'});res.end(JSON.stringify(current));},readingDelay);}
+    if(local.endsWith('/reading-series')){const value=currentSeries;const timer=setTimeout(()=>{if(!res.destroyed){res.writeHead(200,{'Content-Type':'application/json','Cache-Control':'no-store'});res.end(JSON.stringify(value));}},seriesDelayMs);res.once('close',()=>clearTimeout(timer));return;}
     if(local.endsWith('/history')){return setTimeout(()=>{res.writeHead(currentHistory===null?503:200,{'Content-Type':'application/json'});res.end(JSON.stringify(currentHistory));},historyDelay);}
     if(local.includes('/diagnostic/')&&!missingImage){res.writeHead(200,{'Content-Type':'image/png'});return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZsAAAAASUVORK5CYII=','base64'));}
     res.writeHead(404);res.end();
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_EXECUTABLE,headless:true});
-  try{const page=await browser.newPage({viewport:{width,height:720}});if(clock)await page.clock.install({time:new Date('2040-01-01T00:00:00Z')});await page.goto(`http://127.0.0.1:${server.address().port}${prefix}/`);await fn(page,requests,value=>current=value,value=>model=value,value=>currentHistory=value);}
+  try{const page=await browser.newPage({viewport:{width,height:720}});if(clock)await page.clock.install({time:new Date('2040-01-01T00:00:00Z')});await page.goto(`http://127.0.0.1:${server.address().port}${prefix}/`);await fn(page,requests,value=>current=value,value=>model=value,value=>currentHistory=value,value=>currentSeries=value,value=>seriesDelayMs=value);}
   finally{await browser.close();await new Promise(resolve=>server.close(resolve));}
 }
 test('overview opens its latest recognition image without click, separates candidate and accepted values and refreshes read-only',async()=>{
@@ -383,15 +386,20 @@ test('today shows time alone, another day date and time, and older attempts have
 test('history periodically refreshes visible data, retaining expanded rows, revealed images, filter and visible anchor',async()=>{
   const extra=Array.from({length:20},(_,i)=>({...hint,observation_id:`eeeeeeee-eeee-4eee-8eee-${String(i).padStart(12,'0')}`,has_diagnostic:false,reason:'clock_unverified',optical_hint_m3:null,completed_at_ms:hint.completed_at_ms+(i-10)*60000}));
   const base={meter_id:meter,readings:[accepted],attempts:[hint,failed,...extra]};
-  await withPanel({history:true,historyData:base,clock:true},async(page,requests,setReading,setModel,setHistory)=>{
+  const firstPoint={observed_at_ms:accepted.observed_at_ms,total_m3:accepted.total_m3};
+  await withPanel({history:true,historyData:base,seriesData:{meter_id:meter,points:[firstPoint]},clock:true},async(page,requests,setReading,setModel,setHistory,setSeries)=>{
     const refresh=page.locator('#refresh-test'),filter=page.getByLabel('Filter history');await filter.waitFor();
+    const chart=page.locator('.reading-chart');await chart.getByRole('button',{name:'All',exact:true}).click();await chart.locator('.reading-chart-detail').getByText(/1234\.56 m/).waitFor();
     const first=await refresh.getAttribute('data-last');assert(Number(first)>0);
     await filter.selectOption('diagnostic');
     const row=page.locator('.history-row').filter({hasText:'12.345678 m³'}),summary=row.locator('summary');await summary.click();await row.getByRole('button',{name:'Show diagnostic images'}).click();await row.getByRole('img',{name:'Recognition overlay'}).waitFor();
     await row.evaluate(el=>{window.savedHistoryRow=el;window.savedHistoryImage=el.querySelector('img');el.scrollIntoView({block:'start'});});
     const before=await row.evaluate(el=>el.getBoundingClientRect().top),imageGets=requests.filter(r=>r.path.includes('/diagnostic/')).length;
     const newer={...hint,observation_id:'dddddddd-dddd-4ddd-8ddd-dddddddddddd',optical_hint_m3:'12.345679',completed_at_ms:hint.completed_at_ms+999999};
-    setHistory({...base,attempts:[newer,...base.attempts]});await page.clock.runFor(30000);
+    const latestAccepted={...accepted,observation_id:'ffffffff-ffff-4fff-8fff-ffffffffffff',total_m3:'1234.567',observed_at_ms:accepted.observed_at_ms+300000};
+    setSeries({meter_id:meter,points:[firstPoint,{observed_at_ms:latestAccepted.observed_at_ms,total_m3:latestAccepted.total_m3}]});
+    setHistory({...base,readings:[latestAccepted,...base.readings],attempts:[newer,...base.attempts]});await page.clock.runFor(30000);
+    await chart.locator('.reading-chart-detail').getByText(/1234\.567 m/).waitFor();assert.equal(await chart.getByRole('button',{name:'All',exact:true}).getAttribute('aria-pressed'),'true');
     await page.locator('.history-row').filter({hasText:'12.345679 m³'}).waitFor();
     assert.equal(await filter.inputValue(),'diagnostic');assert.equal(await row.getAttribute('open'),'');
     assert(await row.evaluate(el=>el===window.savedHistoryRow&&el.querySelector('img')===window.savedHistoryImage));
@@ -440,5 +448,22 @@ test('failed overview refresh leaves prior accepted data visible as stale and di
     setReading(base);await refresh.click();await page.locator('.reading-now button:not([disabled])').waitFor();assert(Number(await refresh.getAttribute('data-last'))>Number(before));assert.equal(requests.filter(r=>r.method==='POST').length,0);
     setReading({...base,schedule:inactiveSchedule('running')});await page.clock.runFor(30000);await page.locator('.schedule-state').getByText('Running',{exact:true}).waitFor();assert.equal(await manual.getAttribute('aria-busy'),'true');
     setReading(null);await page.clock.runFor(30000);await page.getByText('Refresh failed. Showing previously fetched data.',{exact:true}).waitFor();assert.equal(await manual.getAttribute('aria-busy'),'false');assert(await manual.isDisabled());
+  });
+});
+
+
+test('chart-only deadline releases a stalled adapter and preserves truthful History refresh and recovery',async()=>{
+  const base={meter_id:meter,readings:[accepted],attempts:[hint,failed]},first={observed_at_ms:accepted.observed_at_ms,total_m3:accepted.total_m3};
+  // Deliberately ignore the chart signal in this synthetic adapter. A timeout
+  // must still release its own UI gate even before an old transport responds.
+  await withPanel({history:true,historyData:base,seriesData:{meter_id:meter,points:[first]},seriesDelay:60000,ignoreChartAbort:true,clock:true},async(page,requests,setReading,setModel,setHistory,setSeries,setDelay)=>{
+    const chart=page.locator('.reading-chart'),refresh=page.locator('#refresh-test');await page.getByText('1234.56 m³',{exact:true}).waitFor();
+    const headerTime=Number(await refresh.getAttribute('data-last'));assert(headerTime>0);await chart.getByRole('button',{name:'All',exact:true}).click();
+    await page.clock.runFor(12000);await chart.getByText('Reading trend unavailable.',{exact:true}).waitFor();
+    assert.equal(await refresh.getAttribute('data-failed'),'false');assert.equal(Number(await refresh.getAttribute('data-last')),headerTime);assert.equal(await chart.locator('.reading-chart-selected').count(),0);
+    setDelay(0);const recovery=page.waitForResponse(r=>r.url().endsWith('/reading-series'));await refresh.click();await recovery;await chart.locator('.reading-chart-detail').getByText(/1234\.56 m/).waitFor();assert.equal(await chart.locator('.reading-chart-status').innerText(),'Only one reading in this range.');
+    setDelay(60000);const next={observed_at_ms:first.observed_at_ms+300000,total_m3:'1234.567'};setSeries({meter_id:meter,points:[first,next]});await refresh.click();await page.locator('#refresh-test:not([disabled])').waitFor();
+    await page.clock.runFor(12000);await chart.getByText('Graph refresh failed. Showing previously fetched readings.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-detail').innerText(),/1234\.56 m/);assert.equal(await refresh.getAttribute('data-failed'),'false');
+    setDelay(0);await refresh.click();await chart.locator('.reading-chart-detail').getByText(/1234\.567 m/).waitFor();assert.equal(await chart.locator('.reading-chart-status').innerText(),'');assert(requests.every(r=>r.method==='GET'));
   });
 });

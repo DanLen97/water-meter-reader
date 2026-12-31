@@ -97,3 +97,27 @@ these labels from independently validated proof and discards inconsistent
 optional detail rather than claiming contextual evidence that did not occur.
 The restart/clock-session anchor requirement and proof arithmetic are in
 [v2 operational policy](v2-operational-policy.md#context-assisted-extension-35).
+
+The History chart reads `GET /api/v1/meters/{id}/reading-series`, a
+no-store, meter-scoped snapshot of the currently retained accepted history.
+The response contains only `meter_id` and `points` (each with the actual
+`observed_at_ms` and canonical exact decimal `total_m3`). It is bounded by the
+configured history count (at most 10,000), ordered ascending by observation
+time with storage row ID as an internal tie-break. Observation timestamps must
+fit the same UTC year-9999 display domain as the existing reading DTO. Manual baseline events,
+provisional/rejected/failed attempts, images and diagnostic hints are not part
+of this series. The read does not alter retention or acceptance.
+
+The small diagnostic graph is on the History tab only. Its 6 h / 24 h / 7 d /
+All ranges select actual retained timestamps (the default 24 h ends at the
+browser's current time). Empty and single-point ranges are shown explicitly.
+The vertical coordinates use exact integer millilitre differences, and point
+inspection shows the actual local timestamp and exact cumulative m³ value.
+Line segments link only adjacent observations no more than one hour apart and
+not separated by a long gap relative to the visible median positive spacing
+(the visual gap threshold is clamped between 15 minutes and one hour).
+Connecting lines are a diagnostic visual aid, not interpolated measurements
+or a consumption calculation. Chart readback refreshes with visible History,
+has an independent 12-second readback deadline, is cancellable on navigation,
+and never changes measurement
+acceptance, retention, or Home Assistant output.

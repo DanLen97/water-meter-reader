@@ -35,6 +35,7 @@
 !web/recognition-diagnostic.mjs
 !web/reading-history.mjs
 !web/attempt-evidence.mjs
+!web/reading-chart.mjs
 !reader/wheel_phase.py
 !reader/wheel_phase_calibration.py
 !reader/phase_carry.py

@@ -392,3 +392,24 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 .context-assisted-marker{color:var(--warn);font-weight:650;font-size:12px;overflow-wrap:anywhere}
 .context-assisted-summary{display:flex;flex-wrap:wrap;gap:4px 10px;align-items:baseline;margin:8px 0 0}
 .digit-evidence-card-assisted{border-color:var(--warn);border-top-width:3px}
+
+
+/* Small accepted-history diagnostic graph (#43), no extra card/backdrop. */
+.reading-chart{min-width:0;border-bottom:1px solid var(--line);margin:7px 0 15px;padding:0 0 9px}
+.reading-chart-header{display:flex;align-items:center;justify-content:space-between;gap:6px 12px;flex-wrap:wrap;margin-bottom:3px}
+.reading-chart-header h3{font-size:14px;font-weight:650}
+.reading-chart-ranges{display:flex;gap:4px;flex-wrap:wrap}.reading-chart-ranges button{padding:3px 8px;font-size:12px;line-height:1.4}
+.reading-chart-ranges button[aria-pressed=true]{color:var(--accent);border-color:var(--accent);background:var(--soft);font-weight:650}
+.reading-chart-svg{display:block;width:100%;height:164px;overflow:visible;touch-action:pan-y}
+.reading-chart-svg:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.reading-chart-grid{stroke:var(--line);stroke-width:1;stroke-dasharray:3 3;vector-effect:non-scaling-stroke}
+.reading-chart-axis-line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}
+.reading-chart-axis{font-size:10px;fill:var(--muted);font-variant-numeric:tabular-nums}
+.reading-chart-empty{font-size:12px;fill:var(--muted)}
+.reading-chart-line{stroke:var(--accent);stroke-width:1.6;fill:none;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.reading-chart-dots{stroke:var(--accent);stroke-width:3;fill:none;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.reading-chart-selected{fill:var(--panel);stroke:var(--accent);stroke-width:2;vector-effect:non-scaling-stroke;pointer-events:none}
+.reading-chart-coverage{min-height:2.4em;font-size:11px;overflow-wrap:anywhere;margin:0}
+.reading-chart-detail{min-height:1.5em;margin:2px 0;font-weight:600;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
+.reading-chart-status{margin:2px 0 0;overflow-wrap:anywhere}.reading-chart-status:empty{display:none}
+@media(max-width:620px){.reading-chart-header{gap:4px 8px}.reading-chart-ranges button{padding:4px 7px}.reading-chart-coverage{min-height:3em}}
