@@ -23,8 +23,10 @@ MAX_FRAMES=10
 MAX_METADATA_BYTES=8192
 MAX_SHEET_BYTES=65536
 # Extra aligned image references retained across mandatory frame evaluation.
-# Default scheduler concurrency two => <=16 MiB additional aligned RGB storage (conservatively four bytes/pixel).
-MAX_PENDING_ALIGNED_BYTES=8*1024*1024
+# Two typical expanded 1600x1200 captures require ~21.35 MiB. Cap per
+# attempt; default scheduler concurrency two plus one detached optional
+# worker => at most 96 MiB retained RGB references (four bytes/pixel).
+MAX_PENDING_ALIGNED_BYTES=32*1024*1024
 TILE=(80,96)
 SHEET=(640,96)
 DIGIT_REASONS={
