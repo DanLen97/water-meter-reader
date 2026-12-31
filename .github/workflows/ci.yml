@@ -149,6 +149,16 @@ jobs:
           test -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf || (sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core)
           python -u tests/release/qualify.py --requests 6 --interval 2 --memory-mib 512 \
             | tee "$RUNNER_TEMP/wmr-resource-qualification.json"
+  haos:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Build staged HA OS app and run isolated synthetic ingress smoke
+        timeout-minutes: 20
+        run: python -u tests/release/haos_smoke.py
   frontend:
     runs-on: ubuntu-latest
     steps:
@@ -162,6 +172,10 @@ jobs:
         run: npx --no-install playwright-core install --with-deps chromium
       - name: Calibration geometry and browser UI regression tests
         run: npm test
+      - name: Browser UI regression under synthetic HA ingress prefix
+        env:
+          WMR_TEST_INGRESS: "1"
+        run: node --test tests/ui/smoke.cjs
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"

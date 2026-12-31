@@ -15,7 +15,7 @@ from starlette.concurrency import run_in_threadpool
 from .store import Store
 from .reading_store import ReadingStore, ReadingConflict, Retention
 from .volume import parse_m3
-from .security import check_request, configured_hosts, json_body, json_bytes, parse_calibration_json, read_bounded_body
+from .security import deployment_mode, check_request, configured_hosts, json_body, json_bytes, parse_calibration_json, read_bounded_body
 from .camera import CameraError, CameraPolicy, credentials_from, fetch_jpeg, invalid_source
 from .images import ImageError, MAX_IMAGE_BYTES, MAX_BASE64_JPEG_CHARS, decode_reference_base64, verify_jpeg
 from .calibration import CalibrationError, validate_orientation
@@ -178,6 +178,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         await image_slots.acquire()
         request.scope["wmr_image_release"] = image_slots.release
 
+    haos_ingress = deployment_mode(os.environ.get("WMR_DEPLOYMENT", "standalone")) == "haos"
     explicit_hosts = configured_hosts(os.environ.get("WMR_ALLOWED_HOSTS", ""))
     runtime=None
 
@@ -249,7 +250,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                         await run_in_threadpool(window_model.close)
                         window_model=None
 
-    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
+    app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None,
+                  redirect_slashes=not haos_ingress)
     app.include_router(mqtt_settings_router(mqtt_settings,explicit_hosts=explicit_hosts))
 
     @app.exception_handler(CalibrationError)
@@ -269,6 +271,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
 
     @app.middleware("http")
     async def private_network(request: Request, call_next):
+        request.scope["wmr_haos_ingress"] = haos_ingress
         try:
             check_request(request, explicit_hosts)
         except HTTPException as exc:
@@ -282,7 +285,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         response.headers["Content-Security-Policy"] = (
             "default-src 'self'; script-src 'self'; style-src 'self'; "
             "img-src 'self' data:; connect-src 'self'; object-src 'none'; "
-            "frame-ancestors 'none'; base-uri 'none'; form-action 'self'"
+            + ("frame-ancestors 'self'; " if haos_ingress else "frame-ancestors 'none'; ")
+            + "base-uri 'none'; form-action 'self'"
         )
         return response
 
