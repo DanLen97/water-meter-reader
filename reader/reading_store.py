@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 import hashlib
 import json
 import re
+import sqlite3
 from typing import Callable, Mapping
 from uuid import uuid4
 
@@ -642,6 +643,29 @@ class ReadingStore:
                 "candidate_raw_m3":format_m3(row["candidate_raw_ml"]),"quality_ppm":row["quality_ppm"],
                 "optical_hint_m3":format_m3(row["optical_hint_ml"]),
                 "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"])}
+
+    def request_anchor(self,meter_id,expected_revision):
+        """One indexed metadata lookup before advancing an idle scheduler slot.
+
+        No images, network, writes or waiting for database locks. The application
+        calls this synchronously in one event-loop turn only while the target
+        scheduler slot has no running attempt. Any busy/stale read fails closed.
+        """
+        try:
+            with self.store.connect(timeout=0) as db:
+                row=db.execute("""SELECT json_extract(c.document,'$.revision') AS revision,
+                    json_type(c.document,'$.operation.enabled') AS enabled,
+                    (SELECT a.observation_id FROM reading_attempts a INDEXED BY attempts_by_meter
+                     WHERE a.meter_id=c.meter_id ORDER BY a.rowid DESC LIMIT 1) AS anchor
+                    FROM meter_configuration c WHERE c.meter_id=?""",(meter_id,)).fetchone()
+        except sqlite3.OperationalError:
+            raise ReadingConflict("Reading state busy or unavailable; retry request") from None
+        if row is None or row["revision"]!=expected_revision or row["enabled"]!="true":
+            raise ReadingConflict("Configuration changed; reload before requesting a reading")
+        anchor=row["anchor"]
+        if anchor is not None and (not isinstance(anchor,str) or not re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}",anchor)):
+            raise ReadingConflict("Reading state unavailable; retry request")
+        return anchor
 
     def overview(self,meter_id):
         with self.store.connect() as db:

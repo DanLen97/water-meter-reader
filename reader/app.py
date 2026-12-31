@@ -507,9 +507,13 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             raise ConfigurationConflict("Acquisition is paused; explicitly enable it before requesting a reading")
         current=runtime
         if current is None:raise HTTPException(503,"Scheduled acquisition is not available")
-        if not current.scheduler.request_now(meter_id,config["revision"]):
+        anchor=None
+        def capture_anchor():
+            nonlocal anchor
+            anchor=readings.request_anchor(meter_id,config["revision"])
+        if not current.scheduler.request_now(meter_id,config["revision"],before_schedule=capture_anchor):
             raise ConfigurationConflict("Acquisition not eligible, already running or scheduled; wait for its next attempt")
-        return {"meter_id":meter_id,"status":"scheduled"}
+        return {"meter_id":meter_id,"status":"scheduled","anchor_observation_id":anchor}
 
     @app.get("/api/v1/meters/{meter_id}/history")
     async def get_history(meter_id: str,request:Request):

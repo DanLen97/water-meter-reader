@@ -43,8 +43,8 @@ class Store:
         self.path = path
 
     @contextmanager
-    def connect(self):
-        connection = sqlite3.connect(self.path, timeout=5)
+    def connect(self, *, timeout=5):
+        connection = sqlite3.connect(self.path, timeout=timeout)
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA foreign_keys = ON')
         try:

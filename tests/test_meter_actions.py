@@ -8,7 +8,7 @@ from unittest.mock import patch
 from fastapi.testclient import TestClient
 from reader.app import create_app
 from reader.mqtt_output import OutputJournal, MqttReconciler
-from reader.reading_store import DiagnosticPair
+from reader.reading_store import DiagnosticPair, ReadingStore, ReadingConflict
 from reader.store import Store
 from test_calibration_api import setup_body
 from test_haos_ingress import HEADERS, MUTATION, HA_SUPERVISOR_IP
@@ -53,6 +53,15 @@ class MeterActionTests(unittest.TestCase):
             self.assertEqual(enable.status_code,200,enable.text)
             self.assertTrue(enable.json()["operation"]["enabled"])
             self.assertTrue(c.get(url).json()["acquisition_enabled"])
+            readings=ReadingStore(Store(self.db))
+            self.assertIsNone(readings.request_anchor(config["id"],enable.json()["revision"]))
+            with self.assertRaises(ReadingConflict):readings.request_anchor(config["id"],rev)
+            with Store(self.db).connect() as db:
+                db.execute("BEGIN EXCLUSIVE")
+                started=time.monotonic()
+                with self.assertRaisesRegex(ReadingConflict,"busy or unavailable"):
+                    readings.request_anchor(config["id"],enable.json()["revision"])
+                self.assertLess(time.monotonic()-started,1,"anchor must not wait on SQLite locks")
             self.assertEqual(c.post(url+"/reading/request-now",json={"expected_revision":enable.json()["revision"]}).status_code,503)
             self.assertEqual(c.patch(url+"/acquisition",json={"expected_revision":rev,"enabled":False}).status_code,409)
             pause=c.patch(url+"/acquisition",json={"expected_revision":enable.json()["revision"],"enabled":False})
@@ -168,7 +177,7 @@ class RequestNowTests(unittest.TestCase):
                 if requested.status_code!=409 or time.monotonic()>deadline:break
                 time.sleep(.025)
             self.assertEqual(requested.status_code,202,requested.text)
-            self.assertEqual(requested.json(),{"meter_id":meter,"status":"scheduled"})
+            self.assertEqual(requested.json(),{"meter_id":meter,"status":"scheduled","anchor_observation_id":first["observation_id"]})
             self.assertTrue(fixture.entered.wait(5))
             self.assertEqual(c.post(url+"/reading/request-now",json=payload).status_code,409)
             self.assertEqual(c.get(url+"/reading").json()["last_accepted"],first)
@@ -201,12 +210,24 @@ class RequestNowTests(unittest.TestCase):
                 self.fail("No new synthetic diagnostic attempt")
             first=wait_new();self.assertEqual(fixture.calls,3)
             self.assertEqual(c.post(url+"/reading/request-now",json={"expected_revision":config["revision"]+1}).status_code,409)
+            with patch.object(ReadingStore,"request_anchor",side_effect=ReadingConflict("Reading state busy or unavailable; retry request")) as unavailable:
+                deadline=time.monotonic()+3
+                while not unavailable.called and time.monotonic()<deadline:
+                    response=c.post(url+"/reading/request-now",json={"expected_revision":config["revision"]})
+                    self.assertEqual(response.status_code,409,response.text)
+                    time.sleep(.025)
+                self.assertTrue(unavailable.called)
+                self.assertEqual(fixture.calls,3,"failed anchor cannot queue an attempt")
             deadline=time.monotonic()+3
             while True:
                 requested=c.post(url+"/reading/request-now",json={"expected_revision":config["revision"]})
                 if requested.status_code!=409 or time.monotonic()>deadline:break
                 time.sleep(.025)
             self.assertEqual(requested.status_code,202,requested.text)
+            # The first ordinary attempt committed before the click. A stale
+            # browser snapshot could have omitted it, but the server anchor
+            # must contain it, not report it as the requested result.
+            self.assertEqual(requested.json(),{"meter_id":meter,"status":"scheduled","anchor_observation_id":first})
             wait_new(first);self.assertEqual(fixture.calls,6)
             self.assertEqual(c.get(url+"/history").json()["readings"],[])
             self.assertFalse(c.get("/api/v1/home-assistant").json()["enabled"])
