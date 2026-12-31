@@ -183,3 +183,19 @@ input,select {width:100%;min-width:0;padding:8px}
 .ha-settings .section {margin-top:7px}
 .ha-actions {display:flex;flex-wrap:wrap;gap:7px}
 .ha-actions button {max-width:100%;white-space:normal}
+
+.guided-layout{margin-bottom:18px;border-bottom:1px solid var(--line);padding-bottom:12px}
+.reading-preview{display:flex;flex-wrap:wrap;gap:3px;align-items:center;margin:10px 0}
+.reading-slot{border:1px solid var(--line);border-radius:3px;min-width:24px;padding:4px 5px;text-align:center;font:600 19px/1.2 ui-monospace,Consolas,monospace;color:var(--muted)}
+.reading-slot.marked{border-color:var(--accent);color:var(--accent)}
+.reading-separator{font:600 21px/1 ui-monospace,Consolas,monospace;margin:0 2px}
+.region-workspace details{margin:8px 0}.region-workspace summary{cursor:pointer;color:var(--accent)}
+
+.alignment-guides{pointer-events:none}
+.alignment-guides line{stroke:#fff;stroke-width:1.5;stroke-dasharray:5 4;vector-effect:non-scaling-stroke;filter:drop-shadow(0 0 1px #18252b)}
+
+.guided-reference-step{margin-top:12px}
+.guided-reference{display:block}
+.guided-reference .source-main{margin-top:10px}
+.guided-reference .proposal-panel{min-height:0}
+.guided-reference .proposal-status{height:auto;min-height:34px}

@@ -189,7 +189,7 @@ function formErrorMessage(error) {
   if(error==="name")return t("Gib einen Zählernamen mit 1–100 Zeichen ein.","Enter a meter name of 1–100 characters.");
   if(error==="baseline")return t("Gib einen gültigen nichtnegativen Dezimalwert mit höchstens sechs Nachkommastellen ein.","Enter a valid nonnegative decimal with at most six fractional digits.");
   if(error==="create")return t("Anlegen fehlgeschlagen. Die Einrichtung bleibt erhalten.","Creation failed. Your setup is retained.");
-  if(["geometry_padding","source_conflict","calibration_load","calibration_invalid","reference_required","rotation_bounds","save_regions_first","geometry_review","baseline_review","baseline_missing","baseline_resolution","baseline_range","operation_invalid","reference_readback"].includes(error))return calibrationErrorMessage(error);
+  if(["guided_count","guided_pointer","guided_order","guided_rotation_review","geometry_padding","source_conflict","calibration_load","calibration_invalid","reference_required","rotation_bounds","save_regions_first","geometry_review","baseline_review","baseline_missing","baseline_resolution","baseline_range","operation_invalid","reference_readback"].includes(error))return calibrationErrorMessage(error);
   if(error==="create_uncertain")return t("Anlegen konnte nicht bestätigt werden. Lade die Zählerliste neu, bevor du es erneut versuchst.","Creation could not be confirmed. Reload the meter list before trying again.");
   if(error==="save")return t("Speichern fehlgeschlagen. Die Änderungen bleiben erhalten.","Save failed. Your changes are retained.");
   if(error==="uncertain")return t("Speichern konnte nicht bestätigt werden. Prüfe den gespeicherten Stand, bevor du es erneut versuchst.","Save could not be confirmed. Check the stored configuration before retrying.");
@@ -473,7 +473,7 @@ function revokeCameraFrames(entry,id,revision){
     entry.pendingImage=null;entry.rotationAnchor=null;entry.tentative=null;entry.rotationPreviewUnavailable=false;
     entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.referenceError=null;
     if(entry.config){entry.orientation=clone(entry.config.orientation);delete entry.dirty.reference;}
-    else{entry.orientation=defaultOrientation();entry.geometry=emptyGeometry();entry.selection={};}
+    else{entry.orientation=defaultOrientation();entry.geometry=emptyGeometry();entry.selection={};entry.pointerReviewed?.clear();}
   }
 }
 function revokeStaleCameraFrames(){
@@ -537,15 +537,15 @@ function captureView(record,source) {
     paragraph(capture?.image?capture.image.width+" × "+capture.image.height+" px · "+t("Testaufnahme, keine Messung","Test snapshot, not a reading"):t("Die Testaufnahme wird nicht automatisch als Referenz gespeichert.","The test snapshot is not automatically stored as a reference."),"muted small"));
 }
 
-function cameraConfiguration(record) {
+function cameraConfiguration(record,guided=false) {
   const choice=sourceChoice(record),source=cameraState.sources.find(s=>s.id===choice);
   const testing=!!(source&&cameraState.capture?.key===captureKey(record,source)&&cameraState.capture.pending);
   const picker=element("select",{id:"camera-source",disabled:state.mutation||cameraState.loading||!cameraState.loaded||!!cameraState.editor,onChange:event=>{
     pinSource(record,event.target.value||null);cameraState.capture=null;state.formError=null;render();
-  }},element("option",{value:""},t("Keine Kamera (Demo)","No camera (demo)")),cameraState.sources.map(s=>element("option",{value:s.id},s.name)));
+  }},element("option",{value:""},t("Keine Kamera","No camera")),cameraState.sources.map(s=>element("option",{value:s.id},s.name)));
   if(choice&&!source)picker.append(element("option",{value:choice,disabled:true},t("Nicht verfügbare Quelle","Unavailable source")));
   picker.value=choice??"";
-  const result=element("div",{className:"source-workspace"},
+  const result=element("div",{className:guided?"guided-source":"source-workspace"},
     element("div",{className:"source-main"},
       element("h2",{},t("Bildquelle","Image source")),
       meterNameField(record),paragraph(t("Kameraquellen können mehreren Zählern zugeordnet werden. Die Kamera wird ausschließlich vom lokalen Dienst abgerufen.","Camera sources can be assigned to multiple meters. Only the local service contacts the camera."),"muted small"),
@@ -559,7 +559,7 @@ function cameraConfiguration(record) {
         button(t("Neue Kameraquelle","New camera source"),()=>editSource(),{disabled:state.mutation||!cameraState.loaded||!!cameraState.editor||testing}),
         source?button(t("Kameraquelle bearbeiten","Edit camera source"),()=>editSource(source),{disabled:state.mutation||!!cameraState.editor||testing}):null),
       cameraState.editor?sourceEditorView(cameraState.editor):null),
-    captureView(record,source));
+    guided?null:captureView(record,source));
   return result;
 }
 
@@ -701,7 +701,28 @@ function meterNameField(record){
   const e=state.page==="wizard"?state.wizard:calibrationEntry(record.id);
   return field(t("Zählername","Meter name"),"meter-name",e.name,v=>{invalidateProposals(e,{pendingOnly:true});e.name=v;if(e.dirty){e.nameEdited=v.trim()!==e.config.name;e.dirty.source=!!(e.nameEdited||e.assignmentEdited);}},{maxlength:400,autocomplete:"off"});
 }
+const guidedSetup=entry=>!entry.config&&entry.setupMode==="guided";
+const guidedCount=entry=>entry.wholePlaces+entry.fractionPlaces;
+function guidedRegionLimit(entry,kind){
+  return guidedSetup(entry)?kind==="digits"?guidedCount(entry):Math.max(0,Math.min(4,6-entry.fractionPlaces)):kind==="digits"?19:4;
+}
+function guidedHorizontalOrder(entry){
+  // The guided flow promises a single left-to-right digit row. The advanced
+  // editor remains available for non-standard displays.
+  const digits=entry.geometry.digits;
+  return digits.every((r,i)=>i===0||digits[i-1].rect.x+digits[i-1].rect.width<=r.rect.x);
+}
+function assignGuidedPlaces(entry){
+  if(!guidedSetup(entry))return;
+  entry.geometry.digits.sort((a,b)=>a.rect.x+a.rect.width/2-b.rect.x-b.rect.width/2);
+  entry.geometry.digits.forEach((r,i)=>r.exponent=entry.wholePlaces-1-i);
+  entry.geometry.dials.forEach((r,i)=>r.exponent=-entry.fractionPlaces-1-i);
+}
 function geometryChanged(entry,kind){invalidateProposals(entry,{pendingOnly:true});
+  if(guidedSetup(entry)){assignGuidedPlaces(entry);if(kind==="digits"&&entry.guidedRotationReview)entry.guidedRotationReviewed=false;if(kind==="dials"){
+    entry.pointerReviewed.delete(entry.selection.dials);
+    for(const id of entry.pointerReviewed)if(!entry.geometry.dials.some(r=>r.id===id))entry.pointerReviewed.delete(id);
+  }}
   if(entry.dirty)entry.dirty[kind]=true;
   entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.rotationAnchor=null;entry.tentative=null;
 }
@@ -732,6 +753,7 @@ function proposalEntryActive(entry){
 }
 function invalidateProposals(entry,{pendingOnly=false}={}){
   if(!entry||pendingOnly&&entry.proposals?.status!=="loading")return;
+  entry.proposalUnavailable=null;
   entry.proposals?.controller?.abort();
   entry.proposals=null;
 }
@@ -763,7 +785,12 @@ function proposalResponse(value,context,frame){
 }
 async function requestProposals(entry){
   const context=proposalContext(entry),frame=currentFrame(entry);
-  if(!context||!frame||entry.referenceLoading||entry.referenceError||state.mutation||!proposalEntryActive(entry))return;
+  if(!proposalEntryActive(entry)||state.mutation)return;
+  if(!context||!frame||entry.referenceLoading||entry.referenceError){
+    entry.proposalUnavailable=entry.referenceLoading?"loading":entry.referenceError||!currentImage(entry)?"reference":"source";
+    refreshProposalViews(entry);return;
+  }
+  entry.proposalUnavailable=null;
   invalidateProposals(entry);
   const controller=new AbortController(),proposal={context,controller,status:"loading",regions:[],used:new Set()};
   entry.proposals=proposal;refreshProposalViews(entry);
@@ -787,6 +814,9 @@ function availableProposals(entry,kind=null){
 }
 function proposalMessage(entry){
   const result=activeProposals(entry);
+  if(!result&&(entry.proposalUnavailable==="source"||currentImage(entry)&&!proposalContext(entry)))return t("Bildquelle hat sich geändert. Prüfe die Kamera erneut. Du kannst Bereiche manuell markieren.","The image source changed. Review the camera again. You can mark regions manually.");
+  if(!result&&entry.proposalUnavailable==="reference")return t("Zuerst ein gültiges Referenzbild wählen. Danach kannst du Bereiche manuell markieren.","Choose a valid reference image first. Then you can mark regions manually.");
+  if(!result&&entry.proposalUnavailable==="loading")return t("Bild wird geladen. Versuche es danach erneut.","Loading image. Try again when it is ready.");
   if(!result)return t("Vorschläge sind optional. Bereiche können manuell erstellt werden.","Suggestions are optional. Regions can be added manually.");
   if(result.status==="loading")return t("Lokale Bildanalyse läuft…","Analyzing image locally…");
   if(result.status==="busy")return t("Bildanalyse ausgelastet. Erneut versuchen oder manuell markieren.","Image analysis is busy. Try again or add regions manually.");
@@ -804,7 +834,7 @@ function proposalLabel(r){
 function adoptProposals(entry,kind,keys){
   if(state.mutation||entry.referenceLoading||!proposalEntryActive(entry)||(!state.wizard&&entry.dirty.reference))return;
   const result=activeProposals(entry),candidates=availableProposals(entry,kind).filter(r=>keys.includes(r.key));
-  if(!result||!candidates.length||entry.geometry[kind].length+candidates.length>(kind==="digits"?19:4))return;
+  if(!result||!candidates.length||entry.geometry[kind].length+candidates.length>guidedRegionLimit(entry,kind))return;
   for(const candidate of candidates){
     const rect=clone(candidate.rect),region={id:idForRegion(),rect,exponent:null};
     if(kind==="dials"){
@@ -833,7 +863,7 @@ function proposalControls(entry,kind=null){
     trigger.disabled=state.mutation||!!entry.referenceLoading||!!entry.referenceError||!currentImage(entry)||result?.status==="loading";
     status.textContent=proposalMessage(entry);list.replaceChildren();
     if(!kind)return;
-    const limit=kind==="digits"?19:4,remaining=limit-entry.geometry[kind].length;
+    const limit=guidedRegionLimit(entry,kind),remaining=limit-entry.geometry[kind].length;
     if(available.length>1)list.append(button(t("Alle Vorschläge hinzufügen","Add all suggestions"),()=>adoptProposals(entry,kind,available.map(r=>r.key)),{disabled:state.mutation||available.length>remaining}));
     for(const candidate of available){
       list.append(element("div",{className:"proposal-row"},
@@ -854,9 +884,9 @@ function markReferenceDraft(entry,img){
   const same=currentImage(entry)?.dataUrl===img.dataUrl;
   if(same){if(entry.pendingImage?.cameraOrigin&&!img.cameraOrigin){invalidateProposals(entry);entry.pendingImage={...img};entry.referenceError=null;return true;}entry.referenceError=null;return false;}
   invalidateProposals(entry);entry.adoptedSuggestionIds=new Set();entry.pendingImage=img;entry.referenceError=null;entry.orientation=defaultOrientation();
-  entry.rotationAnchor=null;entry.tentative=null;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;
+  entry.rotationAnchor=null;entry.tentative=null;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.pointerReviewed?.clear();
   if(entry.dirty)entry.dirty.reference=true;
-  else{entry.geometry=emptyGeometry();entry.selection={};}
+  else{entry.geometry=emptyGeometry();entry.selection={};entry.pointerReviewed?.clear();entry.guidedRotationReview=false;entry.guidedRotationReviewed=false;}
   return true;
 }
 function discardReferenceDraft(entry){
@@ -922,8 +952,11 @@ function rotateDraft(entry,quarter,fine){
       const anchor=entry.rotationAnchor||{geometry:clone(entry.geometry),frame:currentFrame(entry)};
       const rotated=reprojectGeometry(anchor.geometry,anchor.frame,nextFrame);
       entry.geometry=rotated.geometry;entry.rotationAnchor=anchor;entry.tentative=rotated;
+      if(guidedSetup(entry)&&entry.geometry.digits.length){
+        assignGuidedPlaces(entry);entry.guidedRotationReview=true;entry.guidedRotationReviewed=false;
+      }
     }
-    invalidateProposals(entry);entry.orientation=next;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.referenceError=null;return true;
+    invalidateProposals(entry);entry.orientation=next;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.pointerReviewed?.clear();entry.referenceError=null;return true;
   }catch{entry.referenceError="rotation_bounds";return false;}
 }
 function referenceGeometry(entry){
@@ -950,6 +983,13 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
   const svg=svgElement("svg",{class:"calibration-canvas",viewBox:"0 0 "+frame.width+" "+frame.height,role:editable?"group":"img",
     "aria-label":t("Referenzbild","Reference image")});
   svg.append(svgElement("g",{transform:"matrix("+frame.matrix.join(" ")+")"},svgElement("image",{href:image.dataUrl,x:0,y:0,width:image.width,height:image.height,preserveAspectRatio:"none"})));
+  if(reference&&entry.alignmentGuides!==false){
+    const grid=svgElement("g",{class:"alignment-guides","aria-hidden":"true"});
+    for(const fraction of [.25,.5,.75]){
+      grid.append(svgElement("line",{x1:0,x2:frame.width,y1:frame.height*fraction,y2:frame.height*fraction}),svgElement("line",{x1:frame.width*fraction,x2:frame.width*fraction,y1:0,y2:frame.height}));
+    }
+    svg.append(grid);
+  }
   const proposalsLayer=svgElement("g",{class:"proposal-overlay","aria-hidden":"true"});if(reference||editable)svg.append(proposalsLayer);const layer=svgElement("g",{class:"calibration-overlay"});
   svg.append(layer);
   const px=(p)=>({x:p.x/coordinateUnit*frame.width,y:p.y/coordinateUnit*frame.height});
@@ -996,7 +1036,12 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
       if(!event.isPrimary||event.button!==0||state.mutation||gesture)return;
       const target=event.target.closest("[data-region-id]"),start=clientPoint(event);
       const region=entry.geometry[kind].find(r=>r.id===target?.getAttribute("data-region-id"));
-      if(!region||!start)return;
+      if(!start)return;
+      if(!region&&guidedSetup(entry)&&entry.drawRegion===kind&&entry.geometry[kind].length<guidedRegionLimit(entry,kind)){
+        gesture={id:event.pointerId,start,mode:"create",preview:null};
+        svg.setPointerCapture(event.pointerId);event.preventDefault();return;
+      }
+      if(!region)return;
       entry.selection[kind]=region.id;gesture={id:event.pointerId,start,region:clone(region),mode:target.getAttribute("data-gesture"),preview:null};
       svg.setPointerCapture(event.pointerId);event.preventDefault();paint();
     });
@@ -1005,6 +1050,11 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
       const point=clientPoint(event,true);if(!point)return;
       const g=gesture;
       try{
+        if(g.mode==="create"){
+          const x=Math.min(g.start.x,point.x),y=Math.min(g.start.y,point.y),width=Math.abs(point.x-g.start.x),height=Math.abs(point.y-g.start.y);
+          g.preview={rect:{x,y,width,height},exponent:0};
+          paint();const top=px(g.preview.rect);layer.append(svgElement("rect",{x:top.x,y:top.y,width:width/coordinateUnit*frame.width,height:height/coordinateUnit*frame.height,class:"roi-box selected"}));return;
+        }
         g.preview=g.mode==="resize"?resizeRegion(g.region,point,Math.ceil(Math.max(coordinateUnit/frame.width,coordinateUnit/frame.height))):
           g.mode==="center"||g.mode==="zero"?setDialPoint(g.region,g.mode,point):moveRegion(g.region,point.x-g.start.x,point.y-g.start.y);
         paint(g.preview);
@@ -1012,8 +1062,16 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
     });
     const finish=(event,commit)=>{
       if(!gesture||gesture.id!==event.pointerId)return;
-      const preview=gesture.preview;gesture=null;
-      if(commit&&preview){entry.geometry=replaceRegion(entry.geometry,kind,preview);geometryChanged(entry,kind);}
+      const preview=gesture.preview,mode=gesture.mode;gesture=null;
+      if(commit&&preview){
+        if(mode==="create"){
+          if(regionRectValid(preview.rect,frame)&&regionInsideSource(preview,frame)){
+            const rect=preview.rect,center={x:rect.x+Math.floor(rect.width/2),y:rect.y+Math.floor(rect.height/2)};
+            const newBox={...preview,id:idForRegion(),...(kind==="dials"?{center,zero:{x:center.x,y:rect.y},direction:""}:{})};
+            entry.geometry=appendRegion(entry.geometry,kind,newBox);entry.selection[kind]=newBox.id;geometryChanged(entry,kind);
+          }else state.formError="calibration_invalid";
+        }else{entry.geometry=replaceRegion(entry.geometry,kind,preview);geometryChanged(entry,kind);}
+      }
       if(svg.hasPointerCapture(event.pointerId))svg.releasePointerCapture(event.pointerId);
       render();
     };
@@ -1031,9 +1089,11 @@ function referenceView(record,entry){
     const old=document.querySelector("[data-calibration-preview]");if(old)old.replaceChildren(canvasGeometry(entry,{reference:true}));
     const status=document.querySelector("#rotation-warning");if(status)status.textContent=entry.referenceError?calibrationErrorMessage(entry.referenceError):entry.rotationPreviewUnavailable?t("Vorschau nicht möglich. Beim Speichern werden die Originalbereiche serverseitig geprüft.","Preview unavailable. Saving validates the original regions on the server."):t("Geometrie nach Drehung erneut prüfen.","Review geometry again after rotation.");
     const save=document.querySelector("#save-reference");if(save)save.disabled=state.mutation||blocked||!!entry.referenceError||(!entry.pendingImage&&sameOrientation(entry.orientation,entry.config.orientation));
-    const fine=document.querySelector("#fine-angle");if(fine)fine.setAttribute("aria-invalid",String(!!entry.referenceError));refreshProposalViews(entry);
+    const fine=document.querySelector("#fine-angle");if(fine)fine.setAttribute("aria-invalid",String(!!entry.referenceError));
+    document.querySelectorAll("[data-fine-delta]").forEach(b=>{const delta=Number(b.dataset.fineDelta);b.disabled=!img||state.mutation||entry.referenceLoading||blocked||(delta<0?entry.orientation.fine_millidegrees<=-45000:entry.orientation.fine_millidegrees>=45000);});
+    refreshProposalViews(entry);
   };
-  return element("div",{className:"source-workspace reference-workspace"},
+  return element("div",{className:"source-workspace reference-workspace"+(guidedSetup(entry)?" guided-reference":"")},
     element("div",{"data-calibration-preview":""},canvasGeometry(entry,{reference:true})),
     element("div",{className:"source-main"},
       element("h2",{},t("Referenz & Ausrichtung","Reference & alignment")),
@@ -1048,6 +1108,10 @@ function referenceView(record,entry){
         button("↶ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns-1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad gegen den Uhrzeigersinn","Rotate 90 degrees counterclockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked}),
         button("↷ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns+1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad im Uhrzeigersinn","Rotate 90 degrees clockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked}),
         button(t("Drehung zurücksetzen","Reset rotation"),()=>{rotateDraft(entry,0,0);render();},{disabled:!img||state.mutation||entry.referenceLoading||blocked})),
+      element("div",{className:"source-actions"},[-5,-1,1,5].map(delta=>button((delta>0?"+":"\u2212")+Math.abs(delta)+"\u00b0",()=>{
+        rotateDraft(entry,entry.orientation.quarter_turns,Math.max(-45000,Math.min(45000,entry.orientation.fine_millidegrees+delta*1000)));render();
+      },{"data-fine-delta":String(delta),"aria-label":delta>0?t(delta+" Grad im Uhrzeigersinn","Rotate "+delta+" degrees clockwise"):t(Math.abs(delta)+" Grad gegen den Uhrzeigersinn","Rotate "+Math.abs(delta)+" degrees counterclockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked||(delta<0?entry.orientation.fine_millidegrees<=-45000:entry.orientation.fine_millidegrees>=45000)}))),
+      checkbox(t("Ausrichtungshilfen anzeigen","Show alignment guides"),"alignment-guides",entry.alignmentGuides!==false,v=>{entry.alignmentGuides=v;refresh();},!img),
       element("div",{className:"field"},element("label",{for:"fine-angle"},t("Feinwinkel (°)","Fine angle (°)")),
         element("input",{id:"fine-angle",type:"number",min:"-45",max:"45",step:"0.001",value:entry.orientation.fine_millidegrees/1000,disabled:!img||state.mutation||entry.referenceLoading||blocked,
           onInput:event=>{const el=event.target;if(el.value!==""&&el.validity.valid){rotateDraft(entry,entry.orientation.quarter_turns,Math.round(Number(el.value)*1000));}else entry.referenceError="fine_angle";refresh();}})),
@@ -1067,25 +1131,62 @@ function regionLabel(entry,kind,id){
   return (kind==="digits"?t("Ziffer","Digit"):t("Zeiger","Dial"))+" "+index;
 }
 function newRegion(entry,kind){
-  const frame=currentFrame(entry);if(!frame)return;
+  const frame=currentFrame(entry);if(!frame||entry.geometry[kind].length>=guidedRegionLimit(entry,kind))return;
   const list=entry.geometry[kind],index=list.length;
   const w=Math.min(coordinateUnit,Math.max(Math.ceil(coordinateUnit/frame.width),kind==="digits"?130000:200000));
   const h=Math.min(coordinateUnit,Math.max(Math.ceil(coordinateUnit/frame.height),kind==="digits"?220000:300000));
   const x=Math.min(coordinateUnit-w,100000+index*(w+15000)),y=Math.min(coordinateUnit-h,kind==="digits"?200000:550000);
   const exponent=kind==="digits"?(list.at(-1)?.exponent??1)-1:(list.at(-1)?.exponent??entry.geometry.digits.at(-1)?.exponent??0)-1;
   const region={id:idForRegion(),rect:{x,y,width:w,height:h},exponent:Math.max(-6,exponent),
-    ...(kind==="dials"?{center:{x:x+Math.floor(w/2),y:y+Math.floor(h/2)},zero:{x:x+Math.floor(w/2),y},direction:"cw"}:{})};
+    ...(kind==="dials"?{center:{x:x+Math.floor(w/2),y:y+Math.floor(h/2)},zero:{x:x+Math.floor(w/2),y},direction:guidedSetup(entry)?"":"cw"}:{})};
   try{entry.geometry=appendRegion(entry.geometry,kind,region);entry.selection[kind]=region.id;geometryChanged(entry,kind);render();}catch{state.formError="calibration_invalid";render();}
 }
+function placeLabel(exponent){
+  if(!Number.isInteger(exponent)||exponent<-6||exponent>12)return "–";
+  const n=exponent>=0?10**exponent:10**(exponent+3);
+  return new Intl.NumberFormat(language==="de"?"de-AT":"en-US",{maximumFractionDigits:3}).format(n)+(exponent>=0?" m³":" L");
+}
+function guidedPreview(entry,baseline=null){
+  const count=guidedCount(entry)+entry.geometry.dials.length,values=baseline===null?null:baseline.split(".");
+  const display=values?(entry.wholePlaces?values[0].padStart(entry.wholePlaces,"0"):"")+(values[1]??"").padEnd(count-entry.wholePlaces,"0"):null;
+  const slots=[];for(let i=0;i<count;i++){
+    if(i===entry.wholePlaces)slots.push(element("span",{className:"reading-separator"},language==="de"?",":"."));
+    const marked=i<guidedCount(entry)?i<entry.geometry.digits.length:entry.pointerReviewed.has(entry.geometry.dials[i-guidedCount(entry)]?.id);
+    slots.push(element("span",{className:"reading-slot"+(marked?" marked":""),title:placeLabel(entry.wholePlaces-1-i)},display?.[i]??"–"));
+  }
+  return element("div",{className:"reading-preview","aria-label":t("Anzeigevorschau","Display preview")},slots,element("span",{className:"small muted"},"m³"));
+}
+function guidedLayoutPanel(entry,kind){
+  const change=(key,n)=>{
+    entry[key]=n;assignGuidedPlaces(entry);entry.pointerReviewed.clear();if(entry.guidedRotationReview)entry.guidedRotationReviewed=false;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;state.formError=null;render();
+  };
+  const countPicker=(key,label,max)=>element("div",{className:"field"},element("label",{for:"place-"+key},label),element("select",{id:"place-"+key,value:String(entry[key]),onChange:e=>change(key,Number(e.target.value)),disabled:state.mutation},
+    Array.from({length:max+1},(_,n)=>element("option",{value:String(n),selected:n===entry[key]},String(n)))));
+  const marked=entry.geometry.digits.length,expected=guidedCount(entry);
+  return element("section",{className:"guided-layout"},element("h2",{},kind==="digits"?t("So ist die Anzeige aufgebaut","Display layout"):t("Zusätzliche Stellen","Additional places")),
+    kind==="digits"?element("div",{className:"calibration-fields"},countPicker("wholePlaces",t("Ziffern vor dem Komma","Digits before decimal"),12),countPicker("fractionPlaces",t("Ziffern nach dem Komma","Digits after decimal"),6)):paragraph(t("Zeiger fügen weitere Stellen hinzu. Ohne Zeiger kannst du diesen Schritt überspringen.","Pointers add finer places. You can skip this step if there are none."),"muted small"),
+    guidedPreview(entry),paragraph(kind==="digits"?t(marked+" von "+expected+" Ziffern markiert",marked+" of "+expected+" digits marked"):t(entry.geometry.dials.length+" Zeiger markiert",entry.geometry.dials.length+" pointers marked"),"small muted"),
+    kind==="digits"&&marked<expected?paragraph(t("Als Nächstes: Ziffer "+(marked+1)+" von links ("+placeLabel(entry.wholePlaces-1-marked)+").","Next: digit "+(marked+1)+" from the left ("+placeLabel(entry.wholePlaces-1-marked)+")."),"notice"):null,
+    kind==="digits"&&entry.guidedRotationReview?element("div",{className:"notice"},paragraph(t("Drehung ge\u00e4ndert. Pr\u00fcfe die Reihenfolge der Ziffern von links nach rechts.","Rotation changed. Check the digit order from left to right.")),
+      checkbox(t("Ich habe die Ziffernreihenfolge nach der Drehung ge\u00fcft.","I checked the digit order after rotation"),"guided-rotation-review",entry.guidedRotationReviewed,v=>{entry.guidedRotationReviewed=v;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;},marked!==expected||!guidedHorizontalOrder(entry))):null,
+    kind==="digits"&&marked>expected?paragraph(t("Entferne überzählige Markierungen oder korrigiere die Anzahl der Stellen.","Remove extra regions or correct the number of places."),"notice error"):null);
+}
 function regionEditor(entry,kind){
-  const frame=currentFrame(entry),list=entry.geometry[kind];
+  const frame=currentFrame(entry),list=entry.geometry[kind],guided=guidedSetup(entry);
   if(!frame||(!state.wizard&&(entry.dirty.reference||entry.referenceLoading)))return element("div",{},paragraph(t("Zuerst Referenz und Drehung speichern.","Store the reference and rotation first."),"notice"));
   if(!list.some(r=>r.id===entry.selection[kind]))entry.selection[kind]=list[0]?.id;
   const selected=()=>entry.geometry[kind].find(r=>r.id===entry.selection[kind]);
+  const regionButtons=()=>entry.geometry[kind].map(r=>button(regionLabel(entry,kind,r.id)+(guided?" · "+placeLabel(r.exponent):""),()=>{entry.selection[kind]=r.id;render();},{className:"region-item","aria-pressed":String(entry.selection[kind]===r.id),disabled:state.mutation}));
   function edit(value){
     const r=selected();if(!r)return;
     entry.geometry=replaceRegion(entry.geometry,kind,value(r));geometryChanged(entry,kind);
     document.querySelector(".calibration-canvas")?.refreshGeometry?.();
+    if(guided){
+      document.querySelector(".region-list")?.replaceChildren(...regionButtons());
+      const place=document.querySelector("#guided-place-value");if(place)place.textContent=(kind==="dials"?t("Wert je Teilstrich: ","Value per division: "):t("Wert je Stelle: ","Value per place: "))+placeLabel(selected()?.exponent);
+    }
+    if(guided&&kind==="digits"){const check=document.querySelector("#guided-rotation-review");if(check){check.checked=false;check.disabled=state.mutation||entry.geometry.digits.length!==guidedCount(entry)||!guidedHorizontalOrder(entry);}}
+    if(guided&&kind==="dials"){const check=document.querySelector("#pointer-reviewed");if(check){check.checked=false;check.disabled=state.mutation||!dialCalibrationValid(selected(),frame);}}
   }
   const exact=(label,id,value,callback,percent=false)=>field(label,id,!Number.isFinite(value)?"":percent?String(Number((value/10000).toFixed(4))):String(value),raw=>{
     const normalized=raw.trim().replace(",",".");
@@ -1102,30 +1203,38 @@ function regionEditor(entry,kind){
   const r=selected();
   return element("div",{className:"source-workspace region-workspace"},
     element("div",{},element("h2",{},kind==="digits"?t("Ziffernwerk","Roller digits"):t("Analoge Zeiger","Analog dials")),
-      paragraph(t("Bereich ziehen oder an der Ecke skalieren. Exakte Positionen rechts einstellen.","Drag a region or resize its corner. Use the exact position fields."),"muted small"),
+      paragraph(guided?t("Vorschläge prüfen oder Manuell markieren wählen und einen Rahmen um jede Stelle ziehen. Rahmen lassen sich verschieben und vergrößern.","Review suggestions or choose Mark manually and drag a box around each place. Boxes can be moved and resized."):t("Bereich ziehen oder an der Ecke skalieren. Exakte Positionen rechts einstellen.","Drag a region or resize its corner. Use the exact position fields."),"muted small"),
       canvasGeometry(entry,{kind,editable:true}),proposalControls(entry,kind),
-      button(kind==="digits"?t("Ziffer hinzufügen","Add digit"):t("Zeiger hinzufügen","Add dial"),()=>newRegion(entry,kind),{disabled:state.mutation||list.length>=(kind==="digits"?19:4)})),
-    element("div",{className:"source-main"},element("h2",{},t("Bereiche","Regions")),
-      element("div",{className:"region-list"},list.map(r=>button(regionLabel(entry,kind,r.id),()=>{entry.selection[kind]=r.id;render();},{className:"region-item","aria-pressed":String(entry.selection[kind]===r.id),disabled:state.mutation}))),
+      guided?button(t("Manuell markieren","Mark manually"),()=>{entry.drawRegion=kind;render();},{className:entry.drawRegion===kind?"primary":"",disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)}):null,
+      button(kind==="digits"?t("Ziffer hinzufügen","Add digit"):t("Zeiger hinzufügen","Add dial"),()=>newRegion(entry,kind),{disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)})),
+    element("div",{className:"source-main"},guided?guidedLayoutPanel(entry,kind):null,element("h2",{},guided?t("Markierte Stellen","Marked places"):t("Bereiche","Regions")),
+      element("div",{className:"region-list"},regionButtons()),
       r?element("div",{},
         element("div",{className:"source-actions"},
-          button(t("Nach oben","Move up"),()=>{entry.geometry=reorderRegion(entry.geometry,kind,r.id,-1);geometryChanged(entry,kind);render();},{disabled:state.mutation||list[0].id===r.id}),
-          button(t("Nach unten","Move down"),()=>{entry.geometry=reorderRegion(entry.geometry,kind,r.id,1);geometryChanged(entry,kind);render();},{disabled:state.mutation||list.at(-1).id===r.id}),
+          guided&&kind==="digits"?null:button(t("Nach oben","Move up"),()=>{entry.geometry=reorderRegion(entry.geometry,kind,r.id,-1);geometryChanged(entry,kind);render();},{disabled:state.mutation||list[0].id===r.id}),
+          guided&&kind==="digits"?null:button(t("Nach unten","Move down"),()=>{entry.geometry=reorderRegion(entry.geometry,kind,r.id,1);geometryChanged(entry,kind);render();},{disabled:state.mutation||list.at(-1).id===r.id}),
           button(t("Bereich entfernen","Remove region"),()=>{entry.geometry=removeRegion(entry.geometry,kind,r.id);geometryChanged(entry,kind);render();},{disabled:state.mutation,className:"danger"})),
-        element("div",{className:"calibration-fields"},rectField("X (%)","x",r),rectField("Y (%)","y",r),rectField(t("Breite (%)","Width (%)"),"width",r),rectField(t("Höhe (%)","Height (%)"),"height",r)),
-        exact(t("Dezimalexponent","Decimal exponent"),"region-exponent",r.exponent,n=>edit(old=>({...old,exponent:n}))),
-        entry.adoptedSuggestionIds?.has(r.id)?paragraph(t("Übernommener Vorschlag: Stelle, Mittelpunkt, Nullpunkt und Drehrichtung bei Bedarf prüfen. Keine numerischen Werte wurden erkannt.","Adopted suggestion: review the place and, for dials, center, zero marker and direction. No numeric values were recognized."),"notice"):null,paragraph(t("Wert pro Ziffer: 10 hoch Exponent m³ (z. B. −1 = 0,1 m³).","Value per digit: 10 to the exponent m³ (e.g. −1 = 0.1 m³)."),"muted small"),
+        guided?element("details",{},element("summary",{},t("Position exakt korrigieren","Fine-tune position")),element("div",{className:"calibration-fields"},rectField("X (%)","x",r),rectField("Y (%)","y",r),rectField(t("Breite (%)","Width (%)"),"width",r),rectField(t("Höhe (%)","Height (%)"),"height",r))):
+          element("div",{className:"calibration-fields"},rectField("X (%)","x",r),rectField("Y (%)","y",r),rectField(t("Breite (%)","Width (%)"),"width",r),rectField(t("Höhe (%)","Height (%)"),"height",r)),
+        guided?element("p",{id:"guided-place-value",className:"muted small"},(kind==="dials"?t("Wert je Teilstrich: ","Value per division: "):t("Wert je Stelle: ","Value per place: "))+placeLabel(r.exponent)):exact(t("Dezimalexponent","Decimal exponent"),"region-exponent",r.exponent,n=>edit(old=>({...old,exponent:n}))),
+        entry.adoptedSuggestionIds?.has(r.id)?paragraph(t("Übernommener Vorschlag: Stelle, Mittelpunkt, Nullpunkt und Drehrichtung bei Bedarf prüfen. Keine numerischen Werte wurden erkannt.","Adopted suggestion: review the place and, for dials, center, zero marker and direction. No numeric values were recognized."),"notice"):null,guided?null:paragraph(t("Wert pro Ziffer: 10 hoch Exponent m³ (z. B. −1 = 0,1 m³).","Value per digit: 10 to the exponent m³ (e.g. −1 = 0.1 m³)."),"muted small"),
         kind==="dials"?element("div",{},element("h3",{},t("Zeiger-Kalibrierung","Dial calibration")),
+          guided?paragraph(t("Ziehe die weißen Punkte im Bild auf die Mitte und die Nullstellung des Zeigers.","Drag the white points onto the pointer center and zero position in the image."),"muted small"):null,
           element("div",{className:"calibration-fields"},pointField(t("Mitte X (%)","Center X (%)"),"center","x",r),pointField(t("Mitte Y (%)","Center Y (%)"),"center","y",r),
             pointField(t("Nullpunkt X (%)","Zero X (%)"),"zero","x",r),pointField(t("Nullpunkt Y (%)","Zero Y (%)"),"zero","y",r)),
           element("div",{className:"field"},element("label",{for:"dial-direction"},t("Drehrichtung","Direction")),
             element("select",{id:"dial-direction",onChange:e=>edit(old=>({...old,direction:e.target.value})),disabled:state.mutation},
               element("option",{value:"",selected:!r.direction},t("Drehrichtung wählen","Choose direction")),element("option",{value:"cw",selected:r.direction==="cw"},t("Im Uhrzeigersinn","Clockwise")),
-              element("option",{value:"ccw",selected:r.direction==="ccw"},t("Gegen Uhrzeigersinn","Counterclockwise"))))):null):
+              element("option",{value:"ccw",selected:r.direction==="ccw"},t("Gegen Uhrzeigersinn","Counterclockwise")))),
+          guided?checkbox(t("Mitte, Nullstellung und Drehrichtung geprüft","Center, zero position and direction checked"),"pointer-reviewed",entry.pointerReviewed.has(r.id),value=>{if(value)entry.pointerReviewed.add(r.id);else entry.pointerReviewed.delete(r.id);entry.confirmGeometry=false;entry.operation.confirmBaseline=false;},!dialCalibrationValid(r,frame)):null):null):
         paragraph(t("Noch kein Bereich.","No regions yet."),"muted")));
 }
 function calibrationErrorMessage(code){
   const messages={
+    guided_count:t("Markiere genau die angegebene Anzahl an Ziffern.","Mark exactly the selected number of digits."),
+    guided_order:t("Die Ziffern m\u00fcssen in einer waagerechten Reihe ohne horizontale \u00dcberlappung liegen. Richte das Bild aus oder korrigiere die Rahmen.","Digits must form a single horizontal row without horizontal overlap. Align the image or adjust the boxes."),
+    guided_rotation_review:t("Pr\u00fcfe die Ziffernreihenfolge nach der Drehung.","Review the digit order after rotating the image."),
+    guided_pointer:t("Prüfe Mitte, Nullstellung und Drehrichtung jedes Zeigers.","Check the center, zero position and direction of every pointer."),
     geometry_padding:t("Bereiche im leeren Rotationsrand verschieben. Alle Bereiche müssen vollständig im Originalbild liegen.","Move regions out of blank rotation padding. Every region must lie inside the original image."),source_conflict:t("Die gewählte Kamera hat sich geändert. Prüfe sie erneut, bevor du fortfährst.","The selected camera changed. Review it again before continuing."),
     calibration_load:t("Konfiguration konnte nicht geladen werden.","Unable to load configuration."),
     calibration_invalid:t("Ungültige Kalibrierung. Prüfe Bereiche, Reihenfolge und Werte.","Invalid calibration. Check regions, order and values."),
@@ -1173,13 +1282,38 @@ function operationData(entry,requireComplete=false){
 function checkbox(label,id,checked,change,disabled=false){
   return element("label",{className:"calibration-check",for:id},element("input",{id,type:"checkbox",checked,disabled:state.mutation||disabled,onChange:e=>change(e.target.checked)}),label);
 }
+function guidedOperationView(entry){
+  const o=entry.operation,frame=currentFrame(entry),validGeometry=completeGeometryValid(entry.geometry,frame);
+  const places=[...entry.geometry.digits,...entry.geometry.dials];
+  const max=validGeometry?places.reduce((sum,r)=>sum+9n*10n**BigInt(r.exponent+6),0n):null;
+  const decimalMl=ml=>{const whole=String(ml/1000000n),fraction=String(ml%1000000n).padStart(6,"0").replace(/0+$/,"");return whole+(fraction?"."+fraction:"")};
+  const localized=ml=>decimalMl(ml).replace(".",language==="de"?",":".");
+  const help=validGeometry?t("Zulässiger Bereich: 0 bis "+localized(max)+" m³. Kleinste Stelle: "+placeLabel(places.at(-1).exponent)+". Maximal "+Math.max(0,-places.at(-1).exponent)+" Nachkommastellen.","Allowed range: 0 to "+localized(max)+" m³. Smallest place: "+placeLabel(places.at(-1).exponent)+". At most "+Math.max(0,-places.at(-1).exponent)+" decimal places."):"";
+  const refresh=()=>{
+    const raw=o.baseline_m3.trim(),baseline=canonicalDecimal(raw.replace(",","."));
+    let error=raw?baseline===null?"baseline":baselineCompatibility(entry,baseline):null;
+    const message=document.querySelector("#guided-baseline-status");
+    if(message)message.textContent=error?formErrorMessage(error):raw?t("Wert passt zu den gewählten Stellen.","Value fits the selected places."):"";
+    const preview=document.querySelector("#manual-preview");if(preview)preview.replaceChildren(guidedPreview(entry,raw&&!error?baseline:null));
+    const box=document.querySelector("#confirm-baseline");if(box){box.disabled=state.mutation||!validGeometry||!!error||!raw;if(box.disabled){box.checked=false;o.confirmBaseline=false;}}
+  };
+  const panel=element("section",{className:"form-area"},element("h2",{},t("Aktueller Zählerstand","Current meter reading")),
+    paragraph(t("Lies den aktuellen Wert direkt vom Zähler ab. Er ist der manuelle Ausgangspunkt, keine automatische Messung.","Read the current value directly from the meter. It is the manual starting point, not an automatic reading.")),
+    field(t("Manueller Ausgangswert (m³)","Manual baseline (m³)"),"op-baseline_m3",o.baseline_m3,v=>{o.baseline_m3=v;o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;refresh();},{inputmode:"decimal",maxlength:32}),
+    paragraph(help,"small muted"),element("p",{id:"guided-baseline-status",className:"small","aria-live":"polite"}),
+    checkbox(t("Ausgangswert bestätigen","Confirm baseline"),"confirm-baseline",o.confirmBaseline,v=>{o.confirmBaseline=v;},!validGeometry||!o.baseline_m3||!!baselineCompatibility(entry,canonicalDecimal(o.baseline_m3.trim().replace(",",".")))),
+    field(t("Maximaler Durchfluss (m³/h)","Maximum rate (m³/h)"),"op-max_rate_m3_per_hour",o.max_rate_m3_per_hour,v=>{o.max_rate_m3_per_hour=v;},{inputmode:"decimal",maxlength:32}),
+    paragraph(t("Bekannten maximalen Durchfluss zur Plausibilitätsprüfung eintragen. Du kannst ihn später im Betrieb ändern.","Enter the known maximum flow rate for plausibility checks. You can change it later under Operation."),"small muted"),
+    paragraph(t("Automatische Messwertübernahme und Home Assistant bleiben aus.","Automatic reading acceptance and Home Assistant publication remain off."),"notice"));
+  queueMicrotask(()=>{if(panel.isConnected)refresh();});return panel;
+}
 function operationView(entry,wizard=false){
   const o=entry.operation;
   const change=(key,value)=>{invalidateProposals(entry,{pendingOnly:true});o[key]=value;if(entry.dirty)entry.dirty.operation=true;if(key==="baseline_m3"){o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&!value){o.refreshBaseline=false;const fresh=document.querySelector("#refresh-baseline");if(fresh)fresh.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&value||key==="refreshBaseline"&&value){o.enabled=false;const enabled=document.querySelector("#enable-acquisition");if(enabled)enabled.checked=false;}};
   const fieldFor=(label,key,opts={})=>field(label,"op-"+key,String(o[key]),v=>change(key,v),opts);
   return element("div",{className:"form-area"},
     element("h2",{},t("Ausgangswert & Plausibilität","Baseline & plausibility")),
-    fieldFor(t("Manueller Demo-Ausgangswert (m³)","Manual demo baseline (m³)"),"baseline_m3",{inputmode:"decimal",maxlength:32}),
+    fieldFor(t("Manueller Ausgangswert (m³)","Manual baseline (m³)"),"baseline_m3",{inputmode:"decimal",maxlength:32}),
     paragraph(t("Exakter manueller Wert, keine automatische Messung.","Exact manual value, not an automatic reading."),"muted small"),
     checkbox(t("Ausgangswert bestätigen","Confirm baseline"),"confirm-baseline",o.confirmBaseline,v=>change("confirmBaseline",v),!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)),
     !wizard&&entry.config.operation.baseline_m3!==null?paragraph(entry.config.operation.baseline_confirmed&&!entry.config.operation.baseline_confirmation_error&&completeGeometryValid(entry.config,entry.image?orientationFrame(entry.image,entry.config.orientation):null)?t("Gespeicherter Ausgangswert bestätigt.","Stored baseline confirmed."):t("Manueller Ausgangswert gespeichert, für die aktuelle Kalibrierung nicht bestätigt.","Manual baseline stored, not confirmed for the current calibration."),"muted small"):null,!wizard&&entry.config.operation.baseline_confirmation_error?paragraph(calibrationErrorMessage(entry.config.operation.baseline_confirmation_error),"source-error"):null,
@@ -1285,7 +1419,7 @@ function detailView() {
       paragraph(t("Versuche es erneut.","Try again."),"muted"),button(t("Erneut versuchen","Retry"),retry));
   }
   const record=state.record;
-  if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Demo-Zähler anlegen","Create demo meter"),openWizard,{className:"primary"}));
+  if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),openWizard,{className:"primary"}));
   const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
   return element("div",{className:"detail"},
     element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(t("Lokaler Wasserzähler","Local water meter"))),
@@ -1297,6 +1431,7 @@ function openWizard(){
   cameraState.editor=null;cameraState.capture=null;
   state.wizard={id:"wizard",step:0,name:"",source_id:null,sourceRevision:null,sourceReviewRequired:false,image:null,pendingImage:null,
     orientation:defaultOrientation(),geometry:emptyGeometry(),operation:defaultOperation(),selection:{},confirmGeometry:false,
+    setupMode:"guided",wholePlaces:5,fractionPlaces:3,pointerReviewed:new Set(),drawRegion:null,guidedRotationReview:false,guidedRotationReviewed:false,
     previousPage:state.page,previousTab:state.tab,uncertain:false};
   state.page="wizard";state.formError=null;render();
   if(!cameraState.loading)loadSources();
@@ -1309,7 +1444,7 @@ function cancelWizard(){
 }
 function wizardBack(){
   if(!state.mutation&&state.wizard&&state.wizard.step>0){
-    state.wizard.step--;state.formError=null;cameraState.editor=null;render();
+    state.wizard.step=guidedSetup(state.wizard)&&state.wizard.step===2?0:state.wizard.step-1;state.formError=null;cameraState.editor=null;render();
   }
 }
 function wizardStepError(draft,index){
@@ -1318,12 +1453,19 @@ function wizardStepError(draft,index){
     if(!name||Array.from(name).length>100||/[\p{Cc}\p{Cs}]/u.test(name))return "name";
     if(cameraState.editor)return "camera_save";if(sourceNeedsReview(draft))return "source_conflict";
     if(draft.source_id&&!cameraState.sources.some(s=>s.id===draft.source_id))return "camera_save";
+    if(guidedSetup(draft)&&(!currentImage(draft)||draft.referenceLoading||draft.referenceError))return "reference_required";
   }else if(index===1){
     if(!currentImage(draft)||draft.referenceLoading||draft.referenceError)return "reference_required";
   }else if(index===2){
+    if(guidedSetup(draft)){
+      if(!guidedCount(draft)||draft.geometry.digits.length!==guidedCount(draft))return "guided_count";
+      if(!guidedHorizontalOrder(draft))return "guided_order";
+      if(draft.guidedRotationReview&&!draft.guidedRotationReviewed)return "guided_rotation_review";
+    }
     if(!draft.geometry.digits.length||!draftRegionsValid(draft.geometry,"digits",currentFrame(draft)))return "calibration_invalid";
   }else if(index===3){
     const frame=currentFrame(draft);if(!draftRegionsValid(draft.geometry,"digits",frame)||!draftRegionsValid(draft.geometry,"dials",frame))return "calibration_invalid";if(geometryInPadding(draft.geometry,frame))return "geometry_padding";if(!completeGeometryValid(draft.geometry,frame))return "calibration_invalid";
+    if(guidedSetup(draft)&&draft.geometry.dials.some(r=>!draft.pointerReviewed.has(r.id)))return "guided_pointer";
   }
   return null;
 }
@@ -1332,13 +1474,13 @@ async function advanceWizard(){
   if(!draft||state.mutation||draft.uncertain)return;
   const error=wizardStepError(draft,draft.step);
   if(error){state.formError=error;render();return;}
-  if(draft.step<4){draft.name=draft.name.trim();draft.step++;state.formError=null;cameraState.editor=null;render();return;}
+  if(draft.step<4){draft.name=draft.name.trim();draft.step=guidedSetup(draft)&&draft.step===0?2:draft.step+1;draft.drawRegion=null;state.formError=null;cameraState.editor=null;render();return;}
   const invalid=[0,1,2,3].map(i=>wizardStepError(draft,i)).find(Boolean);
   if(invalid||!draft.confirmGeometry){if(invalid==="source_conflict"){draft.step=0;draft.confirmGeometry=false;draft.operation.confirmBaseline=false;}state.formError=invalid||"geometry_review";render();return;}
   const operation=operationData(draft,true);
   if(operation.error){state.formError=operation.error;render();return;}
   const desired={name:draft.name,source_id:draft.source_id,source_revision:draft.sourceRevision,reference_jpeg_base64:base64Image(currentImage(draft)),
-    orientation:draft.orientation,digits:draft.geometry.digits,dials:draft.geometry.dials,operation:operation.operation,confirm_calibration:true,confirm_baseline:true};
+    orientation:draft.orientation,digits:draft.geometry.digits,dials:draft.geometry.dials,operation:{...operation.operation,...(guidedSetup(draft)?{enabled:false,ha_included:false}:{})},confirm_calibration:true,confirm_baseline:true};
   state.mutation=true;state.formError=null;render();
   try{
     const confirmed=configurationRecord(await request(API+"/setup","POST",desired));
@@ -1349,7 +1491,7 @@ async function advanceWizard(){
       !confirmed.operation.baseline_confirmed||state.meters.some(m=>m.id===confirmed.id))throw new Error("unconfirmed setup");
     const stored=await imageExchange(meterUrl(confirmed.id)+"/reference");if(!confirmed.reference||stored.etag!=='"'+confirmed.reference.digest+'"'||base64Image(stored)!==desired.reference_jpeg_base64)throw new Error("setup reference not confirmed");const created=configToMeter(confirmed);state.meters=[...state.meters,created];state.record=created;state.selectedId=created.id;
     state.page="meter";state.tab="overview";state.configStep=4;state.wizard=null;cameraState.capture=null;
-    showToast(t("Demo-Zähler hinzugefügt.","Demo meter added."));
+    showToast(t("Zähler hinzugefügt.","Meter added."));
   }catch(error){
     if(error.status===409&&draft.source_id!==null){
       draft.sourceReviewRequired=true;draft.confirmGeometry=false;draft.operation.confirmBaseline=false;
@@ -1360,16 +1502,18 @@ async function advanceWizard(){
 }
 function wizardView(){
   const draft=state.wizard,step=draft.step;
-  const steps=configStepper(step,i=>{if(i<=step){draft.step=i;state.formError=null;cameraState.editor=null;render();}else if(i===step+1)advanceWizard();},draft.uncertain,true);
-  const content=step===0?cameraConfiguration(draft):step===1?referenceView(draft,draft):step===2?regionEditor(draft,"digits"):
-    step===3?regionEditor(draft,"dials"):[operationView(draft,true),geometryReview(draft,true,draft)];
+  const guided=guidedSetup(draft),indices=[0,2,3,4],visibleIndex=indices.indexOf(step);
+  const steps=guided?element("nav",{className:"stepper","aria-label":t("Konfigurationsschritte","Configuration steps")},[t("Bild","Image"),t("Ziffern","Digits"),t("Zeiger","Pointers"),t("Prüfen","Review")].map((label,i)=>button("",()=>{if(i<=visibleIndex){draft.step=indices[i];state.formError=null;cameraState.editor=null;render();}else if(i===visibleIndex+1)advanceWizard();},{disabled:state.mutation||draft.uncertain||i>visibleIndex+1,"aria-current":i===visibleIndex?"step":"false"}))):configStepper(step,i=>{if(i<=step){draft.step=i;state.formError=null;cameraState.editor=null;render();}else if(i===step+1)advanceWizard();},draft.uncertain,true);
+  if(guided)[...steps.children].forEach((node,i)=>node.append(element("span",{},String(i+1))," "+[t("Bild","Image"),t("Ziffern","Digits"),t("Zeiger","Pointers"),t("Prüfen","Review")][i]));
+  const content=step===0?(guided?element("div",{className:"source-workspace guided-reference-step"},cameraConfiguration(draft,true),referenceView(draft,draft)):cameraConfiguration(draft)):step===1?referenceView(draft,draft):step===2?regionEditor(draft,"digits"):
+    step===3?regionEditor(draft,"dials"):guided?element("div",{className:"source-workspace"},element("div",{},geometryReview(draft,true,draft),element("div",{id:"manual-preview"},guidedPreview(draft)),paragraph(t("Vorschau der eingegebenen Stellen. Keine automatische Erkennung.","Preview of entered places. Not automatic recognition."),"muted small")),guidedOperationView(draft)):[operationView(draft,true),geometryReview(draft,true,draft)];
   return element("div",{className:"wizard"},
     element("header",{className:"detail-head"},element("h1",{},t("Wasserzähler einrichten","Set up water meter")),
       paragraph(t("Lokale Einrichtung · keine automatische Erfassung","Local setup · no automatic capture"),"muted")),
-    element("div",{className:"content"},steps,content,
+    element("div",{className:"content"},steps,step===0?button(guided?t("Erweiterte Einrichtung","Advanced setup"):t("Geführte Einrichtung","Guided setup"),()=>{draft.setupMode=guided?"advanced":"guided";draft.confirmGeometry=false;draft.operation.confirmBaseline=false;draft.operation.ha_included=false;if(!guided)assignGuidedPlaces(draft);state.formError=null;render();},{className:"quiet",disabled:state.mutation||draft.geometry.digits.length>0||draft.geometry.dials.length>0}):null,content,
       element("div",{className:"form-footer"},button(t("Abbrechen","Cancel"),cancelWizard,{className:"quiet",disabled:state.mutation}),
         button(t("Zurück","Back"),wizardBack,{disabled:state.mutation||step===0}),
-        button(step===4?t("Demo-Zähler hinzufügen","Add demo meter"):t("Weiter","Continue"),advanceWizard,
+        button(step===4?t("Zähler hinzufügen","Add meter"):guided&&step===3&&!draft.geometry.dials.length?t("Zeiger überspringen","Skip pointers"):t("Weiter","Continue"),advanceWizard,
           {className:"primary",disabled:state.mutation||draft.uncertain||draft.referenceLoading}))));
 }
 const HA_API='/api/v1/home-assistant';
