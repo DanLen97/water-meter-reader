@@ -44,7 +44,7 @@ export function attemptEvent(value){
   // These additive presentation fields are optional, not acceptance gates.
   const duration_ms=integer(value.duration_ms)?value.duration_ms:null;
   const model_score_ppm=status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
-  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,model_score_ppm};
+  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,model_score_ppm,...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
 }
 function envelope(value,meter){if(!object(value)||typeof meter!=='string'||!idPattern.test(meter)||value.meter_id!==meter)throw new Error('mismatched meter history');}
 const futureScheduleStates=new Set(['scheduled','retry_wait','corroboration_wait']);
@@ -107,7 +107,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const locale=language==='de'?'de-AT':'en-GB';
   let pending=false,timer=null,manualPending=false,manualButton=null,lastSnapshot=null,historyFilter='all';
   let disposed=false,lastSuccessMs=null,refreshFailed=false,lastHistory=null,historyList=null,historySelect=null,viewController=null;
-  const historyRows=new Map(),historyGroups=new Map();
+  const historyRows=new Map(),historyGroups=new Map(),digitEvidenceClosers=new WeakMap();
   // Only a live scheduled state can accept an ordinary request-now. A
   // legacy backend that does not advertise scheduling may fall back to the
   // selected meter configuration, but malformed/unavailable status cannot.
@@ -265,6 +265,35 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     grid.append(summary,photoBlock(diagnostic,!!(diagnostic&&diagnostic.observation_id!==a?.observation_id),r?.observation_id));
     content.replaceChildren(grid);
   }
+  function digitEvidenceDetails(row,attempt,reading){
+    const unavailable=t('Keine gespeicherten Zifferndetails verfügbar.','No retained digit evidence available.');
+    if(attempt?.has_digit_evidence!==true)return node('p',unavailable,'muted small digit-evidence-unavailable');
+    const disclosure=node('details',undefined,'digit-evidence-disclosure');
+    disclosure.append(node('summary',t('Zifferndiagnose pro Aufnahme (V2)','Digit evidence by capture (V2)')));
+    const destination=node('div',undefined,'digit-evidence-body');
+    disclosure.append(destination);
+    let controller=null;
+    const close=()=>{controller?.abort();controller=null;destination.replaceChildren();};
+    digitEvidenceClosers.set(row,()=>{disclosure.open=false;close();});
+    disclosure.addEventListener('toggle',async event=>{
+      if(event.target!==disclosure)return;
+      if(!disclosure.open){close();return;}
+      if(!current()||!disclosure.isConnected||!row.open)return;
+      close();controller=new AbortController();const session=controller;
+      const live=()=>current()&&row.open&&disclosure.open&&disclosure.isConnected&&controller===session&&!session.signal.aborted;
+      const pending=node('p',t('Zifferndetails werden geladen.','Loading retained digit evidence.'),'muted small');pending.setAttribute('role','status');
+      destination.replaceChildren(pending);
+      try{
+        const {showAttemptEvidence}=await import('./attempt-evidence.mjs');
+        if(!live())return;
+        await showAttemptEvidence({target:destination,meterId,observationId:attempt.observation_id,resourceUrl,language,
+          calibrationRevision:reading?.calibration_revision??null,acquisitionRevision:reading?.acquisition_revision??null,
+          attemptReason:attempt.reason,attemptReasonLabel:reasonText(attempt.reason,language),isCurrent:live,signal:session.signal});
+      }catch{if(live())destination.replaceChildren(node('p',unavailable,'muted small'));}
+    });
+    row.addEventListener('toggle',event=>{if(event.target===row&&!row.open){disclosure.open=false;close();}});
+    return disclosure;
+  }
   function historyRow(r,a,date,previous){
     const row=node('details',undefined,'history-row');row.dataset.observationId=(r??a).observation_id;
     row.open=previous?.open===true;
@@ -288,6 +317,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     row.append(header);
     if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if(r.operational_policy_id===V2_OPERATIONAL_POLICY)detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));row.append(detail);}
     if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a,previous?.querySelector('.attempt-images')?.dataset.imagesOpen==='true'));}
+    row.append(digitEvidenceDetails(row,a,r));
     return row;
   }
   function histories(v,force=false){
@@ -325,7 +355,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       const signature=JSON.stringify({r,a,date});let entry=historyRows.get(id);
       // Do not fetch diagnostic images for rows filtered out and never opened.
       if(historyFilter!=='all'&&historyFilter!==kind)continue;
-      if(entry&&entry.signature!==signature){const old=entry.row;entry={signature,row:historyRow(r,a,date,old)};historyRows.set(id,entry);}
+      if(entry&&entry.signature!==signature){const old=entry.row;digitEvidenceClosers.get(old)?.();entry={signature,row:historyRow(r,a,date,old)};historyRows.set(id,entry);}
       if(!entry){entry={signature,row:historyRow(r,a,date)};historyRows.set(id,entry);}
       shown++;
       const group=day.format(new Date(date));liveGroups.add(group);
@@ -333,12 +363,12 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       desired.push(entry.row);
     }
     if(rows.length&&!shown)desired.push(node('p',t('Keine passenden Einträge.','No matching entries.'),'muted small'));
-    for(const id of historyRows.keys())if(!liveIds.has(id))historyRows.delete(id);
+    for(const id of historyRows.keys())if(!liveIds.has(id)){digitEvidenceClosers.get(historyRows.get(id).row)?.();historyRows.delete(id);}
     for(const group of historyGroups.keys())if(!liveGroups.has(group))historyGroups.delete(group);
     // Reconcile in place. Insert a new record before old ones without
     // detaching the same rows (and without re-requesting their images).
     for(const [i,child] of desired.entries())if(historyList.children[i]!==child)historyList.insertBefore(child,historyList.children[i]??null);
-    while(historyList.children.length>desired.length)historyList.lastElementChild.remove();
+    while(historyList.children.length>desired.length){const el=historyList.lastElementChild;digitEvidenceClosers.get(el)?.();el.remove();}
     if(focused?.isConnected&&document.activeElement!==focused)focused.focus({preventScroll:true});
     if(scroller&&scrollTop>0){const retained=historyRows.get(anchorId)?.row;if(retained?.isConnected)scroller.scrollTop+=retained.getBoundingClientRect().top-anchorTop;else scroller.scrollTop=scrollTop;}
   }
@@ -411,7 +441,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     try{await fetchView();}catch{/* stale status already displayed; retry on timer */}
     finally{scheduleRefresh();}
   }
-  panel.disposeRefresh=()=>{disposed=true;clearTimeout(timer);timer=null;viewController?.abort();};
+  panel.disposeRefresh=()=>{disposed=true;clearTimeout(timer);timer=null;viewController?.abort();for(const entry of historyRows.values())digitEvidenceClosers.get(entry.row)?.();};
   if(registerRefresh)registerRefresh(load);
   queueMicrotask(()=>{if(current()&&!document.hidden)load();else{reportRefresh();scheduleRefresh();}});return panel;
 

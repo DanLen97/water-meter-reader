@@ -35,6 +35,10 @@ class WindowDiagnosticObservation:
     center_presence: float | None = None
     center_index: int | None = None
     center_count: int | None = None
+    # Display-only raw winner/score, including a unique unknown class.
+    # Neither field enters the existing operational acceptance gate.
+    raw_top_score: float | None = None
+    raw_reason: str | None = None
 
 
 def _unreadable(reason):
@@ -114,18 +118,26 @@ def _sigmoid(value):
     return y/(1+y)
 
 
-def _raw_digit(digit_logits):
-    """Standalone raw softmax score, including the unknown class.
-
-    This is not a calibrated probability or mechanical phase decision. A tied or unknown top class
-    is not a unique visible digit and must not be presented as one.
-    """
+def _raw_class(digit_logits):
+    """Raw top-class detail for diagnostics; unknown and tied remain unresolved."""
     digit = _softmax(digit_logits)
     highest = max(digit)
     winners = [index for index, probability in enumerate(digit) if probability == highest]
-    if len(winners) != 1 or winners[0] == 10:
-        return None, None
-    return winners[0], highest
+    if len(winners) != 1:
+        return None, None, None, "tied_class"
+    if winners[0] == 10:
+        return None, None, highest, "unknown_class"
+    return winners[0], highest, highest, "visible_digit"
+
+
+def _raw_digit(digit_logits):
+    """Standalone raw digit score, including unknown in the denominator.
+
+    Unknown and tied top classes cannot contribute a visible digit. The first
+    two fields preserve the original acceptance/evidence semantics exactly.
+    """
+    candidate,confidence,_,_=_raw_class(digit_logits)
+    return candidate,confidence
 
 
 def _phase_evidence(digit_logits, phase_logits):
@@ -273,7 +285,7 @@ class WindowDiagnosticModel:
             span = region.right-region.left
             middle = (region.left+region.right)/2
             matching = [(center*4, i) for center,i in centers if region.left <= center*4 < region.right]
-            raw_candidate = raw_confidence = center_presence = center_index = None
+            raw_candidate = raw_confidence = center_presence = center_index = raw_top_score = raw_reason = None
             if len(matching) > 1:
                 evidence = _unreadable("window_center_ambiguous")
             elif len(matching) != 1 or abs(matching[0][0]-middle) > .35*span:
@@ -282,9 +294,10 @@ class WindowDiagnosticModel:
                 i = matching[0][1]
                 center_presence,center_index = _sigmoid(presence[i]),i
                 evidence = _phase_evidence(outputs["digit"][:,i],outputs["phase"][:,i])
-                raw_candidate,raw_confidence = _raw_digit(outputs["digit"][:,i])
+                raw_candidate,raw_confidence,raw_top_score,raw_reason = _raw_class(outputs["digit"][:,i])
             result.append(WindowDiagnosticObservation(region.region_id,region.exponent,evidence,
-                                                       raw_candidate,raw_confidence,center_presence,center_index,len(centers)))
+                                                       raw_candidate,raw_confidence,center_presence,center_index,len(centers),
+                                                       raw_top_score,raw_reason))
         return tuple(result)
 
 

@@ -154,7 +154,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],8)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],9)
             self.assertEqual(tuple(db.execute("SELECT duration_ms,model_score_ppm FROM reading_attempts").fetchone()),(None,None))
 
     def test_exact_registry_and_confirmed_physical_scope(self):
@@ -181,7 +181,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],8)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],9)
             self.assertEqual(tuple(db.execute("SELECT provenance,accepted_digests FROM last_accepted").fetchone()),(None,None))
 
     def test_provenance_required_raw_gates_static_burst_and_accepted_pair(self):

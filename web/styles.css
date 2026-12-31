@@ -366,3 +366,24 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 .meter-data-refresh[aria-busy="true"]{opacity:.75}
 @media(max-width:620px){.meter-title-line{gap:5px 8px}.meter-title-actions button{gap:5px}.meter-data-refresh{padding:5px 7px}}
 /* End header refresh indicator. */
+
+/* Retained V2 digit evidence: compact real visual tiles, never a new inference. */
+.digit-evidence-disclosure{margin:12px 0 0;padding:0 12px;border:1px solid var(--line);border-radius:4px;min-width:0}
+.digit-evidence-disclosure>summary{font-weight:650;color:var(--accent);padding:10px 0}
+.digit-evidence-disclosure>summary::before{content:'▸';display:inline-block;margin-right:3px}
+.digit-evidence-disclosure[open]>summary::before{transform:rotate(90deg)}
+.digit-evidence-body{padding-bottom:12px;min-width:0;overflow-wrap:anywhere}
+.digit-evidence-frame{border-top:1px solid var(--line);padding:10px 0;min-width:0}
+.digit-evidence-frame h3{margin:0 0 5px}
+.digit-evidence-complete,.digit-evidence-attempt-reason{font-weight:650}
+.digit-evidence-failed{color:var(--bad);font-weight:650}
+.digit-evidence-pass{color:var(--muted);font-weight:600}
+.digit-evidence-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,108px),1fr));gap:7px;min-width:0;margin-top:8px}
+.digit-evidence-card{padding:7px;min-width:0;text-align:center;border:1px solid var(--line);background:var(--panel);overflow-wrap:anywhere}
+.digit-evidence-card-failed{border-color:var(--bad);border-top-width:3px}
+.digit-evidence-card h4{margin:0;font-size:12px}
+.digit-evidence-card p{margin:3px 0;line-height:1.35}
+.digit-evidence-card .digit-evidence-value{font-size:20px;line-height:1;font-family:ui-monospace,Consolas,monospace;font-weight:650;margin-top:6px}
+.digit-evidence-crop{position:relative;width:min(80px,100%);aspect-ratio:5/6;margin:4px auto;overflow:hidden;background:var(--rail);border:1px solid var(--line)}
+.digit-evidence-crop.empty{display:grid;place-items:center;padding:4px;font-size:10px;overflow-wrap:anywhere;color:var(--muted)}
+.digit-evidence-crop img{position:absolute;top:0;width:800%;height:100%;max-width:none;display:block}

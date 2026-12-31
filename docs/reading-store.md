@@ -1,6 +1,6 @@
 # Reading persistence and history (#8/#9)
 
-The SQLite persistence and history boundary is integrated in schema v8, but does not itself run a scheduler or Home Assistant publisher. Migration calls create_reading_tables(db) inside the Store migration transaction without fabricating measurements. Existing and legacy setup configurations default to disabled. Up to 256 persisted enabled meters are permitted; disabled/demo configurations may still exist within the 1,000-meter limit. The enable cap is checked atomically before a new enable, and a conflict never silently disables another meter. Do not initialize a second competing scheduler or enable physical acquisitions based solely on a confirmed setup.
+The SQLite persistence and history boundary is integrated in schema v9, but does not itself run a scheduler or Home Assistant publisher. Migration calls create_reading_tables(db) inside the Store migration transaction without fabricating measurements. Existing and legacy setup configurations default to disabled. Up to 256 persisted enabled meters are permitted; disabled/demo configurations may still exist within the 1,000-meter limit. The enable cap is checked atomically before a new enable, and a conflict never silently disables another meter. Do not initialize a second competing scheduler or enable physical acquisitions based solely on a confirmed setup.
 
 - prepare(meter_id,generation,frame_count,capacity_ml=None) reserves a strictly increasing range of capture sequences and a new UUID observation ID in a BEGIN IMMEDIATE transaction. Returns AttemptFence with immutable consensus Snapshot and Layout. Capture IDs are derived from reservation and sequence; actual capture UTC timestamps and trustworthy elapsed-time continuity must come from the acquisition adapter. Gaps after crash or failure are expected; reserved IDs are never reused. A later reservation supersedes an unfinished one, but the scheduler still must hold its actual lifetime transport/CPU lock.
 - record(fence,decision,completed_at_ms,lease_check,diagnostic=None) uses a second transaction to verify persisted source revision, configuration revision, exact reference and geometry, manual baseline event, accepted-state snapshot and active reservation. Recheck live scheduler lease before mutation and serialize its final check with actual SQLite commit under the lease guard. Guard order is scheduler, runtime, phase; no vision, network or ordinary transaction preparation runs under these locks. A stale/duplicate returns false, never triggers publication. Passed Decision must be the real trusted consensus result, not a client-provided object; storage also checks its reservation, candidate/watermark and fixed-point increments against the configured flow. For transport failure without a Decision, supply a safe failed_reason code.
@@ -25,3 +25,40 @@ The synthetic test suite checks restart recovery, atomic rollback, duplicate and
 Accepted events written under the reviewed exact local V2 operational policy now retain nullable canonical provenance (policy ID, verified model ID/artifact SHA-256/manifest SHA-256 and clock-continuity policy). Schema v6→v7 adds this metadata to history and durable last accepted without backfilling existing rows. Acceptance still requires the atomic capture/revision fence and runtime qualification lease; first operational policy accepts only a complete static burst of eight confirmed, physically ordered rollers, with no inferred wrap. Optical candidate scores are raw model output, not calibrated confidence (`quality_ppm` remains null for this policy). The retained accepted image/overlay is never represented as an unconfirmed hint.
 
 Normal MQTT output is permitted only with explicit global and per-meter inclusion, current verified operational package/clock readiness, supported current layout, and exact matching accepted-event provenance plus acquisition/calibration identity. The send gate uses a fresh host-clock observation before snapshot selection and another after final snapshot validation (SQLite writer lock, then clock guard); it rechecks the revocable readiness epoch immediately before each nonblocking send start. No clock lock spans connect or PUBACK. Authorized cleanup without qualified measurements remains available. Old or explicitly injected unprovenanced rows remain readable history but cannot be published by the normal app. A new operational event preserves established cumulative-history semantics; its provenance qualifies that new observation, not every older part of the cumulative prefix. Existing historical totals are not silently rebased. An operator who needs a different starting baseline must deliberately review the manual baseline and existing replacement/resume workflow. A per-meter configuration change requires a fresh accepted event for the new acquisition revision. Global enable alone may publish the latest durably qualified event of the current identity; disabling/exclusion retains existing authorized cleanup behavior. The first operational policy is narrowly scoped early evidence, not a guarantee of accuracy on every physical meter.
+
+## Retained V2 per-digit diagnostic evidence (#34)
+
+Schema v8 to v9 adds bounded child rows under existing retained attempt pair
+ownership, with no backfill or new independent storage allowance. Only the exact
+selected reviewed static V2 policy and confirmed eight-roller layout produce
+this optional evidence. Each stored frame binds the actual capture sequence
+and SHA-256, observation and meter ID, policy/model/artifact/manifest identity,
+and calibration/acquisition revisions. It records the actual alignment result,
+observed strong-center count, unique raw candidate/top score (including a unique
+unknown-class score), matched center presence/index where present, and precise
+per-region raw gate reason. A low raw score is below 0.90; strong matched centers
+require presence at least 0.75. These scores are not calibrated accuracy
+probabilities. The unqualified phase head is not a failure reason in this
+static raw-only policy. Whole-frame completeness is optical only; accepted
+status still depends on the existing independent capture, clock, consensus,
+flow, replay and transaction gates.
+
+An optional 640x96 JPEG contact sheet contains eight 80x96 tiles in confirmed
+position order. Each tile shows the exact registered reference-space region
+scaled to fit with neutral padding; it is **not** an independent model input.
+The whole-strip model is run only during acquisition. Unaligned frames have no
+crop. If capture/evaluation failed before usable evidence or the optional
+rendering/storage budget cannot retain it, details remain unavailable, never
+reconstructed. Optional contact-sheet rendering is deferred until after mandatory
+inference and native decision, under the existing bounded recording/image slot;
+retained aligned RGB references are capped at 8 MiB per attempt and optional
+rendering reserves a small separate timeout budget. Retention includes both metadata bytes and sheets under the
+existing diagnostic count and total byte caps, cascading with the parent pair.
+
+`GET /api/v1/meters/{id}/attempts/{observation_id}/digit-evidence` returns the
+exact matching retained policy-bound envelope and ordered frame metadata, or
+404 if unavailable; `GET .../digit-evidence/{frame_index}/sheet` returns only
+the matching bounded JPEG (0–9, at most 64 KiB), or 404. Both are read-only,
+noncacheable and meter/attempt-scoped. No raw image paths, credentials,
+network or inference are used for readback. Attempt DTO `has_digit_evidence`
+is false when no retained child exists.

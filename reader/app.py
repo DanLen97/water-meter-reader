@@ -361,6 +361,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     def reading_history_javascript():
         return asset("reading-history.mjs","application/javascript")
 
+    @app.get("/attempt-evidence.mjs")
+    def attempt_evidence_javascript():
+        return asset("attempt-evidence.mjs","application/javascript")
+
     @app.get("/healthz")
     def health():
         return {"status": "ok"}
@@ -588,6 +592,27 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if result is None:
             raise HTTPException(404,"Meter not found")
         return result
+
+    @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/digit-evidence")
+    async def get_digit_evidence(meter_id:str,observation_id:str):
+        check_meter_id(meter_id)
+        if not valid_id(observation_id):
+            raise HTTPException(404,"Digit evidence not found")
+        evidence=await run_in_threadpool(readings.digit_evidence,meter_id,observation_id)
+        if evidence is None:
+            raise HTTPException(404,"Digit evidence not found")
+        return evidence
+
+    @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/digit-evidence/{frame_index}/sheet")
+    async def get_digit_evidence_sheet(meter_id:str,observation_id:str,frame_index:str,request:Request):
+        check_meter_id(meter_id)
+        if not valid_id(observation_id) or frame_index not in tuple(str(i) for i in range(10)):
+            raise HTTPException(404,"Digit evidence sheet not found")
+        await claim_image_slot(request)
+        image=await run_in_threadpool(readings.digit_evidence_sheet,meter_id,observation_id,int(frame_index))
+        if image is None:
+            raise HTTPException(404,"Digit evidence sheet not found")
+        return Response(image.data,media_type="image/jpeg",headers=image.headers)
 
     @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/diagnostic/{kind}")
     async def get_attempt_image(meter_id:str,observation_id:str,kind:str,request:Request):

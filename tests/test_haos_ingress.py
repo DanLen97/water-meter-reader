@@ -25,7 +25,7 @@ class IngressTests(unittest.TestCase):
 
     def test_authenticated_peer_and_prefix_assets_json_and_mutation(self):
         with self.client() as c:
-            for path in ("/","/app.js","/styles.css","/api/v1/meters","/api/v1/recognition-engine","/api/v1/home-assistant"):
+            for path in ("/","/app.js","/styles.css","/attempt-evidence.mjs","/api/v1/meters","/api/v1/recognition-engine","/api/v1/home-assistant"):
                 r=c.get(path,headers=HEADERS);self.assertEqual(r.status_code,200,r.text[:200])
                 self.assertIn("frame-ancestors 'self'",r.headers["content-security-policy"])
                 self.assertEqual(r.headers["cache-control"],"no-store")
@@ -35,6 +35,12 @@ class IngressTests(unittest.TestCase):
             schedule=c.get("/api/v1/meters/"+result.json()["id"]+"/reading",headers=HEADERS)
             self.assertEqual(schedule.status_code,200,schedule.text)
             self.assertEqual(schedule.json()["schedule"],{"state":"paused","next_attempt_at_ms":None,"next_attempt_in_ms":None})
+            evidence="/api/v1/meters/"+result.json()["id"]+"/attempts/aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa/digit-evidence"
+            unavailable=c.get(evidence,headers=HEADERS)
+            self.assertEqual(unavailable.status_code,404)
+            self.assertEqual(unavailable.headers["cache-control"],"no-store")
+            self.assertEqual(c.get(evidence,headers={**HEADERS,"sec-fetch-site":"cross-site"}).status_code,403)
+            self.assertEqual(c.get(evidence+"/0/sheet",headers=HEADERS).status_code,404)
             r=c.patch("/api/v1/home-assistant",json={"expected_revision":0,"url":"mqtt://192.168.10.2"},headers=MUTATION)
             self.assertEqual(r.status_code,200,r.text)
             self.assertFalse(r.json()["enabled"])

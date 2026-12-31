@@ -5,11 +5,13 @@ import tempfile
 import time
 import unittest
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 from unittest.mock import patch
 
 import numpy as np
 from PIL import ImageDraw
+from fastapi.testclient import TestClient
+from reader.app import create_app
 from reader.consensus import Reason,Status
 from reader.host_clock import HostClockSampler
 from reader.images import verify_jpeg
@@ -37,8 +39,9 @@ def synthetic(n):
 
 
 class EightDigitSession(SyntheticSession):
-    def __init__(self,*,disagree=False,transition=False):
-        super().__init__();self.disagree,self.transition=disagree,transition
+    def __init__(self,*,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False):
+        super().__init__();self.disagree,self.transition,self.low=disagree,transition,low
+        self.unknown,self.missing,self.ambiguous=unknown,missing,ambiguous
     def run(self,names,inputs):
         self.calls+=1
         outputs={name:np.full((1,*shape[1:]),-20,dtype=np.float32) for name,shape in OUTPUT_SHAPES.items()}
@@ -47,6 +50,15 @@ class EightDigitSession(SyntheticSession):
             digit=0 if i<7 else 2 if self.disagree and self.calls==3 else 1
             outputs['presence'][0,center]=20
             outputs['digit'][0,digit,center]=20
+            if self.low and self.calls==3 and i==7:
+                outputs['digit'][0,digit,center]=1
+                outputs['digit'][0,2,center]=0
+            if self.calls==3 and i==7:
+                if self.unknown:
+                    outputs['digit'][0,digit,center]=-20
+                    outputs['digit'][0,10,center]=20
+                if self.missing:outputs['presence'][0,center]=-20
+                if self.ambiguous:outputs['presence'][0,center+2]=20
             # Phase head deliberately diffuse; raw class alone can be used by
             # the reviewed exact static burst policy only, not phase carry.
             if self.transition and self.calls==3 and i==7:
@@ -91,8 +103,8 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
         self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
 
-    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,revoke=False,close_model=False,frame_indexes=(1,2,3)):
-        session=EightDigitSession(disagree=disagree,transition=transition)
+    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3)):
+        session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous)
         artifact=b'synthetic-test-no-real-weights';spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
         model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
         with self.assertRaises(ValueError):WindowOperationalVision(model)
@@ -114,9 +126,183 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 before=len(self.readings.records)
                 await runtime.refresh();runtime.scheduler.dispatch_due();await runtime.scheduler.wait_idle()
-                self.assertEqual(len(calls),3);self.assertEqual(len(self.readings.records),before+1)
+                self.assertEqual(len(calls),self.store.get_configuration(METER)['operation']['frames_per_attempt']);self.assertEqual(len(self.readings.records),before+1)
                 return self.readings.records[-1]
             finally:await runtime.scheduler.close();model.close()
+
+    async def test_retained_attempt_explains_actual_low_digit_in_second_frame_without_acceptance(self):
+        # Actual synthetic inference, reference-space registration and runtime
+        # decision, then the real atomic storage and public HTTP read seam.
+        config=self.store.get_configuration(METER)
+        op={k:v for k,v in config["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        self.store.patch_configuration(METER,config["revision"],"operation",{"operation":{**op,"frames_per_attempt":2},"confirm_baseline":False})
+        fence,decision,allowed,record=await self.execute(low=True,transition=True,frame_indexes=(1,2))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+        real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertIsNone(real.last_accepted(METER))
+        path=f"/api/v1/meters/{METER}/attempts/{fence.observation_id}/digit-evidence"
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            response=client.get(path);self.assertEqual(response.status_code,200)
+            self.assertEqual(response.headers["cache-control"],"no-store")
+            doc=response.json()
+            self.assertEqual((doc["meter_id"],doc["observation_id"],doc["model_id"]),(METER,fence.observation_id,V2_OPERATIONAL_POLICY.model_id))
+            self.assertEqual(doc["model_sha256"],V2_OPERATIONAL_POLICY.model_sha256)
+            self.assertEqual(doc["calibration_revision"],fence.snapshot.calibration_revision)
+            frames=doc["frames"];self.assertEqual(len(frames),2)
+            for i,frame_record in enumerate(frames):
+                self.assertEqual(frame_record["frame_index"],i)
+                self.assertEqual(frame_record["capture_digest"],self.images[i+1].digest)
+                self.assertEqual(frame_record["capture_sequence"],str(fence.first_sequence+i))
+                self.assertTrue(frame_record["aligned"]);self.assertEqual(frame_record["center_count"],8)
+                self.assertEqual(len(frame_record["digits"]),8)
+                sheet=client.get(path+f"/{i}/sheet");self.assertEqual(sheet.status_code,200)
+                self.assertEqual(sheet.headers["cache-control"],"no-store")
+                image=verify_jpeg(sheet.content);self.assertEqual((image.width,image.height),(640,96))
+            self.assertEqual(frames[0]["digits"][-1]["reason"],"raw_digit")
+            failed=frames[1]["digits"][-1]
+            self.assertEqual((failed["candidate"],failed["reason"]),(1,"low_raw_score"))
+            self.assertTrue(730_000<=failed["raw_score_ppm"]<=732_000)
+            self.assertGreaterEqual(failed["center_presence_ppm"],750_000)
+            self.assertEqual(frames[1]["frame_reason"],"incomplete")
+            other=next(m["id"] for m in self.store.meters() if m["id"]!=METER)
+            self.assertEqual(client.get(path.replace(METER,other)).status_code,404)
+            self.assertEqual(client.get(path.replace(METER,other)+"/0/sheet").status_code,404)
+            self.assertTrue(client.get(f"/api/v1/meters/{METER}/history").json()["attempts"][0]["has_digit_evidence"])
+            cfg=self.store.get_configuration(METER)
+            revised=[{**r,"rect":{**r["rect"],"y":r["rect"]["y"]+1000}} for r in cfg["digits"]]
+            self.store.patch_configuration(METER,cfg["revision"],"digits",{"digits":revised})
+            # History is the exact stored original observation, not a crop
+            # reconstructed with later geometry or an additional model call.
+            self.assertEqual(client.get(path).json(),doc)
+        from reader.reading_store import Retention
+        ReadingStore(self.store,Retention(diagnostic_count=0)).apply_retention()
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            self.assertEqual(client.get(path).status_code,404)
+            self.assertEqual(client.get(path+"/0/sheet").status_code,404)
+            self.assertFalse(client.get(f"/api/v1/meters/{METER}/history").json()["attempts"][0]["has_digit_evidence"])
+
+    async def test_unknown_and_missing_or_ambiguous_center_keep_distinct_actual_reasons(self):
+        for option,reason,count in (("unknown","unknown_class",8),("missing","center_unmatched",7),("ambiguous","center_ambiguous",9)):
+            self.clock.advance(5);self.sampler()
+            fence,decision,allowed,record=await self.execute(**{option:True})
+            self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+            real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+            self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+            self.assertIsNone(real.last_accepted(METER))
+            record=real.digit_evidence(METER,fence.observation_id)["frames"][1]
+            self.assertEqual(record["center_count"],count)
+            digit=record["digits"][-1]
+            self.assertEqual(digit["reason"],reason)
+            self.assertIsNone(digit["candidate"])
+            if option=="unknown":
+                self.assertGreaterEqual(digit["raw_score_ppm"],999_000)
+                self.assertGreaterEqual(digit["center_presence_ppm"],750_000)
+            else:
+                self.assertIsNone(digit["raw_score_ppm"])
+                self.assertIsNone(digit["center_presence_ppm"])
+
+    async def test_invalid_optional_evidence_and_budget_cannot_veto_accepted_reading(self):
+        fence,decision,allowed,record=await self.execute()
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        diagnostic=record["diagnostic"];details=diagnostic.digit_evidence
+        self.assertEqual(len(details),3)
+        forged=json.loads(details[0].metadata)
+        forged["frame"]["capture_digest"]="0"*64
+        forged_detail=replace(details[0],metadata=json.dumps(forged,sort_keys=True,separators=(",",":")))
+        record["diagnostic"]=replace(diagnostic,digit_evidence=(forged_detail,*details[1:]))
+        real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertIsNone(real.digit_evidence(METER,fence.observation_id))
+        self.assertEqual(real.last_accepted(METER).provenance,V2_OPERATIONAL_POLICY.serialized)
+        self.clock.advance(5);self.sampler()
+        fence,decision,allowed,record=await self.execute(frame_indexes=(4,5,6))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        pair=record["diagnostic"];self.assertTrue(pair.digit_evidence)
+        from reader.reading_store import Retention
+        budget=len(pair.original.data)+len(pair.overlay.data)
+        small=ReadingStore(self.store,Retention(diagnostic_total_bytes=budget),operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(small.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertEqual(small.last_accepted(METER).observation_id,fence.observation_id)
+        self.assertIsNotNone(small.diagnostic(METER,fence.observation_id))
+        self.assertIsNone(small.digit_evidence(METER,fence.observation_id))
+
+    async def test_digit_sheets_count_toward_existing_global_retention_bytes(self):
+        def total(pair):
+            return len(pair.original.data)+len(pair.overlay.data)+sum(len(d.metadata)+(len(d.sheet.data) if d.sheet else 0) for d in pair.digit_evidence)
+        fence,decision,allowed,record=await self.execute()
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        first_pair=record["diagnostic"];self.assertTrue(first_pair.digit_evidence)
+        real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        first=fence.observation_id
+        self.assertIsNotNone(real.digit_evidence(METER,first))
+        self.clock.advance(5);self.sampler()
+        fence,decision,allowed,record=await self.execute(frame_indexes=(4,5,6))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        second_pair=record["diagnostic"];self.assertTrue(second_pair.digit_evidence)
+        from reader.reading_store import Retention
+        cap=max(total(first_pair),total(second_pair))
+        # Both ordinary pairs fit together; child sheets and metadata are
+        # what make the aggregate exceed the existing shared budget.
+        # If fixture JPEG pairs are large, use a cap one byte below the
+        # combined retained size but never below either individual size.
+        ordinary=len(first_pair.original.data)+len(first_pair.overlay.data)+len(second_pair.original.data)+len(second_pair.overlay.data)
+        cap=max(cap,ordinary)
+        self.assertLess(cap,total(first_pair)+total(second_pair))
+        small=ReadingStore(self.store,Retention(diagnostic_total_bytes=cap),operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(small.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertIsNone(small.digit_evidence(METER,first))
+        self.assertIsNone(small.diagnostic(METER,first))
+        self.assertIsNotNone(small.digit_evidence(METER,fence.observation_id))
+        self.assertEqual(len(small.history(METER)),2)
+
+    async def test_alignment_failure_has_no_crops_and_v8_migration_never_backfills(self):
+        from PIL import Image
+        output=io.BytesIO();Image.new("RGB",(640,480),"white").save(output,"JPEG")
+        self.images[2]=verify_jpeg(output.getvalue())
+        fence,decision,allowed,record=await self.execute()
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+        real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        doc=real.digit_evidence(METER,fence.observation_id)
+        frame_record=doc["frames"][1]
+        self.assertFalse(frame_record["aligned"])
+        self.assertEqual(frame_record["frame_reason"],"alignment_failed")
+        self.assertFalse(frame_record["has_sheet"])
+        self.assertTrue(all(d["reason"]=="alignment_failed" and d["candidate"] is None for d in frame_record["digits"]))
+        self.assertIsNone(real.digit_evidence_sheet(METER,fence.observation_id,1))
+        old=real.diagnostic(METER,fence.observation_id)
+        with self.store.connect() as db:
+            db.execute("DROP TABLE reading_digit_evidence")
+            db.execute("PRAGMA user_version=8")
+        self.store.initialize()
+        self.assertEqual(real.diagnostic(METER,fence.observation_id),old)
+        self.assertIsNone(real.digit_evidence(METER,fence.observation_id))
+        self.assertFalse(real.history_snapshot(METER)["attempts"][0]["has_digit_evidence"])
+
+    async def test_slow_optional_render_runs_only_after_native_evaluation_and_cannot_veto(self):
+        from reader import scheduler_runtime as runtime_module
+        order=[];evaluate=runtime_module.evaluate_burst
+        def native(*args,**kwargs):
+            result=evaluate(*args,**kwargs)
+            order.append("decision")
+            return result
+        def optional(*args,**kwargs):
+            # Simulate expensive/unavailable optional display rendering. It
+            # must never execute before native decision/mandatory inference.
+            order.append("optional")
+            time.sleep(.08)
+            raise TimeoutError("synthetic optional crop deadline")
+        with patch("reader.scheduler_runtime.evaluate_burst",side_effect=native),patch("reader.scheduler_runtime.capture_digit_evidence",side_effect=optional):
+            fence,decision,allowed,record=await self.execute()
+        self.assertEqual(order[0],"decision")
+        self.assertIn("optional",order)
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(record["diagnostic"].digit_evidence,())
+        real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertEqual(real.last_accepted(METER).observation_id,fence.observation_id)
 
     async def test_complete_static_burst_retains_actual_last_observation_and_provenance(self):
         fence,decision,allowed,record=await self.execute()

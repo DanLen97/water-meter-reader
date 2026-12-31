@@ -1,0 +1,50 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {parseAttemptEvidence,validatedSheet} from '../web/attempt-evidence.mjs';
+import fixture from './attempt-evidence-fixture.cjs';
+const {meter,observation,other,calibration,acquisition,evidence,sheet}=fixture;
+const context={meterId:meter,observationId:observation,calibrationRevision:calibration,acquisitionRevision:acquisition};
+
+test('exact retained V2 identity, ordered frames and eight distinct regions',()=>{
+  const parsed=parseAttemptEvidence(evidence(),context);
+  assert.equal(parsed.frames.length,2);
+  assert.equal(parsed.frames[0].digits[3].candidate,3);
+  assert.equal(parsed.frames[1].digits[3].candidate,7);
+  assert.equal(parseAttemptEvidence(evidence('incomplete'),context).frames[1].digits[4].candidate,null);
+});
+
+test('wrong meter, attempt, model, policy or captured revision fails closed',()=>{
+  for(const [key,value] of [['meter_id',other],['observation_id',other],['model_id','other'],['policy_id','unknown'],['model_sha256','a'.repeat(64)],['manifest_sha256','a'.repeat(64)],['calibration_revision','a'.repeat(64)],['acquisition_revision','a'.repeat(64)]]){
+    assert.throws(()=>parseAttemptEvidence({...evidence(),[key]:value},context),key);
+  }
+});
+
+test('malformed, incomplete or unbounded metadata cannot present invented evidence',()=>{
+  const cases=[
+    x=>x.frames.push(...Array(9).fill(x.frames[0])),
+    x=>x.frames[1].capture_sequence=x.frames[0].capture_sequence,
+    x=>x.frames[1].frame_index=0,
+    x=>x.frames[1].capture_digest='not a digest',
+    x=>x.frames[0].digits.pop(),
+    x=>x.frames[0].digits[1].region_id=x.frames[0].digits[0].region_id,
+    x=>x.frames[1].digits[0].region_id='foreign',
+    x=>x.frames[0].digits[0].exponent=99,
+    x=>x.frames[0].digits[0].candidate=10,
+    x=>x.frames[0].digits[0].raw_score_ppm=1000001,
+    x=>x.frames[0].digits[0].center_presence_ppm=-1,
+    x=>x.frames[0].digits[0].reason='phase_head_disagreement',
+    x=>x.frames[0].digits[1].center_index=x.frames[0].digits[0].center_index,
+    x=>x.frames[0].digits[0].raw_score_ppm=899999,
+    x=>x.frames[0].aligned=false
+  ];
+  for(const mutate of cases){const data=evidence();mutate(data);assert.throws(()=>parseAttemptEvidence(data,context));}
+});
+
+test('only bounded actual 640x96 JPEG contact sheets become visual data URLs',()=>{
+  assert.equal(validatedSheet(new Uint8Array(sheet)), 'data:image/jpeg;base64,'+sheet.toString('base64'));
+  assert.throws(()=>validatedSheet(new Uint8Array(64*1024+1)));
+  assert.throws(()=>validatedSheet(new Uint8Array([0xff,0xd8,0xff,0xd9])));
+  const wrong=new Uint8Array(sheet);let offset=2;
+  while(offset<wrong.length){const marker=wrong[offset+1];if(marker===0xc0){wrong[offset+6]=1;wrong[offset+7]=0;break;}offset+=2+wrong[offset+2]*256+wrong[offset+3];}
+  assert.throws(()=>validatedSheet(wrong));
+});
