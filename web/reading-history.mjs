@@ -43,8 +43,9 @@ export function readingSnapshot(value,meter){
   const latest_diagnostic=Object.hasOwn(value,'latest_diagnostic')
     ?value.latest_diagnostic===null?null:attemptEvent(value.latest_diagnostic)
     :latest_attempt?.has_diagnostic?latest_attempt:null;
+  // The backend orders attempts by stored insertion order, not wall time. A
+  // regressed unqualified clock does not invalidate a distinct retained pair.
   if(latest_diagnostic&&(!latest_diagnostic.has_diagnostic||!latest_attempt||
-    latest_diagnostic.completed_at_ms>latest_attempt.completed_at_ms||
     (latest_diagnostic.observation_id===latest_attempt.observation_id&&JSON.stringify(latest_diagnostic)!==JSON.stringify(latest_attempt))||
     (latest_attempt.has_diagnostic&&latest_diagnostic.observation_id!==latest_attempt.observation_id)))throw new Error('inconsistent retained diagnostic');
   return {meter_id:meter,last_accepted:value.last_accepted===null?null:acceptedEvent(value.last_accepted),latest_attempt,latest_diagnostic,manual_baseline_m3:value.manual_baseline_m3,manual_baseline_confirmed:value.manual_baseline_confirmed,manual_event_id:value.manual_event_id,resume_required:value.resume_required};

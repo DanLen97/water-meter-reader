@@ -97,11 +97,12 @@ test('a rejected manual request is not retried and paused meters cannot request 
   });
 });
 
-test('retained diagnostic identity and temporal ordering are validated before image rendering',async()=>{
+test('retained diagnostic identity is validated independently of unqualified wall-clock ordering',async()=>{
   const {readingSnapshot}=await import('../../web/reading-history.mjs');
   assert.equal(readingSnapshot(snapshot(failed,hint),meter).latest_diagnostic.observation_id,hint.observation_id);
   assert.throws(()=>readingSnapshot(snapshot(hint,{...hint,observation_id:'dddddddd-dddd-4ddd-8ddd-dddddddddddd'}),meter));
-  assert.throws(()=>readingSnapshot(snapshot(failed,{...hint,completed_at_ms:failed.completed_at_ms+1}),meter));
+  const priorByInsertion={...hint,completed_at_ms:failed.completed_at_ms+1};
+  assert.equal(readingSnapshot(snapshot(failed,priorByInsertion),meter).latest_diagnostic.completed_at_ms,priorByInsertion.completed_at_ms);
   assert.throws(()=>readingSnapshot(snapshot(failed,{...hint,has_diagnostic:false}),meter));
   assert.throws(()=>readingSnapshot(snapshot(hint,{...hint,optical_hint_m3:'14'}),meter));
 });
@@ -126,5 +127,18 @@ test('leaving the current reading view while configuration is fetching prevents 
     await page.locator('main').evaluate(el=>el.replaceChildren());
     await response;await page.waitForTimeout(100);
     assert.equal(requests.filter(x=>x.method==='POST').length,0);
+  });
+});
+
+
+test('regressed wall time does not hide a prior retained image or promote its hint',async()=>{
+  const priorByInsertion={...hint,completed_at_ms:failed.completed_at_ms+1};
+  await withPanel({reading:snapshot(failed,priorByInsertion)},async(page,requests)=>{
+    await page.getByRole('heading',{name:'Previous retained image'}).waitFor();
+    await page.getByText('Camera timed out',{exact:true}).waitFor();
+    await page.getByRole('img',{name:'Recognition overlay',exact:true}).waitFor();
+    assert(requests.some(r=>r.path.includes(priorByInsertion.observation_id+'/diagnostic/overlay')));
+    assert.equal(await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).count(),0);
+    await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
   });
 });
