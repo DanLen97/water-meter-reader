@@ -160,3 +160,90 @@ VmRSS: 51200 kB
         with self.assertRaises(ValueError):q.diagnostics(http,config,"phase")
         http.corrupt=True
         with self.assertRaises(RuntimeError):q.diagnostics(http,config,"phase",expect_no_model=True)
+
+
+class ScheduledReleaseResourceTests(unittest.TestCase):
+    def setUp(self):
+        import sys
+        scheduled_spec = importlib.util.spec_from_file_location(
+            "release_qualify_scheduled",Path(__file__).parent/"release"/"qualify_scheduled.py")
+        self.s = importlib.util.module_from_spec(scheduled_spec)
+        with patch.dict(sys.modules,{"qualify":q}):
+            scheduled_spec.loader.exec_module(self.s)
+
+    def test_no_model_gate_and_attempt_identity(self):
+        event={"observation_id":"synthetic-1","status":"rejected","reason":"clock_unverified",
+               "has_diagnostic":True,"duration_ms":22,"consecutive_failures":1}
+        state={"last_accepted":None,"latest_attempt":event}
+        self.assertEqual(self.s.verified_attempt(state,None,1),event)
+        self.assertIsNone(self.s.verified_attempt(state,"synthetic-1",2))
+        for changes in ({"status":"accepted"},{"has_diagnostic":False},{"duration_ms":None},
+                        {"duration_ms":True},{"consecutive_failures":2}):
+            with self.subTest(changes=changes),self.assertRaises(RuntimeError):
+                self.s.verified_attempt({**state,"latest_attempt":{**event,**changes}},None,1)
+        with self.assertRaises(RuntimeError):
+            self.s.verified_attempt({**state,"last_accepted":{}},None,1)
+
+    def test_setup_uses_real_source_but_ha_off_and_paused(self):
+        class Http:
+            def request(self,path,body=None,**kwargs):
+                if path.endswith("home-assistant"):
+                    return {"enabled":False}
+                if path.endswith("recognition-engine"):
+                    return {"phase":{"available":False}}
+                if path.endswith("sources"):
+                    self.source=body
+                    return {"id":"source","revision":0}
+                if path.endswith("capture"):
+                    return b"synthetic-image",{}
+                if path.endswith("setup"):
+                    self.setup=body
+                    return {"id":"meter"}
+                raise AssertionError(path)
+        http=Http()
+        config,digest=self.s.setup_reader(http,"http://10.2.3.4:8090/snapshot.jpg",60,2)
+        self.assertEqual(config,{"id":"meter"})
+        self.assertEqual(len(digest),64)
+        self.assertEqual(http.source["url"],"http://10.2.3.4:8090/snapshot.jpg")
+        operation=http.setup["operation"]
+        self.assertEqual((operation["interval_seconds"],operation["frames_per_attempt"],operation["retry_count"]),(60,2,0))
+        self.assertIs(operation["enabled"],False)
+        self.assertIs(operation["ha_included"],False)
+
+    def test_scheduled_workload_separates_actual_durations_from_poll_timing(self):
+        fixture_events=[{"observation_id":f"synthetic-{i}","status":"rejected",
+                         "reason":"clock_unverified","has_diagnostic":True,
+                         "duration_ms":100*i,"consecutive_failures":i}
+                        for i in (1,2)]
+        class Http:
+            def __init__(self):self.current=0;self.paused=True;self.patches=[]
+            def patch(self,path,body):
+                self.patches.append((path,body));self.paused=not body["enabled"]
+                return {"id":"meter","revision":len(self.patches),"operation":{"enabled":not self.paused}}
+            def request(self,path,body=None,raw=False):
+                if raw:
+                    return path.encode(),{}
+                if not self.paused:self.current+=1
+                return {"last_accepted":None,"latest_attempt":fixture_events[self.current-1],
+                        "schedule":{"state":"paused" if self.paused else "scheduled"}}
+        class Deployment:
+            def __init__(self):self.calls=0;self.verified=False
+            def resources(self):
+                self.calls+=1
+                return {"memory.current":100*1024**2,"memory.peak":200*1024**2,
+                        "memory.max":512*1024**2,"memory.oom_kill":0,
+                        "cpu.usage_usec":self.calls*1000,"pid1.rss_bytes":50*1024**2}
+            def verify_steady(self):self.verified=True
+        http=Http();deployment=Deployment()
+        with patch.object(self.s.time,"sleep"):
+            saved,events,metrics=self.s.scheduled_workload(deployment,http,{"id":"meter","revision":0},
+                                                           "a"*64,2,30,512)
+        self.assertTrue(deployment.verified)
+        self.assertEqual(events,fixture_events)
+        self.assertEqual(metrics["attempt_count"],2)
+        self.assertEqual(metrics["attempt_latency_ms_median"],150.)
+        self.assertEqual(metrics["attempt_latency_ms_max"],200.)
+        self.assertNotIn("request_count",metrics)
+        self.assertEqual(http.patches,[("/api/v1/meters/meter/acquisition",{"expected_revision":0,"enabled":True}),
+                                       ("/api/v1/meters/meter/acquisition",{"expected_revision":1,"enabled":False})])
+        self.assertFalse(saved["operation"]["enabled"])
