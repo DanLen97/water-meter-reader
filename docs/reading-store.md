@@ -49,7 +49,10 @@ scaled to fit with neutral padding; it is **not** an independent model input.
 The whole-strip model is run only during acquisition. Unaligned frames have no
 crop. If capture/evaluation failed before usable evidence or the optional
 rendering/storage budget cannot retain it, details remain unavailable, never
-reconstructed. Retention includes both metadata bytes and sheets under the
+reconstructed. Optional contact-sheet rendering is deferred until after mandatory
+inference and native decision, under the existing bounded recording/image slot;
+retained aligned RGB references are capped at 8 MiB per attempt and optional
+rendering reserves a small separate timeout budget. Retention includes both metadata bytes and sheets under the
 existing diagnostic count and total byte caps, cascading with the parent pair.
 
 `GET /api/v1/meters/{id}/attempts/{observation_id}/digit-evidence` returns the

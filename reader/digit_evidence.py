@@ -21,6 +21,9 @@ from .window_model import WindowDiagnosticObservation
 MAX_FRAMES=10
 MAX_METADATA_BYTES=8192
 MAX_SHEET_BYTES=65536
+# Extra aligned image references retained across mandatory frame evaluation.
+# Default scheduler concurrency two => <=16 MiB additional RGB pixel data.
+MAX_PENDING_ALIGNED_BYTES=8*1024*1024
 TILE=(80,96)
 SHEET=(640,96)
 DIGIT_REASONS={
@@ -33,6 +36,18 @@ _HASH=re.compile(r"[a-f0-9]{64}\Z")
 _UUID=re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 _REASON=re.compile(r"[a-z0-9_]{1,64}\Z")
 _ID=re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
+
+
+@dataclass(frozen=True)
+class PendingDigitEvidence:
+    """Reference to actual optical result; no crop/encode work in inference."""
+    capture_digest: str
+    sequence: int
+    aligned: bool
+    alignment_reason: str
+    aligned_image: Image.Image | None
+    observed: tuple
+    resolved: bool
 
 
 @dataclass(frozen=True)
@@ -60,7 +75,7 @@ def _canonical(document):
 def _sheet(aligned,config,deadline):
     # This optional work must not induce an evaluation timeout near its
     # deadline. Never expand crop bounds, infer against a newer calibration,
-    # keep a second full-resolution image, or run the model again.
+    # run the model again or reconstruct against a different calibration.
     if aligned is None or deadline-time.monotonic()<.15:
         return None
     try:
@@ -84,14 +99,17 @@ def _sheet(aligned,config,deadline):
         return None
 
 
-def capture_digit_evidence(fence,observation,config,sequence,alignment,aligned,observed,resolved,deadline):
+def capture_digit_evidence(fence,config,pending,deadline):
     """Snapshot exact per-frame V2 optical outputs; unavailable if unsupported.
 
-    Caller invokes only the selected verified V2 operational adapter, with the
+    Caller invokes after the selected verified V2 native decision, with the
     same validated original, alignment, geometry, and model inference result
     that were used by the existing raw gate. No phase evidence determines
     these labels. Missing/invalid display evidence never vetoes a reading.
     """
+    if type(pending) is not PendingDigitEvidence:return None
+    sequence,observed=pending.sequence,pending.observed
+    aligned=pending.aligned
     if (type(sequence) is not int or not fence.first_sequence<=sequence<=fence.last_sequence
             or len(config["digits"])!=8 or config["dials"]):
         return None
@@ -107,8 +125,8 @@ def capture_digit_evidence(fence,observation,config,sequence,alignment,aligned,o
     for position,region in enumerate(expected):
         item=match.get(region["id"])
         candidate=score=presence=index=None
-        reason="alignment_failed" if aligned is None else "observation_unavailable"
-        if aligned is not None and item is not None and region["id"] not in duplicate and item.exponent==region["exponent"]:
+        reason="alignment_failed" if not aligned else "observation_unavailable"
+        if aligned and item is not None and region["id"] not in duplicate and item.exponent==region["exponent"]:
             if _integer(item.center_count,0,96):counts.add(item.center_count)
             if _integer(item.raw_candidate,0,9):candidate=item.raw_candidate
             score=_ppm(item.raw_top_score)
@@ -131,15 +149,15 @@ def capture_digit_evidence(fence,observation,config,sequence,alignment,aligned,o
                        "candidate":candidate,"raw_score_ppm":score,"center_presence_ppm":presence,
                        "center_index":index,"reason":reason})
     center_count=next(iter(counts)) if len(counts)==1 else None
-    frame_reason=("alignment_failed" if aligned is None else "complete" if resolved is not None else
+    frame_reason=("alignment_failed" if not aligned else "complete" if pending.resolved else
                   "inference_unavailable" if all(d["reason"] in {"inference_unavailable","window_geometry_invalid","observation_unavailable"} for d in digits)
                   else "incomplete")
-    sheet=_sheet(aligned,config,deadline)
+    sheet=_sheet(pending.aligned_image,config,deadline)
     document={"meter_id":fence.snapshot.meter_id,"observation_id":fence.observation_id,
               "policy_id":IDENTITY.policy_id,"model_id":IDENTITY.model_id,"model_sha256":IDENTITY.model_sha256,"manifest_sha256":IDENTITY.manifest_sha256,
               "calibration_revision":fence.snapshot.calibration_revision,"acquisition_revision":fence.snapshot.acquisition_revision,
               "frame":{"frame_index":sequence-fence.first_sequence,"capture_sequence":str(sequence),
-                       "capture_digest":observation.digest,"aligned":aligned is not None,"alignment_reason":alignment.reason,
+                       "capture_digest":pending.capture_digest,"aligned":aligned,"alignment_reason":pending.alignment_reason,
                        "center_count":center_count,"frame_reason":frame_reason,"has_sheet":sheet is not None,"digits":digits}}
     encoded=_canonical(document)
     return CapturedDigitEvidence(encoded,sheet) if parse_frame(encoded) is not None else None

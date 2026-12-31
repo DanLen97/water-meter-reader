@@ -31,7 +31,8 @@ from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedF
 from .vision import align_observation
 from .phase_runtime import PhaseVision, align_window_observation
 from .window_model import WindowDiagnosticObservation
-from .digit_evidence import CapturedDigitEvidence, capture_digit_evidence
+from .digit_evidence import (CapturedDigitEvidence, PendingDigitEvidence,
+                             MAX_PENDING_ALIGNED_BYTES, capture_digit_evidence)
 from .window_operational import operational_model_supported, operational_regions
 from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY, operational_layout_supported
 from .host_clock import HostClockSampler, HOST_CLOCK_POLICY_ID
@@ -72,7 +73,7 @@ class FrameEvidence:
 class WindowDiagnosticEvidence(FrameEvidence):
     """Display metadata separate from native raw/registration evidence."""
     optical_hint: OpticalDiagnosticHint | None = None
-    digit_evidence: CapturedDigitEvidence | None = None
+    digit_evidence: PendingDigitEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -129,6 +130,7 @@ class _Evaluated:
     adapter_lease: Callable[[],bool] | None = None
     provenance: OperationalIdentity | None = None
     accepted_digests: tuple[str,...] = ()
+    digit_pending: tuple[PendingDigitEvidence,...] = ()
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -298,13 +300,13 @@ class WindowDiagnosticVision:
                 fence.snapshot.acquisition_revision,observation.digest,overlay.digest,tuple(raw_digits.items()))
         regions=resolved if resolved is not None else tuple(RegionEvidence(region["id"],None,None,"unknown")
                                                            for region in config["digits"]+config["dials"])
-        # Only the actual verified selected V2 adapter can emit these
-        # observations. Optional rendering/metadata is never a policy input.
+        # Only retain the actual observation reference now; crop rendering,
+        # JPEG encoding and metadata validation run after mandatory inference
+        # and consensus, under the separately bounded recording path.
         detail=None
         if operational and type(sequence) is int:
-            try:detail=capture_digit_evidence(fence,observation,config,sequence,alignment,aligned,observed,resolved,deadline)
-            except Exception:
-                detail=None
+            detail=PendingDigitEvidence(observation.digest,sequence,aligned is not None,
+                                        alignment.reason,aligned,observed,resolved is not None)
         return WindowDiagnosticEvidence(regions,None,False,overlay=overlay,optical_hint=hint,
                                         registration_gate=operational and aligned is not None,digit_evidence=detail)
 
@@ -519,7 +521,7 @@ class AcquisitionRuntime:
             deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
             snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
             if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
-            reference=snapshot[0];converted=[];diagnostic=None;digit_evidence=[]
+            reference=snapshot[0];converted=[];diagnostic=None;digit_evidence=[];aligned_bytes=0
             for index,observation in enumerate(observations):
                 if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
                 if phase_mode:
@@ -542,16 +544,24 @@ class AcquisitionRuntime:
                         fence.capture_id(observation.sequence),observation.sequence,observation.sample.utc_ms,evidence.regions,
                         evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side,evidence.registration_gate))
                 if operational_mode and window_identity_valid and isinstance(evidence,WindowDiagnosticEvidence):
-                    digit_evidence.append(evidence.digit_evidence)
+                    detail=evidence.digit_evidence
+                    if type(detail) is PendingDigitEvidence and detail.aligned_image is not None:
+                        # Keep at most a small bounded set of existing aligned
+                        # RGB references, never copy full frames. Larger input
+                        # still has actual digit metadata, without its sheet.
+                        size=detail.aligned_image.width*detail.aligned_image.height*3
+                        if aligned_bytes+size>MAX_PENDING_ALIGNED_BYTES:detail=replace(detail,aligned_image=None)
+                        else:aligned_bytes+=size
+                    digit_evidence.append(detail)
                 if evidence.overlay is not None:
                     hint=evidence.optical_hint if window_identity_valid and isinstance(evidence,WindowDiagnosticEvidence) else None
-                    details=tuple(digit_evidence) if all(type(item) is CapturedDigitEvidence for item in digit_evidence) else ()
-                    diagnostic=DiagnosticPair(observation.image,evidence.overlay,hint,details)
+                    diagnostic=DiagnosticPair(observation.image,evidence.overlay,hint)
             if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
-            return tuple(converted),diagnostic
+            pending=tuple(digit_evidence) if all(type(item) is PendingDigitEvidence for item in digit_evidence) else ()
+            return tuple(converted),diagnostic,pending
         async with self.vision_slots if self.vision_slots is not None else nullcontext():
             async with self.image_slots if self.image_slots is not None else nullcontext():
-                converted,diagnostic=await _blocking(process)
+                converted,diagnostic,digit_pending=await _blocking(process)
         completed=self.sample()
         commit_lease=None;provenance=None
         digests=tuple(o.image.digest for o in observations)
@@ -618,7 +628,7 @@ class AcquisitionRuntime:
         # acceptance behavior deliberately remains unchanged.
         retained=diagnostic if decision.status!=Status.ACCEPTED or provenance is not None else None
         accepted_digests=digests if decision.status==Status.ACCEPTED and provenance is not None else ()
-        result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests)
+        result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests,digit_pending)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
@@ -626,13 +636,14 @@ class AcquisitionRuntime:
             return Evaluation("provisional",decision.reason.value,result,bound)
         return Evaluation("rejected",decision.reason.value,result,retryable=True)
     async def record(self,outcome:AttemptOutcome,lease_check):
+        record_started=time.monotonic()
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
         evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
-        effective_lease=lease_check;provenance=None;accepted_digests=()
+        effective_lease=lease_check;provenance=None;accepted_digests=();digit_pending=()
         if isinstance(evaluation,_Evaluated):
             completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None;provenance=evaluation.provenance
-            accepted_digests=evaluation.accepted_digests
+            accepted_digests=evaluation.accepted_digests;digit_pending=evaluation.digit_pending
             if evaluation.adapter_lease is not None:
                 # Lock order is scheduler lifetime -> runtime adapter -> phase
                 # qualification. ReadingStore holds these only for final SQLite
@@ -654,6 +665,21 @@ class AcquisitionRuntime:
         elapsed_ms=(outcome.finished_at-outcome.context.started_at)*1000
         duration_ms=round(elapsed_ms) if math.isfinite(elapsed_ms) and 0<=elapsed_ms<=MAX_ATTEMPT_DURATION_MS else None
         async with self.image_slots if diagnostic is not None and self.image_slots is not None else nullcontext():
+            # Rendering, JPEG validation and store verification all share the
+            # existing image slot. Reserve at most a tenth of the remaining
+            # record budget (hard cap 0.5s) for optional display preparation.
+            remaining=self.limits.record_timeout_seconds-(time.monotonic()-record_started)
+            if diagnostic is not None and digit_pending and remaining>=1.5:
+                deadline=time.monotonic()+min(.5,remaining*.1)
+                def render_details():
+                    try:
+                        config=prepared.config
+                        values=tuple(capture_digit_evidence(prepared.fence,config,item,deadline) for item in digit_pending)
+                        return values if all(type(v) is CapturedDigitEvidence for v in values) else ()
+                    except Exception:
+                        return ()
+                details=await _blocking(render_details)
+                diagnostic=replace(diagnostic,digit_evidence=details)
             return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
                                    duration_ms=duration_ms,
                                    failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic,

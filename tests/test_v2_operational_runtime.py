@@ -281,6 +281,29 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(real.digit_evidence(METER,fence.observation_id))
         self.assertFalse(real.history_snapshot(METER)["attempts"][0]["has_digit_evidence"])
 
+    async def test_slow_optional_render_runs_only_after_native_evaluation_and_cannot_veto(self):
+        from reader import scheduler_runtime as runtime_module
+        order=[];evaluate=runtime_module.evaluate_burst
+        def native(*args,**kwargs):
+            result=evaluate(*args,**kwargs)
+            order.append("decision")
+            return result
+        def optional(*args,**kwargs):
+            # Simulate expensive/unavailable optional display rendering. It
+            # must never execute before native decision/mandatory inference.
+            order.append("optional")
+            time.sleep(.08)
+            raise TimeoutError("synthetic optional crop deadline")
+        with patch("reader.scheduler_runtime.evaluate_burst",side_effect=native),patch("reader.scheduler_runtime.capture_digit_evidence",side_effect=optional):
+            fence,decision,allowed,record=await self.execute()
+        self.assertEqual(order[0],"decision")
+        self.assertIn("optional",order)
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(record["diagnostic"].digit_evidence,())
+        real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertEqual(real.last_accepted(METER).observation_id,fence.observation_id)
+
     async def test_complete_static_burst_retains_actual_last_observation_and_provenance(self):
         fence,decision,allowed,record=await self.execute()
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
