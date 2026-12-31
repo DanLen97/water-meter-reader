@@ -1159,17 +1159,33 @@ test('manual resume confirms continuity independently, rollover is explicitly co
 
 test('late reading snapshot from a previous meter cannot replace the selected meter overview',async()=>{
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
-  await withPage(320,'de-DE',async({page,calls})=>{
+  await withPage(320,'de-DE',async({page,calls,requests})=>{
     await page.getByRole('heading',{name:'Hauptwasserzähler',exact:true}).waitFor();
-    const oldResponse=page.waitForResponse(response=>response.url().endsWith('/11111111-1111-4111-8111-111111111111/reading'));
+    const oldPath='/11111111-1111-4111-8111-111111111111/reading';
+    // The old meter's actual read must be outstanding before changing views.
+    const deadline=Date.now()+3000;
+    while(!requests.some(r=>r.path.endsWith(oldPath))&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+    assert(requests.some(r=>r.path.endsWith(oldPath)),'old meter read must have reached synthetic server');
+    const aborted=page.waitForEvent('requestfailed',{predicate:r=>r.url().endsWith(oldPath)});
     await page.getByLabel('Wasserzähler auswählen').selectOption('66666666-6666-4666-8666-666666666666');
+    assert.match((await aborted).failure()?.errorText??'',/ERR_ABORTED/,'disposed read must be cancelled');
     await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
-    await oldResponse;
     assert.equal(await page.getByText('1000,000035 m³',{exact:true}).count(),0);
     await page.getByRole('tab',{name:'Verlauf',exact:true}).click();
     await page.getByText('Keine Messungen vorhanden.',{exact:true}).waitFor();
     assert.equal(calls.length,0);
-  },{second:true,readingData:{accepted,attempt:null},readingDelay:500});
+  },{second:true,readingData:{accepted,attempt:null},readingDelay:1500});
+  // The same lifetime guard applies to a direct tab change on one meter.
+  await withPage(1200,'en-US',async({page,calls,requests})=>{
+    const oldPath='/11111111-1111-4111-8111-111111111111/reading',deadline=Date.now()+3000;
+    while(!requests.some(r=>r.path.endsWith(oldPath))&&Date.now()<deadline)await new Promise(resolve=>setTimeout(resolve,10));
+    assert(requests.some(r=>r.path.endsWith(oldPath)),'overview read must have reached synthetic server');
+    const aborted=page.waitForEvent('requestfailed',{predicate:r=>r.url().endsWith(oldPath)});
+    await page.getByRole('tab',{name:'History',exact:true}).click();
+    assert.match((await aborted).failure()?.errorText??'',/ERR_ABORTED/);
+    await page.locator('.history-row').waitFor();assert.equal(await page.locator('.readout').count(),0);
+    assert.equal(await page.getByRole('tab',{name:'History',exact:true}).getAttribute('aria-selected'),'true');assert.equal(calls.length,0);
+  },{ingress:true,readingData:{accepted,attempt:null},readingDelay:1500});
 });
 
 test('global MQTT settings are off by default, validate private broker and require explicit opt-in with write-only credentials',async()=>{
@@ -1550,8 +1566,17 @@ test('manual update uses the guarded acquisition endpoint from the actual overvi
 
 
 test('manual update has a readable beside-readout layout with wider translated fonts and stacks without clipping on narrow screens',async()=>{
-  for(const [width,language] of [[1200,'de-DE'],[320,'de-DE'],[1200,'en-US']])await withPage(width,language,async({page,calls,manualCalls})=>{
+  for(const [width,language] of [[1200,'de-DE'],[320,'de-DE'],[1200,'en-US'],[1440,'de-DE']])await withPage(width,language,async({page,calls,manualCalls})=>{
     const action=page.locator('.reading-update'),readout=page.locator('.readout');await action.waitFor();
+    assert(await action.locator('.reading-reload-icon').isVisible());
+    if(width>=1200){
+      const lines=()=>action.evaluate(el=>{const text=[...el.childNodes].find(n=>n.nodeType===Node.TEXT_NODE);const range=document.createRange();range.selectNodeContents(text);return range.getClientRects().length;});
+      assert.equal(await lines(),1,'desktop normal-font update label should use one line when there is room');
+      // An enlarged translated label must also remain one line at a wider
+      // desktop size; when room is limited, the stress check below requires
+      // usable readout width and no clipping instead of forcing no wrapping.
+      if(width===1440){await action.evaluate(el=>{el.style.fontSize='15px';});assert.equal(await lines(),1,'enlarged translated label fits a wider desktop');}
+    }
     // Stress wider font metrics independent of the platform font fallback.
     await action.evaluate(el=>{el.style.fontSize='18px';});assert.equal(await action.evaluate(el=>getComputedStyle(el).fontSize),'18px');
     const {row,button,value,clipped}=await page.locator('.readout-actions').evaluate(el=>{
@@ -1560,7 +1585,7 @@ test('manual update has a readable beside-readout layout with wider translated f
     });
     assert(!clipped,'translated update label must never clip or overflow');
     assert(button.right<=row.right+1&&value.right<=row.right+1);
-    if(width===1200){
+    if(width>=1200){
       assert(value.width>=120,'button must not squeeze the empty readout into a narrow text column');
       assert(button.x>=value.right&&Math.abs(button.y-value.y)<40,'manual action should stay beside the desktop readout');
     }else assert(button.y>=value.bottom-1,'narrow viewport may stack the update action beneath the readout');

@@ -323,6 +323,11 @@ function meterMenu(meter){
   pop.append(choice(t("Umbenennen","Rename"),"rename"),choice(t("Konfiguration bearbeiten","Edit configuration"),"edit"));if(meter.acquisition_enabled!==null)pop.append(choice(meter.acquisition_enabled?t("Pausieren","Pause"):t("Fortsetzen","Resume"),meter.acquisition_enabled?"pause":"resume"));pop.append(choice(t("Löschen","Delete"),"delete","danger"));
   const menu=element("div",{className:"meter-menu"},trigger,pop);menu.addEventListener("keydown",event=>{if(event.key==="Escape"&&!pop.hidden){pop.hidden=true;trigger.setAttribute("aria-expanded","false");trigger.focus();}});return menu;
 }
+function meterHeaderIcon(kind){
+  const paths={rename:["M13.5 6.5 17.5 10.5","M5 19l4.8-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L5 19Z"],pause:["M9 5v14","M15 5v14"],resume:["M8 5l12 7-12 7V5Z"],delete:["M4 7h16","M9 7V4h6v3","M6 7l1 13h10l1-13","M10 10v7m4-7v7"],refresh:["M20 5v5h-5","M20 10a8 8 0 0 0-14-4","M4 19v-5h5","M4 14a8 8 0 0 0 14 4"],unknown:["M9 8a3 3 0 0 1 6 0c0 3-3 3-3 6","M12 18h.01"]};
+  return svgElement("svg",{class:"meter-header-icon",viewBox:"0 0 24 24",width:16,height:16,fill:"none",stroke:"currentColor","stroke-width":1.8,"stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true",focusable:"false"},
+    ...(paths[kind]??paths.unknown).map(d=>svgElement("path",{d})));
+}
 function meterTitleActions(meter){
   const run=kind=>{
     if(state.page!=="meter"||state.selectedId!==meter.id||state.record?.id!==meter.id)return;
@@ -331,7 +336,7 @@ function meterTitleActions(meter){
     openMeterAction(state.record,kind,"header");
   };
   const enabled=meter.acquisition_enabled;
-  const choice=(label,fullLabel,kind,key=kind,extra={})=>button(label,()=>run(kind),{
+  const choice=(label,fullLabel,kind,key=kind,extra={})=>button([meterHeaderIcon(extra.disabled?"unknown":kind),label],()=>run(kind),{
     "aria-label":fullLabel,"data-meter-id":meter.id,"data-meter-action":key,disabled:state.mutation,...extra});
   const acquisition=enabled===null?choice(t("Betrieb unbekannt","Acquisition unknown"),t("Betriebsstatus nicht verfügbar","Acquisition status unavailable"),"pause","acquisition",{disabled:true}):
     choice(enabled?t("Pausieren","Pause"):t("Fortsetzen","Resume"),enabled?t("Geplante Messungen pausieren","Pause scheduled measurements"):t("Geplante Messungen fortsetzen","Resume scheduled measurements"),enabled?"pause":"resume","acquisition");
@@ -367,11 +372,38 @@ function applyLiveAcquisition(id,enabled){
   }
   const rail=workspace.querySelector(".rail");if(rail)rail.replaceWith(meterNavigation());
 }
-function overviewView(record) {
-  return readingPanel({meterId:record.id,language,request,resourceUrl:appUrl,paused:record.acquisition_enabled===null?null:!record.acquisition_enabled,onHistory:()=>selectTab("history",true),onAcquisitionStatus:enabled=>applyLiveAcquisition(record.id,enabled),isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
+function meterDataRefresh(record,tab){
+  let refresh=null,lastSuccessMs=null;
+  const status=element("span",{className:"meter-data-status",id:"meter-data-status"});
+  const fetched=element("time",{className:"meter-data-time",id:"meter-data-time"});fetched.hidden=true;
+  const control=button([meterHeaderIcon("refresh"),element("span",{className:"meter-data-label"},status,fetched)],()=>{
+    if(control.disabled||!control.isConnected||state.loading||state.mutation||state.page!=="meter"||state.record?.id!==record.id||state.tab!==tab)return;
+    refresh?.();
+  },{className:"meter-data-refresh","aria-label":t("Angezeigte Daten aktualisieren","Refresh displayed data"),"aria-describedby":"meter-data-status meter-data-time",disabled:true});
+  const format=new Intl.DateTimeFormat(language==="de"?"de-AT":"en-GB",{dateStyle:"short",timeStyle:"medium"});
+  function update(value){
+    const {pending,failed,blocked}=value;
+    const ms=value.lastSuccessMs;
+    lastSuccessMs=Number.isSafeInteger(ms)&&ms>=0&&ms<=253402300799999?ms:null;
+    const label=pending?t("Daten werden geladen…","Refreshing data…"):blocked?t("Datenabruf wartet","Data refresh blocked"):failed?(lastSuccessMs===null?t("Datenabruf fehlgeschlagen","Refresh failed"):t("Abruf fehlgeschlagen · letzter Abruf","Refresh failed · last fetched")):lastSuccessMs===null?t("Noch keine Daten geladen","Data not loaded yet"):t("Daten abgerufen","Data fetched");
+    if(status.textContent!==label)status.textContent=label;
+    if(lastSuccessMs===null){fetched.hidden=true;fetched.removeAttribute("datetime");fetched.textContent="";}
+    else{const date=new Date(lastSuccessMs);fetched.hidden=false;fetched.dateTime=date.toISOString();fetched.textContent=format.format(date);}
+    const mode=pending?"pending":blocked?"blocked":failed?"failed":lastSuccessMs===null?"empty":"ready";
+    control.dataset.refreshState=mode;control.setAttribute("aria-busy",String(pending));
+    control.title=blocked?t("Ein Messversuch wurde angefordert. Datenabruf wartet.","A measurement attempt was requested. Data refresh is blocked."):
+      failed?t("Datenabruf fehlgeschlagen. Falls angezeigt, stammt die Zeit vom letzten erfolgreichen Abruf. Erneut abrufen.","Data refresh failed. Any displayed time is the last successful fetch. Try again."):
+      t("Angezeigte Daten neu abrufen. Die Zeit zeigt den letzten erfolgreichen Datenabruf, nicht den Messzeitpunkt.","Refresh displayed data. Time is the last successful data fetch, not the measurement time.");
+    control.disabled=state.loading||state.mutation||pending||blocked||!refresh;
+  }
+  let snapshot={lastSuccessMs:null,pending:true,failed:false,blocked:false};update(snapshot);
+  return {control,options:{onRefreshState:value=>{snapshot=value;update(snapshot);},registerRefresh:callback=>{refresh=callback;update(snapshot);}}};
 }
-function historyView(record) {
-  return readingPanel({meterId:record.id,language,history:true,request,resourceUrl:appUrl,isCurrent:()=>state.page==='meter'&&state.tab==='history'&&state.record?.id===record.id});
+function overviewView(record,refreshOptions) {
+  return readingPanel({...refreshOptions,meterId:record.id,language,request,resourceUrl:appUrl,paused:record.acquisition_enabled===null?null:!record.acquisition_enabled,onHistory:()=>selectTab("history",true),onAcquisitionStatus:enabled=>applyLiveAcquisition(record.id,enabled),isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
+}
+function historyView(record,refreshOptions) {
+  return readingPanel({...refreshOptions,meterId:record.id,language,history:true,request,resourceUrl:appUrl,isCurrent:()=>state.page==='meter'&&state.tab==='history'&&state.record?.id===record.id});
 }
 function baselineInput(value) {
   return value === null ? "" : language === "de" ? value.replace(".",",") : value;
@@ -1674,10 +1706,11 @@ function detailView() {
   const record=state.record;
   if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),()=>openWizard(),{className:"primary"}));
   const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
+  const dataRefresh=state.tab==="overview"||state.tab==="history"?meterDataRefresh(record,state.tab):null;
   return element("div",{className:"detail meter-detail"},
-    element("header",{className:"detail-head meter-title-head"},element("div",{className:"meter-title"},element("h1",{},record.name),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),meterTitleActions(record)),
+    element("header",{className:"detail-head meter-title-head"},element("div",{className:"meter-title"},element("div",{className:"meter-title-line"},element("h1",{},record.name),dataRefresh?.control),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),meterTitleActions(record)),
     element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
-    element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
+    element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record,dataRefresh?.options):state.tab==="history"?historyView(record,dataRefresh?.options):configView(record)));
 }
 function openWizard(routeMode="push",fromRoute=false){
   if((!fromRoute&&(state.loading||state.error))||state.mutation)return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
@@ -1895,6 +1928,7 @@ function render() {
   const previousScroll=previous?.dataset.viewKey===detailKey?previous.scrollTop:0;
   renderHeader();
   workspace.setAttribute("aria-busy",String(state.loading||state.mutation));
+  workspace.querySelector(".reading-panel")?.disposeRefresh?.();
   workspace.replaceChildren(state.page==="wizard"&&state.wizard?wizardView():element("div",{className:"layout"},meterNavigation(),state.page==="integration"?integrationView():detailView()));
   const detail=currentScroller();if(detail){detail.dataset.viewKey=detailKey;detail.scrollTop=previousScroll;}
   const dialog=meterActionDialog();if(dialog){workspace.append(dialog);dialog.showModal();}

@@ -92,7 +92,7 @@ export const reasonText=(reason,language='en')=>(Object.hasOwn(reasons,reason)?r
 const statusLabels={accepted:['Bestätigt','Accepted'],rejected:['Abgelehnt','Rejected'],provisional:['Weitere Bestätigung nötig','Provisional'],failed:['Fehlgeschlagen','Failed']};
 const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 function control(label,action){const b=node('button',label);b.type='button';b.addEventListener('click',action);return b;}
-export function readingPanel({meterId,language='en',history=false,request,resourceUrl,isCurrent=()=>true,onHistory,onAcquisitionStatus,paused=false}){
+export function readingPanel({meterId,language='en',history=false,request,resourceUrl,isCurrent=()=>true,onHistory,onAcquisitionStatus,paused=false,onRefreshState,registerRefresh}){
   const t=(de,en)=>language==='de'?de:en;
   const panel=node('div',undefined,'content reading-panel');
   const heading=node('div',undefined,'history-heading');
@@ -102,16 +102,19 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const status=node('p','', 'muted small reading-load-status');status.setAttribute('role','status');
   if(history)panel.append(heading);panel.append(status,content);
   const path='/api/v1/meters/'+encodeURIComponent(meterId);
-  const current=()=>panel.isConnected&&isCurrent();
+  const current=()=>!disposed&&panel.isConnected&&isCurrent();
   const volume=value=>volumeText(value,language),time=value=>timestampText(value,language);
   const locale=language==='de'?'de-AT':'en-GB';
   let pending=false,timer=null,manualPending=false,manualButton=null,lastSnapshot=null,historyFilter='all';
+  let disposed=false,lastSuccessMs=null,refreshFailed=false,lastHistory=null,historyList=null,historySelect=null,viewController=null;
+  const historyRows=new Map(),historyGroups=new Map();
   // Only a live scheduled state can accept an ordinary request-now. A
   // legacy backend that does not advertise scheduling may fall back to the
   // selected meter configuration, but malformed/unavailable status cannot.
-  const manualAvailable=()=>lastSnapshot?.schedule_source==='legacy'?paused===false:lastSnapshot?.schedule_source==='live'&&lastSnapshot.schedule.state==='scheduled';
+  const manualAvailable=()=>!refreshFailed&&(lastSnapshot?.schedule_source==='legacy'?paused===false:lastSnapshot?.schedule_source==='live'&&lastSnapshot.schedule.state==='scheduled');
   const manualTitle=()=>{
     if(manualAvailable())return '';
+    if(refreshFailed)return t('Daten nicht aktuell. Bitte aktualisieren.','Data is stale. Please refresh.');
     if(lastSnapshot?.schedule_source==='legacy'&&paused===true)return t('Geplante Messungen sind deaktiviert.','Scheduled measurements are paused.');
     const reasons={paused:t('Geplante Messungen sind deaktiviert.','Scheduled measurements are paused.'),running:t('Ein Messversuch läuft bereits.','A measurement attempt is already running.'),due:t('Ein geplanter Messversuch ist bereits fällig.','A scheduled measurement attempt is already due.'),retry_wait:t('Eine Wiederholung ist bereits geplant.','A retry is already scheduled.'),corroboration_wait:t('Ein weiterer Messversuch ist bereits geplant.','A corroborating measurement attempt is already scheduled.')};
     return lastSnapshot?.schedule_source==='live'&&Object.hasOwn(reasons,lastSnapshot.schedule.state)?reasons[lastSnapshot.schedule.state]:t('Betriebsstatus nicht verfügbar.','Acquisition status unavailable.');
@@ -126,10 +129,16 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const line=(label,value)=>node('p',`${label}: ${value}`,'small');
   function updateManualButton(){
     if(!manualButton)return;
-    const busy=manualPending||lastSnapshot?.schedule.state==='running';
+    const busy=manualPending||(!refreshFailed&&lastSnapshot?.schedule.state==='running');
     manualButton.disabled=!manualAvailable()||manualPending||pending;
     manualButton.setAttribute('aria-busy',String(busy));
     manualButton.title=manualTitle();
+  }
+  function reportRefresh(){
+    if(!current())return;
+    if(refresh)refresh.disabled=pending||manualPending;
+    updateManualButton();
+    if(onRefreshState)onRefreshState({lastSuccessMs,pending,failed:refreshFailed,blocked:manualPending});
   }
   function updateSchedule(schedule){
     const labels={paused:t('Pausiert','Paused'),unavailable:t('Nicht verfügbar','Unavailable'),running:t('Läuft','Running'),due:t('Fällig','Due'),scheduled:t('Geplant','Scheduled'),retry_wait:t('Warte auf Wiederholung','Waiting to retry'),corroboration_wait:t('Warte auf weiteren Messversuch','Waiting for corroboration')};
@@ -176,11 +185,11 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     img.src=resourceUrl(path+'/attempts/'+encodeURIComponent(attempt.observation_id)+'/diagnostic/'+kind);
     return figure;
   }
-  function details(attempt){
+  function details(attempt,revealed=false){
     const area=node('div',undefined,'attempt-images');
-    const open=control(t('Diagnosebilder anzeigen','Show diagnostic images'),()=>{
-      if(!current())return;open.remove();area.append(imageFigure(attempt,'original'),imageFigure(attempt,'overlay'));
-    });area.append(open);return area;
+    const show=()=>{area.dataset.imagesOpen='true';area.replaceChildren(imageFigure(attempt,'original'),imageFigure(attempt,'overlay'));};
+    if(revealed)show();else area.append(control(t('Diagnosebilder anzeigen','Show diagnostic images'),()=>{if(current())show();}));
+    return area;
   }
   function photoBlock(a,previous,acceptedId){
     const block=section(previous?t('Vorheriges gespeichertes Bild','Previous retained image'):t('Letztes Bild','Latest image'),'photo-block');
@@ -221,7 +230,10 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     if(r){last.append(node('p',t('Fortlaufende Gesamtsumme','Continuous cumulative total'),'readout-label'));readoutActions.append(node('p',volume(r.total_m3),'readout'));}
     else readoutActions.append(node('p',t('Noch keine bestätigte Messung','No confirmed reading yet'),'readout empty'));
     manualButton=control(t('Jetzt Messwert aktualisieren','Update reading now'),()=>requestNow());manualButton.className='primary reading-update';
-    const spinner=node('span',undefined,'reading-spinner');spinner.setAttribute('aria-hidden','true');manualButton.prepend(spinner);
+    const iconSlot=node('span',undefined,'reading-action-icon');iconSlot.setAttribute('aria-hidden','true');
+    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('class','reading-reload-icon');svg.setAttribute('fill','none');svg.setAttribute('stroke','currentColor');svg.setAttribute('stroke-width','2');svg.setAttribute('stroke-linecap','round');svg.setAttribute('stroke-linejoin','round');
+    const reload=document.createElementNS('http://www.w3.org/2000/svg','path');reload.setAttribute('d','M20 11a8 8 0 1 0-2 6M20 4v7h-7');svg.append(reload);
+    iconSlot.append(svg,node('span',undefined,'reading-spinner'));manualButton.prepend(iconSlot);
     const action=node('div',undefined,'reading-now');action.append(manualButton);
     updateManualButton();
     readoutActions.append(action);last.append(readoutActions,manualStatus);
@@ -253,56 +265,86 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     grid.append(summary,photoBlock(diagnostic,!!(diagnostic&&diagnostic.observation_id!==a?.observation_id),r?.observation_id));
     content.replaceChildren(grid);
   }
-  function histories(v){
-    const list=node('div',undefined,'history-list');
-    const filter=node('select');filter.setAttribute('aria-label',t('Verlauf filtern','Filter history'));
-    for(const [key,label] of [['all',t('Alle Einträge','All entries')],['confirmed',t('Bestätigte Messungen','Confirmed readings')],['diagnostic',t('Diagnosen','Diagnostics')],['error',t('Fehler','Failures')]]){
-      const option=node('option',label);option.value=key;filter.append(option);
+  function historyRow(r,a,date,previous){
+    const row=node('details',undefined,'history-row');row.dataset.observationId=(r??a).observation_id;
+    row.open=previous?.open===true;
+    const clock=new Intl.DateTimeFormat(locale,{timeStyle:'short'});
+    const header=node('summary');header.append(node('time',clock.format(new Date(date)),'history-time muted'));
+    const acceptedStatus=r?{status:'accepted',reason:'coherent_complete_burst',optical_hint_m3:null}:a;
+    const eventBadge=!r&&a.status==='accepted'?node('span',t('Bestätigter Versuch (Messwert nicht verfügbar)','Accepted attempt (reading unavailable)'),'history-status is-neutral'):badge(acceptedStatus);
+    // Only a matching attempt supplies its reason. Never manufacture an
+    // acceptance reason for a historical reading whose attempt was pruned.
+    const reason=a&&(!r||a.status==='accepted')?reasonText(a.reason,language):'';
+    header.append(eventBadge,node('span',reason,'history-reason muted'));
+    const modelScore=r&&a?.status==='accepted'&&a.model_score_ppm!==null&&r.operational_policy_id===V2_OPERATIONAL_POLICY;
+    const modelScoreExplanation=t('Niedrigster Rohscore der Ziffernerkennung; keine kalibrierte Wahrscheinlichkeit oder Sicherheitsgarantie.','Lowest raw digit-model score; not a calibrated probability or safety guarantee.');
+    if(modelScore){
+      const score=new Intl.NumberFormat(locale,{maximumFractionDigits:2}).format(a.model_score_ppm/10000)+' / 100';
+      const label=node('span',t('Modellscore','Model score')+' '+score,'history-model-score muted');
+      label.title=modelScoreExplanation;label.setAttribute('aria-label',label.textContent+'. '+modelScoreExplanation);header.append(label);
     }
-    filter.value=historyFilter;filter.addEventListener('change',()=>{historyFilter=filter.value;histories(v);content.querySelector('select')?.focus();});
+    header.append(node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
+    const chevron=node('span',undefined,'history-chevron');chevron.setAttribute('aria-hidden','true');header.append(chevron);
+    row.append(header);
+    if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if(r.operational_policy_id===V2_OPERATIONAL_POLICY)detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));row.append(detail);}
+    if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a,previous?.querySelector('.attempt-images')?.dataset.imagesOpen==='true'));}
+    return row;
+  }
+  function histories(v,force=false){
+    if(!force&&lastHistory&&JSON.stringify(v)===JSON.stringify(lastHistory))return;
+    lastHistory=v;
+    if(!historyList){
+      historyList=node('div',undefined,'history-list');historySelect=node('select');historySelect.setAttribute('aria-label',t('Verlauf filtern','Filter history'));
+      for(const [key,label] of [['all',t('Alle Einträge','All entries')],['confirmed',t('Bestätigte Messungen','Confirmed readings')],['diagnostic',t('Diagnosen','Diagnostics')],['error',t('Fehler','Failures')]]){
+        const option=node('option',label);option.value=key;historySelect.append(option);
+      }
+      historySelect.value=historyFilter;historySelect.addEventListener('change',()=>{historyFilter=historySelect.value;histories(lastHistory,true);historySelect.focus();});
+      content.replaceChildren(historySelect,historyList);
+    }
     // Join only by observation identity; an accepted attempt without a retained
-    // accepted event does not supply an authoritative cumulative reading.
+    // event does not supply an authoritative cumulative reading. Unchanged
+    // rows keep their DOM, disclosures, focus and already loaded images.
     const attempts=new Map(v.attempts.map(a=>[a.observation_id,a]));
     const rows=v.readings.map(r=>({r,a:attempts.get(r.observation_id),date:r.observed_at_ms}));
     const acceptedIds=new Set(v.readings.map(r=>r.observation_id));
     for(const a of v.attempts)if(!acceptedIds.has(a.observation_id))rows.push({a,date:a.completed_at_ms});
     rows.sort((a,b)=>b.date-a.date);
-    if(!v.readings.length)list.append(node('p',t('Keine Messungen vorhanden.','No readings available.'),'muted small'));
-    if(!rows.length)list.append(node('p',t('Keine Versuche vorhanden.','No attempts available.'),'muted small'));
+    const scroller=panel.closest('#meter-panel')??document.scrollingElement;
+    const scrollTop=scroller?.scrollTop??0,viewportTop=scroller?.getBoundingClientRect().top??0;
+    const anchor=scrollTop>0?[...historyList.querySelectorAll('.history-row')].find(row=>row.getBoundingClientRect().bottom>viewportTop):null;
+    const anchorId=anchor?.dataset.observationId,anchorTop=anchor?.getBoundingClientRect().top;
+    const focused=historyList.contains(document.activeElement)?document.activeElement:null;
+    const desired=[],liveIds=new Set(),liveGroups=new Set();
+    if(!v.readings.length)desired.push(node('p',t('Keine Messungen vorhanden.','No readings available.'),'muted small'));
+    if(!rows.length)desired.push(node('p',t('Keine Versuche vorhanden.','No attempts available.'),'muted small'));
     let lastDate=null,shown=0;
-    const day=new Intl.DateTimeFormat(locale,{dateStyle:'long'}),clock=new Intl.DateTimeFormat(locale,{timeStyle:'short'});
+    const day=new Intl.DateTimeFormat(locale,{dateStyle:'long'});
     for(const {r,a,date} of rows){
+      const id=(r??a).observation_id;liveIds.add(id);
       const kind=r?'confirmed':a.status==='accepted'?'diagnostic':statusKind(a);
-      if(historyFilter!=='all'&&historyFilter!==kind)continue;shown++;
-      const group=day.format(new Date(date));if(group!==lastDate){list.append(node('h3',group,'history-date'));lastDate=group;}
-      const row=node('details',undefined,'history-row');
-      const header=node('summary');header.append(node('time',clock.format(new Date(date)),'history-time muted'));
-      const acceptedStatus=r?{status:'accepted',reason:'coherent_complete_burst',optical_hint_m3:null}:a;
-      const eventBadge=!r&&a.status==='accepted'?node('span',t('Bestätigter Versuch (Messwert nicht verfügbar)','Accepted attempt (reading unavailable)'),'history-status is-neutral'):badge(acceptedStatus);
-      // Only a matching attempt supplies its reason. Never manufacture an
-      // acceptance reason for a historical reading whose attempt was pruned.
-      const reason=a&&(!r||a.status==='accepted')?reasonText(a.reason,language):'';
-      header.append(eventBadge,node('span',reason,'history-reason muted'));
-      const modelScore=r&&a?.status==='accepted'&&a.model_score_ppm!==null&&r.operational_policy_id===V2_OPERATIONAL_POLICY;
-      const modelScoreExplanation=t('Niedrigster Rohscore der Ziffernerkennung; keine kalibrierte Wahrscheinlichkeit oder Sicherheitsgarantie.','Lowest raw digit-model score; not a calibrated probability or safety guarantee.');
-      if(modelScore){
-        const score=new Intl.NumberFormat(locale,{maximumFractionDigits:2}).format(a.model_score_ppm/10000)+' / 100';
-        const label=node('span',t('Modellscore','Model score')+' '+score,'history-model-score muted');
-        label.title=modelScoreExplanation;label.setAttribute('aria-label',label.textContent+'. '+modelScoreExplanation);header.append(label);
-      }
-      header.append(node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
-      const chevron=node('span',undefined,'history-chevron');chevron.setAttribute('aria-hidden','true');header.append(chevron);
-      row.append(header);
-      if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if(r.operational_policy_id===V2_OPERATIONAL_POLICY)detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));row.append(detail);}
-      if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a));}
-      list.append(row);
+      const signature=JSON.stringify({r,a,date});let entry=historyRows.get(id);
+      // Do not fetch diagnostic images for rows filtered out and never opened.
+      if(historyFilter!=='all'&&historyFilter!==kind)continue;
+      if(entry&&entry.signature!==signature){const old=entry.row;entry={signature,row:historyRow(r,a,date,old)};historyRows.set(id,entry);}
+      if(!entry){entry={signature,row:historyRow(r,a,date)};historyRows.set(id,entry);}
+      shown++;
+      const group=day.format(new Date(date));liveGroups.add(group);
+      if(group!==lastDate){if(!historyGroups.has(group))historyGroups.set(group,node('h3',group,'history-date'));desired.push(historyGroups.get(group));lastDate=group;}
+      desired.push(entry.row);
     }
-    if(rows.length&&!shown)list.append(node('p',t('Keine passenden Einträge.','No matching entries.'),'muted small'));
-    content.replaceChildren(filter,list);
+    if(rows.length&&!shown)desired.push(node('p',t('Keine passenden Einträge.','No matching entries.'),'muted small'));
+    for(const id of historyRows.keys())if(!liveIds.has(id))historyRows.delete(id);
+    for(const group of historyGroups.keys())if(!liveGroups.has(group))historyGroups.delete(group);
+    // Reconcile in place. Insert a new record before old ones without
+    // detaching the same rows (and without re-requesting their images).
+    for(const [i,child] of desired.entries())if(historyList.children[i]!==child)historyList.insertBefore(child,historyList.children[i]??null);
+    while(historyList.children.length>desired.length)historyList.lastElementChild.remove();
+    if(focused?.isConnected&&document.activeElement!==focused)focused.focus({preventScroll:true});
+    if(scroller&&scrollTop>0){const retained=historyRows.get(anchorId)?.row;if(retained?.isConnected)scroller.scrollTop+=retained.getBoundingClientRect().top-anchorTop;else scroller.scrollTop=scrollTop;}
   }
   async function requestNow(){
     if(!current()||!manualAvailable()||manualPending||pending||!lastSnapshot)return;
-    manualPending=true;clearTimeout(timer);updateManualButton();
+    manualPending=true;clearTimeout(timer);reportRefresh();
     manualStatus.textContent=t('Messversuch wird angefordert.','Requesting a measurement attempt.');
     let scheduled=false;
     try{
@@ -325,9 +367,8 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       // configuration change or restart), so never claim completion here.
       const deadline=Date.now()+60000;
       while(current()&&Date.now()<deadline){
-        const v=readingSnapshot(await request(path+'/reading'),meterId);
-        if(!current())return;
-        displaySnapshot(v);
+        const v=await fetchView();
+        if(!current()||!v)return;
         if(v.latest_attempt&&v.latest_attempt.observation_id.toLowerCase()!==anchor){
           manualStatus.textContent=t('Angefordert. Ein neu gespeicherter Versuch ist sichtbar; die Zuordnung zur Anforderung ist nicht bestätigt.','Requested. A newer stored attempt is displayed; it is not confirmed as the requested attempt.');return;
         }
@@ -338,21 +379,42 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       manualStatus.textContent=scheduled?t('Angefordert; Messstatus konnte nicht geladen werden. Er wird automatisch erneut abgerufen.','Requested; reading status could not be loaded. An automatic status retry follows.'):
         error?.status===409?t('Anforderung nicht verfügbar. Prüfe die Konfiguration, den laufenden Versuch oder die Zeitplanung.','Request unavailable. Check configuration, an ongoing attempt, or scheduling.'):
         t('Anforderung nicht bestätigt. Messstatus prüfen, bevor du es erneut versuchst.','Request not confirmed. Check the reading status before retrying.');
-    }}finally{manualPending=false;if(current()){updateManualButton();scheduleRefresh();}}
+    }}finally{manualPending=false;if(current()){reportRefresh();scheduleRefresh();}}
   }
-  function scheduleRefresh(){clearTimeout(timer);if(!history)timer=setTimeout(()=>{if(current()&&!document.hidden)load();else if(current())scheduleRefresh();},30000);}
+  function scheduleRefresh(){
+    clearTimeout(timer);timer=null;
+    if(current()&&!pending&&!manualPending)timer=setTimeout(()=>{timer=null;if(current()&&!document.hidden)load();else if(current())scheduleRefresh();},30000);
+  }
+  async function fetchView(){
+    const controller=new AbortController();viewController=controller;pending=true;reportRefresh();
+    if(lastSuccessMs===null)status.textContent=t('Wird geladen.','Loading.');
+    try{
+      const value=await request(path+(history?'/history?limit=100':'/reading'),'GET',undefined,controller.signal);
+      if(!current())return null;
+      const parsed=history?historySnapshot(value,meterId):readingSnapshot(value,meterId);
+      if(history)histories(parsed);else displaySnapshot(parsed);
+      // Browser-local time of successful validated view data, never a camera
+      // timestamp nor the time a request was started.
+      lastSuccessMs=Date.now();refreshFailed=false;status.textContent='';return parsed;
+    }catch(error){
+      if(current()){
+        refreshFailed=true;
+        status.textContent=lastSuccessMs===null?t('Messdaten konnten nicht geladen werden. Der Status wird automatisch erneut abgerufen.','Reading data could not be loaded. An automatic status retry follows.'):
+          t('Aktualisierung fehlgeschlagen. Die zuletzt geladenen Daten werden angezeigt.','Refresh failed. Showing previously fetched data.');
+      }
+      throw error;
+    }finally{if(viewController===controller)viewController=null;pending=false;reportRefresh();}
+  }
   async function load(){
     if(!current()||pending||manualPending)return;
-    pending=true;clearTimeout(timer);updateManualButton();if(refresh)refresh.disabled=true;if(history||!lastSnapshot)status.textContent=t('Wird geladen.','Loading.');
-    try{
-      const value=await request(path+(history?'/history?limit=100':'/reading'));
-      if(!current())return;
-      if(history)histories(historySnapshot(value,meterId));else displaySnapshot(readingSnapshot(value,meterId));
-      status.textContent='';
-    }catch{if(current()){lastSnapshot=null;content.replaceChildren();status.textContent=history?t('Messdaten konnten nicht geladen werden. Bitte aktualisieren.','Reading data could not be loaded. Please refresh.'):t('Messdaten konnten nicht geladen werden. Der Status wird automatisch erneut abgerufen.','Reading data could not be loaded. An automatic status retry follows.');}}
-    finally{pending=false;if(current()){updateManualButton();if(refresh)refresh.disabled=false;scheduleRefresh();}}
+    clearTimeout(timer);timer=null;
+    try{await fetchView();}catch{/* stale status already displayed; retry on timer */}
+    finally{scheduleRefresh();}
   }
-  queueMicrotask(load);return panel;
+  panel.disposeRefresh=()=>{disposed=true;clearTimeout(timer);timer=null;viewController?.abort();};
+  if(registerRefresh)registerRefresh(load);
+  queueMicrotask(()=>{if(current()&&!document.hidden)load();else{reportRefresh();scheduleRefresh();}});return panel;
+
 }
 
 // A fresh manual baseline and an explicit continuity review are separate from accepted readings.
