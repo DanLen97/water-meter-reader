@@ -1,0 +1,189 @@
+const {test}=require('node:test');
+const assert=require('node:assert/strict');
+const http=require('node:http');
+const fs=require('node:fs/promises');
+const path=require('node:path');
+const {createHash}=require('node:crypto');
+const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
+const {sheet:jpeg}=require('../attempt-evidence-fixture.cjs');
+const web=path.resolve(__dirname,'../../web');
+const meter='11111111-1111-4111-8111-111111111111',other='22222222-2222-4222-8222-222222222222';
+const ids=['aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa','bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb','cccccccc-cccc-4ccc-8ccc-cccccccccccc','dddddddd-dddd-4ddd-8ddd-dddddddddddd'];
+const digest=createHash('sha256').update(jpeg).digest('hex');
+const example=(i,add={})=>({id:ids[i],status:'pending',revision:0,attempt_status:'rejected',attempt_reason:'unresolved_region',attempt_completed_at_ms:1798636800000-i*1000,sha256:digest,width:640,height:96,suggested_raw_m3:null,label_m3:null,resolution_m3:'0.001',...add});
+const records=[{id:meter,name:'Main meter',mode:'demo',baseline_m3:null,source_id:null,acquisition_enabled:false},{id:other,name:'Garden meter',mode:'demo',baseline_m3:null,source_id:null,acquisition_enabled:true}];
+function exifRotated(bytes){
+  // Synthetic EXIF APP1, little-endian TIFF orientation 6 (90° clockwise).
+  const exif=Buffer.from('45786966000049492a0008000000010012010300010000000600000000000000','hex');
+  const app1=Buffer.alloc(4);app1[0]=255;app1[1]=225;app1.writeUInt16BE(exif.length+2,2);
+  return Buffer.concat([bytes.subarray(0,2),app1,exif,bytes.subarray(2)]);
+}
+const initialRows=()=>[example(0,{suggested_raw_m3:'12.3'}),example(1),example(2,{status:'confirmed',label_m3:'10.123'}),example(3,{status:'uncertain'})];
+function zipFile(content){
+  const name=Buffer.from('manifest.json'),data=Buffer.from(content);
+  let crc=0xffffffff;for(const byte of data){crc^=byte;for(let i=0;i<8;i++)crc=(crc>>>1)^((crc&1)?0xedb88320:0);}crc=(crc^0xffffffff)>>>0;
+  const local=Buffer.alloc(30);local.writeUInt32LE(0x04034b50,0);local.writeUInt16LE(20,4);local.writeUInt32LE(crc,14);local.writeUInt32LE(data.length,18);local.writeUInt32LE(data.length,22);local.writeUInt16LE(name.length,26);
+  const central=Buffer.alloc(46);central.writeUInt32LE(0x02014b50,0);central.writeUInt16LE(20,4);central.writeUInt16LE(20,6);central.writeUInt32LE(crc,16);central.writeUInt32LE(data.length,20);central.writeUInt32LE(data.length,24);central.writeUInt16LE(name.length,28);
+  const end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);end.writeUInt32LE(central.length+name.length,12);end.writeUInt32LE(local.length+name.length+data.length,16);
+  return Buffer.concat([local,name,data,central,name,end]);
+}
+async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false},run){
+  const prefix=ingress?'/api/hassio_ingress/synthetic-learning':'';
+  const original=exif?exifRotated(jpeg):jpeg,originalDigest=createHash('sha256').update(original).digest('hex');
+  const widthMeta=exif||swappedMetadata?96:640,heightMeta=exif||swappedMetadata?640:96;
+  const states=new Map([[meter,{revision:0,enabled:false,examples:seeded?initialRows().map(e=>({...e,sha256:originalDigest,width:widthMeta,height:heightMeta})):[]}],[other,{revision:0,enabled:false,examples:[]}]]);
+  const requests=[],mutations=[],errors=[],escaped=[],external=[];
+  let badImage=wrongImage,invalidList=false,zipExports=0;
+  const snapshot=(id,include)=>{const s=states.get(id);const total=[...states.values()].reduce((sum,x)=>sum+x.examples.length*jpeg.length,0);return {meter_id:id,enabled:s.enabled,revision:s.revision,pending_count:s.examples.filter(e=>e.status==='pending').length,usage:{meter_count:s.examples.length,max_meter_count:200,total_image_bytes:total,max_total_image_bytes:67108864,full},...(include?{examples:s.examples}: {})};};
+  const server=http.createServer(async(req,res)=>{
+    const reply=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(data));};
+    const url=new URL(req.url,'http://127.0.0.1');
+    if(!url.pathname.startsWith(prefix+'/')){escaped.push(url.pathname);return reply(404,{});}
+    const route=url.pathname.slice(prefix.length);requests.push({method:req.method,route});
+    res.setHeader('Content-Security-Policy',"default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    if(route==='/api/v1/meters')return reply(200,{meters:records});
+    const match=/^\/api\/v1\/meters\/([^/]+)(.*)$/.exec(route);
+    if(match){const [,id,tail]=match,s=states.get(id);if(!s)return reply(404,{});
+      if(!tail&&req.method==='GET')return reply(200,records.find(m=>m.id===id));
+      if(tail==='/reading')return reply(200,{meter_id:id,last_accepted:null,latest_attempt:null,manual_baseline_m3:null,manual_baseline_confirmed:false,manual_event_id:null,resume_required:false});
+      if(tail==='/history')return reply(200,{meter_id:id,readings:[],attempts:[]});
+      if(tail==='/reading-series')return reply(200,{meter_id:id,points:[]});
+      if(req.method==='GET'){
+        if(tail==='/learning/status')return reply(200,snapshot(id,false));
+        if(tail==='/learning')return reply(200,invalidList?{...snapshot(id,true),meter_id:other}:snapshot(id,true));
+        if(tail==='/learning/export'){zipExports++;const bytes=zipFile(JSON.stringify({examples:s.examples.filter(e=>e.status==='confirmed').map(({id,revision})=>({id,revision}))}));res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="water-meter-learning.zip"'});return res.end(bytes);}
+        const image=/^\/learning\/examples\/([^/]+)\/image$/.exec(tail);
+        if(image&&s.examples.some(e=>e.id===image[1])){res.writeHead(200,{'Content-Type':'image/jpeg',ETag:'"'+(badImage?'f'.repeat(64):originalDigest)+'"','X-WMR-Image-Width':String(widthMeta),'X-WMR-Image-Height':String(heightMeta),'Content-Length':original.length});return res.end(original);}
+        return reply(404,{});
+      }
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));mutations.push({method:req.method,route,body,intent:req.headers['x-wmr-intent']});
+      if(req.headers['x-wmr-intent']!=='same-origin')return reply(403,{});
+      if(tail==='/learning'&&req.method==='PATCH'){if(body.expected_revision!==s.revision)return reply(409,{});s.enabled=body.enabled;s.revision++;return reply(200,snapshot(id,false));}
+      const item=/^\/learning\/examples\/([^/]+)(\/label)?$/.exec(tail);
+      if(item){const row=s.examples.find(e=>e.id===item[1]);if(!row||row.revision!==body.expected_revision)return reply(409,{});
+        if(req.method==='PATCH'&&item[2]){Object.assign(row,{status:body.status,label_m3:body.label_m3,revision:row.revision+1});return reply(200,row);}
+        if(req.method==='DELETE'&&body.confirm_delete===true){s.examples=s.examples.filter(e=>e.id!==row.id);res.writeHead(204);return res.end();}
+      }
+      if(tail==='/learning/delete-confirmed'&&req.method==='POST'&&body.confirm_delete===true){
+        if(!body.examples.every(entry=>s.examples.some(e=>e.id===entry.id&&e.revision===entry.expected_revision&&e.status==='confirmed')))return reply(409,{});
+        s.examples=s.examples.filter(e=>!body.examples.some(entry=>entry.id===e.id));return reply(200,snapshot(id,false));
+      }
+      return reply(404,{});
+    }
+    const asset=route==='/'?'index.html':route.slice(1);
+    if(['index.html','app.js','styles.css','calibration-geometry.mjs','recognition-diagnostic.mjs','reading-history.mjs','reading-chart.mjs','learning.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
+    reply(404,{});
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));let browser;
+  try{
+    browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_EXECUTABLE,headless:true});const page=await browser.newPage({viewport:{width,height:900},locale:language==='de'?'de-AT':'en-GB',acceptDownloads:true});page.setDefaultTimeout(7000);
+    page.on('pageerror',error=>errors.push(String(error)));const origin='http://127.0.0.1:'+server.address().port;
+    await page.route('**/*',route=>{const target=route.request().url();if(target.startsWith(origin+'/')||target.startsWith('data:')||target.startsWith('blob:'+origin+'/'))return route.continue();
+      if(!(process.platform==='win32'&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==='1'&&new URL(target).hostname==='me.kis.v2.scr.kaspersky-labs.com'))external.push(target);return route.abort();});
+    if(clock)await page.clock.install({time:new Date('2040-01-02T03:04:05Z')});
+    await page.goto(origin+prefix+'/'+deep);
+    await run({page,states,requests,mutations,exports:()=>zipExports,setInvalidList:v=>{invalidList=v;},setBadImage:v=>{badImage=v;}});
+    assert.deepEqual(errors,[]);assert.deepEqual(escaped,[]);assert.deepEqual(external,[]);
+    assert(mutations.every(m=>m.intent==='same-origin'));assert((await page.evaluate(()=>document.documentElement.scrollWidth))<=width+1,'horizontal overflow');
+  }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}
+}
+const badge=page=>page.locator('#tab-learning .learning-badge');
+test('off by default, global Settings toggles only the selected meter and learning tab deep links',async()=>{
+  for(const [language,width,ingress] of [['en',1200,false],['de',320,true]])await withPage({language,width,ingress,deep:'#/settings/learning'},async({page,states,mutations})=>{
+    const de=language==='de',check=page.getByRole('checkbox',{name:(de?'Lernphase aktiv: ':'Learning phase enabled: ')+'Main meter',exact:true});
+    await check.waitFor();await page.waitForFunction(()=>!document.querySelector('.learning-toggle input').disabled);
+    assert.equal(await check.isChecked(),false);await check.check();await page.getByText(de?'Gespeichert.':'Saved.',{exact:true}).waitFor();
+    assert.equal(states.get(meter).enabled,true);assert.equal(states.get(other).enabled,false);assert.equal(mutations.length,1);assert.deepEqual(mutations[0].body,{expected_revision:0,enabled:true});
+    await page.locator('.learning-setting-row').first().getByRole('button',{name:de?'Lernbilder ansehen':'View learning images'}).click();
+    await page.getByText(de?'Noch keine Lernbilder gespeichert. Neue Bilder erscheinen nach einem Messversuch.':'No learning images yet. New images appear after measurement attempts.',{exact:true}).waitFor();
+    assert(page.url().endsWith('#/meter/'+meter+'/learning'));assert.equal(await badge(page).textContent(),'0');
+    await page.reload();await page.locator('#tab-learning[aria-selected="true"]').waitFor();await badge(page).getAttribute('data-known');
+    assert.equal(mutations.length,1);
+  });
+});
+test('label actual original image, correct previous label, uncertainty, filters, ZIP without auto-delete and explicit delete',async()=>{
+  await withPage({seeded:true,deep:'#/meter/'+meter+'/learning'},async({page,states,requests,mutations,exports})=>{
+    await page.getByText('Learning phase disabled. Saved images remain available.',{exact:false}).waitFor();assert.equal(await badge(page).textContent(),'2');
+    assert.equal(requests.filter(x=>x.route.endsWith('/image')).length,0);
+    await page.locator('.learning-example-row').first().click();await page.locator('.learning-image img').waitFor();
+    assert(await page.getByText('Optical suggestion (unconfirmed): 12.3 m³',{exact:true}).isVisible());
+    await page.getByRole('button',{name:'Zoom in'}).click();assert.equal(await page.locator('.learning-image.zoomed').count(),1);await page.getByRole('button',{name:'Fit image'}).click();
+    const input=page.getByLabel('Observed raw display (m³)');assert.equal(await input.inputValue(),'12.3');
+    await input.fill('12.3456');await page.getByRole('button',{name:'Confirm value'}).click();assert(await page.getByText('Enter an exact nonnegative raw display matching the resolution.',{exact:true}).isVisible());assert.equal(mutations.length,0);
+    await input.fill('12,345');await page.getByRole('button',{name:'Confirm value'}).click();await page.waitForFunction(()=>document.querySelector('.learning-badge').textContent==='1');
+    assert.equal(states.get(meter).examples[0].label_m3,'12.345');assert.deepEqual(mutations[0].body,{expected_revision:0,status:'confirmed',label_m3:'12.345'});
+    await page.locator('.learning-example-row').first().click();assert.equal(await page.getByText('Optical suggestion (unconfirmed):',{exact:false}).count(),0);
+    assert.equal(await input.inputValue(),'');await page.getByRole('button',{name:'Mark uncertain'}).click();await page.waitForFunction(()=>document.querySelector('.learning-badge').textContent==='0');
+    assert.equal(states.get(meter).examples[1].status,'uncertain');assert.equal(states.get(meter).examples[1].label_m3,null);
+    await page.getByLabel('Filter learning images').selectOption('confirmed');
+    await page.locator('.learning-example-row').first().click();await page.getByRole('button',{name:'Save label'}).waitFor();
+    await input.fill('12.346');await page.getByRole('button',{name:'Save label'}).click();await page.waitForFunction(()=>document.querySelector('.learning-example-list').textContent.includes('12.346'));
+    assert.equal(states.get(meter).examples[0].label_m3,'12.346');
+    const before=mutations.length,count=states.get(meter).examples.length;
+    const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download confirmed ZIP'}).click();assert.equal((await download).suggestedFilename(),'water-meter-learning.zip');
+    await page.getByText('ZIP download started. All learning images remain stored.',{exact:true}).waitFor();assert.equal(exports(),1);assert.equal(mutations.length,before);assert.equal(states.get(meter).examples.length,count);
+    await page.getByLabel('Filter learning images').selectOption('uncertain');await page.locator('.learning-example-row').first().click();await page.getByRole('button',{name:'Delete image',exact:true}).click();
+    await page.getByRole('dialog').getByRole('button',{name:'Cancel'}).click();assert.equal(mutations.length,before);
+    await page.getByRole('button',{name:'Delete image',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'Delete permanently'}).click();
+    await page.waitForFunction(()=>document.querySelectorAll('.learning-example-row').length===1);assert.equal(states.get(meter).examples.length,count-1);
+  });
+});
+test('confirmed bulk deletion requires explicit count and exact revisions, conflict deletes nothing',async()=>{
+  await withPage({seeded:true,full:true,deep:'#/meter/'+meter+'/learning',language:'de',width:320,ingress:true},async({page,states,mutations})=>{
+    await page.getByText('Speichergrenze erreicht.',{exact:false}).waitFor();
+    const bulk=page.getByRole('button',{name:'Bestätigte Bilder löschen',exact:true});
+    await bulk.click();const dialog=page.getByRole('dialog');assert(await dialog.getByText('1 bestätigte Bilder werden endgültig gelöscht.',{exact:false}).isVisible());
+    await dialog.getByRole('button',{name:'Abbrechen'}).click();assert.equal(mutations.length,0);
+    await bulk.click();states.get(meter).examples.find(e=>e.id===ids[2]).revision++;
+    await dialog.getByRole('button',{name:'Endgültig löschen'}).click();await page.getByText('Daten wurden geändert.',{exact:false}).waitFor();
+    assert.equal(states.get(meter).examples.length,4);assert.deepEqual(mutations[0].body,{confirm_delete:true,examples:[{id:ids[2],expected_revision:0}]});
+    await bulk.click();await dialog.getByRole('button',{name:'Endgültig löschen'}).click();
+    await page.waitForFunction(()=>document.querySelector('.learning-storage-actions button').disabled);
+    assert.deepEqual(mutations[1].body,{confirm_delete:true,examples:[{id:ids[2],expected_revision:1}]});assert.equal(states.get(meter).examples.length,3);assert(states.get(meter).examples.every(e=>e.status!=='confirmed'));
+  });
+});
+test('polling preserves an in-progress label and blocks a changed revision; wrong meter metadata fails closed',async()=>{
+  await withPage({seeded:true,clock:true,deep:'#/meter/'+meter+'/learning'},async({page,states,mutations,setInvalidList})=>{
+    await page.locator('.learning-example-row').first().click();await page.locator('.learning-image img').waitFor();
+    const input=page.getByLabel('Observed raw display (m³)');await input.fill('99.123');
+    states.get(meter).examples.push({...example(0),id:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'});
+    await page.clock.runFor(10000);await page.waitForFunction(()=>document.querySelector('.learning-badge').textContent==='3');
+    assert.equal(await input.inputValue(),'99.123');
+    states.get(meter).examples[0].revision++;
+    await page.clock.runFor(10000);await page.getByText('The label changed. Reopen this image to review the stored state.',{exact:true}).waitFor();
+    assert(await page.getByRole('button',{name:'Confirm value'}).isDisabled());assert.equal(await input.inputValue(),'99.123');assert.equal(mutations.length,0);
+    await page.locator('.learning-example-row').first().click();await page.locator('.learning-image img').waitFor();
+    assert.equal(await input.inputValue(),'12.3');
+    setInvalidList(true);await page.getByRole('button',{name:'Refresh',exact:true}).click();
+    await page.getByText('Learning images could not be refreshed. Stored state not confirmed.',{exact:true}).waitFor();
+    assert.equal(await badge(page).textContent(),'—');assert(await page.getByRole('button',{name:'Confirm value'}).isDisabled());assert.equal(mutations.length,0);
+  });
+});
+
+test('pending badge updates on acquisition and meter switch, cancels old polling, invalid image cannot confirm',async()=>{
+  await withPage({seeded:true,wrongImage:true,clock:true,deep:'#/meter/'+meter+'/overview'},async({page,states,requests,mutations})=>{
+    await page.waitForFunction(()=>document.querySelector('.learning-badge')?.textContent==='2');
+    states.get(meter).examples.push({...example(0),id:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'});
+    await page.clock.runFor(10000);await page.waitForFunction(()=>document.querySelector('.learning-badge')?.textContent==='3');
+    await page.locator('.desktop-nav .meter-nav').nth(1).click();await page.waitForFunction(()=>document.querySelector('.learning-badge')?.textContent==='0');
+    const old=requests.filter(r=>r.route===('/api/v1/meters/'+meter+'/learning/status')).length;
+    await page.clock.runFor(20000);assert.equal(requests.filter(r=>r.route===('/api/v1/meters/'+meter+'/learning/status')).length,old);
+    await page.locator('.desktop-nav .meter-nav').first().click();await page.locator('#tab-learning').click();await page.locator('.learning-example-row').first().click();
+    await page.getByText('Original image unavailable.',{exact:true}).waitFor();assert(await page.getByRole('button',{name:'Confirm value'}).isDisabled());assert.equal(mutations.length,0);
+  });
+});
+
+test('EXIF-rotated rectangular JPEG matches authenticated upright dimensions; false swapped metadata cannot enable labeling',async()=>{
+  for(const rotated of [true,false])await withPage({seeded:true,exif:rotated,swappedMetadata:!rotated,deep:'#/meter/'+meter+'/learning'},async({page,mutations})=>{
+    await page.locator('.learning-example-row').first().click();
+    const confirm=page.getByRole('button',{name:'Confirm value'});
+    if(rotated){
+      await page.waitForFunction(()=>!document.querySelector('.learning-label-actions .primary').disabled);
+      assert.deepEqual(await page.locator('.learning-image img').evaluate(img=>[img.naturalWidth,img.naturalHeight]),[96,640]);
+      assert.equal(await confirm.isDisabled(),false);
+    }else{
+      await page.getByText('Original image unavailable.',{exact:true}).waitFor();assert(await confirm.isDisabled());assert.equal(await page.locator('.learning-image img').count(),0);
+    }
+    assert.equal(mutations.length,0);
+  });
+});

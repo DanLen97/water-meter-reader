@@ -186,6 +186,7 @@ async function fixture(options={}) {
       const previous=meterRecords.get(id);if(!previous)return reply(404,{detail:"not found"});
       const updated={...previous,...body};meterRecords.set(id,updated);if(uncertainPatch){uncertainPatch=false;return reply(503,{detail:"simulated uncertain result"});}return reply(200,updated);
     }
+    if(req.method==="GET"&&/^\/api\/v1\/meters\/[^/]+\/learning\/status$/.test(url.pathname)){const id=url.pathname.split("/")[4];return meterRecords.has(id)?reply(200,{meter_id:id,enabled:false,revision:0,pending_count:0,usage:{meter_count:0,max_meter_count:200,total_image_bytes:0,max_total_image_bytes:67108864,full:false}}):reply(404,{error:"not_found"});}
     if (url.pathname.startsWith("/api/v1/meters/") && req.method === "GET") {
       const id=decodeURIComponent(url.pathname.slice("/api/v1/meters/".length));
       if(options.detailDelay?.id===id)await new Promise(resolve=>setTimeout(resolve,options.detailDelay.ms));
@@ -193,7 +194,7 @@ async function fixture(options={}) {
       if(mismatchDetail&&meter){mismatchDetail=false;return reply(200,{...meter,id:"33333333-3333-4333-8333-333333333333"});}
       return meter?reply(200,meter):reply(404,{error:"not_found"});
     }
-    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/recognition-diagnostic.mjs":"recognition-diagnostic.mjs","/reading-history.mjs":"reading-history.mjs","/reading-chart.mjs":"reading-chart.mjs","/styles.css":"styles.css"};
+    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/recognition-diagnostic.mjs":"recognition-diagnostic.mjs","/reading-history.mjs":"reading-history.mjs","/reading-chart.mjs":"reading-chart.mjs","/learning.mjs":"learning.mjs","/styles.css":"styles.css"};
     const asset=assets[url.pathname];
     if(asset){try {const data=await fs.readFile(path.join(web,asset));res.writeHead(200,{"Content-Type":/\.m?js$/.test(asset)?"text/javascript":asset.endsWith(".css")?"text/css":"text/html"});return res.end(data);}catch{return reply(404,{error:"asset_not_found"});}}
     reply(404,{error:"not_found"});

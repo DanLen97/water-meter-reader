@@ -41,6 +41,7 @@ from .host_clock import HostClockSampler, HOST_CLOCK_POLICY_ID
 from .wheel_phase import WheelPhaseEvidence
 from .store import MAX_ENABLED_METERS
 from .volume import parse_m3, MAX_VOLUME_ML
+from .learning_store import LearningStore
 
 
 @dataclass(frozen=True)
@@ -89,6 +90,7 @@ class _Prepared:
     clock_provider: object = None
     clock_epoch: int = 0
     clock_lease: Callable[[],bool] | None = None
+    learning_token: int | None = None
 
     @property
     def config(self):
@@ -382,6 +384,8 @@ def _clock_continuous(samples):
 # or the scheduler's default executor/record timeout.
 _DIGIT_DETAIL_RESERVE=threading.Lock()
 _DIGIT_DETAIL_BUDGET_SECONDS=1.0
+_LEARNING_RESERVE=threading.Lock()
+_LEARNING_BUDGET_SECONDS=1.0
 
 
 class AcquisitionRuntime:
@@ -396,6 +400,9 @@ class AcquisitionRuntime:
         self.refresh_lock=asyncio.Lock()
         self._digit_detail_idle=threading.Event();self._digit_detail_idle.set()
         self._digit_detail_stop=threading.Event()
+        self.learning=LearningStore(store)
+        self._learning_stop=threading.Event()
+        self._learning_idle=threading.Event();self._learning_idle.set()
         self.limits=limits or SchedulerLimits()
         self.scheduler=Scheduler(prepare=self.prepare,capture=self.capture,evaluate=self.evaluate,record=self.record,
                                  clock=self.clock,limits=self.limits,grid_wall_ns=grid_wall_ns)
@@ -489,7 +496,7 @@ class AcquisitionRuntime:
                     or fence.source_revision!=config["source_revision"]):
                 raise AttemptFailure("snapshot_stale",retryable=False)
             return _Prepared(fence,json.dumps(config,sort_keys=True,separators=(",",":")),_policy(config,fence),started,
-                             sample_provider,sample_epoch,clock_lease)
+                             sample_provider,sample_epoch,clock_lease,self.learning.opt_in(context.plan.meter_id))
         value=await _blocking(reserve)
         return PreparedAttempt(context.plan.generation,value)
 
@@ -744,6 +751,39 @@ class AcquisitionRuntime:
             _DIGIT_DETAIL_RESERVE.release()
             self._digit_detail_idle.set()
 
+    def stop_learning(self):
+        self._learning_stop.set()
+
+    def _schedule_learning(self,prepared,diagnostic,outcome,completed_at_ms):
+        if (prepared.learning_token is None or self._learning_stop.is_set() or not outcome.frames):
+            return
+        observation=outcome.frames[-1].payload
+        # The existing parent retains at most the last actual observation.
+        # If this pair does not match that capture exactly, abstain.
+        if (not isinstance(observation,_Observation) or observation.image!=diagnostic.original
+                or not _LEARNING_RESERVE.acquire(blocking=False)):
+            return
+        self._learning_idle.clear()
+        deadline=time.monotonic()+_LEARNING_BUDGET_SECONDS
+        def current():return not self._learning_stop.is_set() and time.monotonic()<deadline
+        def work():
+            try:
+                if current():
+                    self.learning.collect(prepared.fence,prepared.config,prepared.learning_token,observation.image,
+                        sequence=observation.sequence,captured_at_ms=observation.sample.utc_ms,
+                        clock_verified=observation.sample.verified,completed_at_ms=completed_at_ms,
+                        deadline=deadline,allowed=current)
+            except Exception:
+                pass
+            finally:
+                _LEARNING_RESERVE.release()
+                self._learning_idle.set()
+        try:
+            threading.Thread(target=work,name="wmr-learning",daemon=True).start()
+        except Exception:
+            _LEARNING_RESERVE.release()
+            self._learning_idle.set()
+
     async def record(self,outcome:AttemptOutcome,lease_check):
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
@@ -787,6 +827,8 @@ class AcquisitionRuntime:
         # The mandatory attempt/reading/proof has already committed. No
         # rendering or optional insert can change the outcome or delay next
         # scheduling; one nonwaiting process-wide optional reserve only.
-        if recorded is True and diagnostic is not None and digit_pending:
-            self._schedule_digit_evidence(prepared,diagnostic,digit_pending,accepted_digests,completed.utc_ms)
+        if recorded is True and diagnostic is not None:
+            if digit_pending:
+                self._schedule_digit_evidence(prepared,diagnostic,digit_pending,accepted_digests,completed.utc_ms)
+            self._schedule_learning(prepared,diagnostic,outcome,completed.utc_ms)
         return recorded

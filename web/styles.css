@@ -423,3 +423,44 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 .reading-chart-swatch{display:inline-block;width:16px;height:9px;flex:none;border:1px solid currentColor;border-radius:1px}
 .reading-chart-swatch.measured{color:var(--good);background:color-mix(in srgb,var(--good) 12%,transparent)}
 .reading-chart-swatch.gap{color:var(--bad);background:repeating-linear-gradient(45deg,transparent 0 3px,color-mix(in srgb,var(--bad) 32%,transparent) 3px 4px)}
+/* Opt-in local learning: badges, compact list/editor and revision-bound controls. */
+.learning-badge{display:inline-flex;align-items:center;justify-content:center;min-width:20px;padding:0 5px;margin-left:5px;border:1px solid var(--line);border-radius:11px;color:var(--accent);font-size:11px;line-height:18px;font-variant-numeric:tabular-nums;background:var(--soft)}
+.learning-badge[data-known="false"]{color:var(--muted)}
+.learning-panel,.learning-settings{min-width:0;overflow-wrap:anywhere}
+.learning-heading,.learning-image-head{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.learning-panel>p{margin-top:8px}
+.learning-controls{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:15px 0}
+.learning-controls select{width:auto;min-width:120px;max-width:100%}
+.learning-example-list,.learning-settings-list{display:grid;gap:6px;margin:12px 0}
+.learning-example-row{display:flex;align-items:baseline;flex-wrap:wrap;text-align:left;gap:6px 12px;width:100%;min-width:0;padding:9px 10px}
+.learning-example-row[aria-pressed=true]{border-color:var(--accent);background:var(--soft)}
+.learning-example-state{font-size:12px;font-weight:650;min-width:68px}
+.learning-example-state.is-pending,.learning-example-state.is-uncertain{color:var(--warn)}
+.learning-example-state.is-confirmed{color:var(--good)}
+.learning-example-row time{font-size:12px;color:var(--muted)}
+.learning-example-value{margin-left:auto;font-variant-numeric:tabular-nums}
+.learning-editor:not(:empty){border-top:1px solid var(--line);padding-top:16px;margin-top:12px}
+.learning-image{margin:10px 0;background:var(--rail);border:1px solid var(--line);border-radius:3px;display:grid;place-items:center;overflow:auto;max-height:60vh;min-height:80px}
+.learning-image img{display:block;width:auto;max-width:100%;height:auto;max-height:55vh;object-fit:contain}
+.learning-image.zoomed{display:block}.learning-image.zoomed img{width:auto;max-width:none;max-height:none}
+.learning-label-form{display:grid;gap:6px;max-width:620px}
+.learning-label-form>label{font-weight:550;font-size:12px}
+.learning-label-actions{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin-top:8px}
+.learning-storage-actions{border-top:1px solid var(--line);padding-top:12px;margin-top:20px}
+.learning-action-status{color:var(--muted);min-height:0}
+.learning-action-status:empty{display:none}
+.learning-cap{color:var(--warn);border-left-color:var(--warn)}
+.learning-settings-link{font-size:12px;color:var(--accent);padding:3px 6px}
+.learning-setting-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:5px 12px;padding:14px 0;border-bottom:1px solid var(--line)}
+.learning-setting-row p{grid-column:1/-1}
+.learning-setting-row>.quiet{justify-self:start}
+.learning-toggle{display:flex;align-items:center;gap:6px;font-size:12px}
+.learning-toggle input{width:auto;flex:none;accent-color:var(--accent)}
+@media(max-width:620px){.mobile-nav{flex-wrap:wrap}.mobile-settings{display:flex;flex-basis:100%;gap:4px}.mobile-settings button{flex:1;max-width:none}.learning-setting-row{grid-template-columns:minmax(0,1fr)}.learning-example-value{margin-left:0}.learning-controls select{min-width:100px}}
+
+.learning-examples-area{display:grid;grid-template-columns:minmax(0,320px) minmax(0,1fr);gap:18px;align-items:start}
+.learning-example-list{max-height:55vh;overflow:auto;scrollbar-gutter:stable;padding:2px}
+.learning-editor:not(:empty){border-top:0;border-left:1px solid var(--line);padding:0 0 0 16px;margin-top:12px}
+@media(max-width:850px){.learning-examples-area{grid-template-columns:minmax(0,1fr);gap:6px}.learning-example-list{max-height:240px}.learning-editor:not(:empty){border-left:0;border-top:1px solid var(--line);padding:12px 0 0;margin-top:0}}
+
+.learning-controls[hidden],.learning-storage-actions[hidden],.learning-cap[hidden]{display:none}

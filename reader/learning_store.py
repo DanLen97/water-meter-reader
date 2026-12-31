@@ -1,0 +1,355 @@
+"""Opt-in local learning examples, independent of measurement and retention."""
+from __future__ import annotations
+
+import json
+import re
+import time
+from uuid import uuid4
+
+from .calibration import (confirmed_display_bounds_ml, format_m3, orientation_frame,
+                          validate_geometry, validate_orientation)
+from .images import MAX_IMAGE_BYTES, VerifiedJpeg, verify_jpeg
+from .consensus import Reason
+from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY
+from .volume import MAX_VOLUME_ML, parse_m3
+
+MAX_METER_COUNT = 200
+MAX_TOTAL_BYTES = 64 * 1024 * 1024
+MAX_GEOMETRY_BYTES = 8192
+MAX_NORMAL_COUNT = 40
+MAX_REVISION = (1 << 53) - 1
+MAX_TIMESTAMP = 8_640_000_000_000_000
+HASH = re.compile(r"[a-f0-9]{64}\Z")
+UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
+# Only stable application reasons, not arbitrary adapter exception strings.
+LEARNING_REASONS = frozenset(r.value for r in Reason) | frozenset((
+    "prepare_error","prepare_timeout","snapshot_stale","capture_error","capture_timeout",
+    "invalid_frame","frame_budget","evaluation_error","evaluation_timeout","invalid_evaluation",
+    "adapter_cancelled","scheduler_error","record_unconfirmed","invalid_evidence","invalid_provisional",
+    "configuration_review_required","invalid_source","camera_redirect","camera_auth","camera_http",
+    "camera_timeout","camera_connection","camera_busy","image_type","image_invalid","image_size",
+    "image_dimensions",
+))
+POLICIES = (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY)
+
+
+class LearningConflict(ValueError):
+    """Stale revision or no longer eligible mutation."""
+
+
+def integer(value, minimum=0, maximum=MAX_VOLUME_ML):
+    return type(value) is int and minimum <= value <= maximum
+
+
+def revision(value):
+    return integer(value,0,MAX_REVISION)
+
+
+def canonical(document):
+    return json.dumps(document,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False)
+
+
+def geometry_snapshot(config):
+    # Allowlist the calibrated display only; never persist private source,
+    # credentials, operation/baseline, meter name or whole app configuration.
+    ref=config["reference"]
+    frame=orientation_frame({"width":ref["width"],"height":ref["height"]},config["orientation"])
+    orientation=validate_orientation(config["orientation"])
+    geometry=validate_geometry(config["digits"],config["dials"],frame,complete=True)
+    resolution,_=confirmed_display_bounds_ml(geometry,frame)
+    if (config["calibration_status"]!="confirmed" or config["confirmed_geometry_revision"]!=config["geometry_revision"]
+            or config["resolution_ml"]!=str(resolution)):
+        raise ValueError("Current confirmed calibration required")
+    result={"reference":{"digest":ref["digest"],"width":ref["width"],"height":ref["height"]},
+            "orientation":orientation,**geometry,"resolution_m3":format_m3(resolution),
+            "weights_ml":[{"id":r["id"],"weight_ml":str(10**(r["exponent"]+6))}
+                          for r in geometry["digits"]+geometry["dials"]]}
+    encoded=canonical(result)
+    if parse_geometry(encoded) is None:
+        raise ValueError("Invalid learning geometry")
+    return encoded
+
+
+def parse_geometry(encoded):
+    """Strict canonical metadata for the stored snapshot and private export."""
+    try:
+        if type(encoded) is not str or len(encoded)>MAX_GEOMETRY_BYTES or not encoded.isascii():return None
+        doc=json.loads(encoded)
+        if (type(doc) is not dict or set(doc)!={"reference","orientation","digits","dials","resolution_m3","weights_ml"}
+                or canonical(doc)!=encoded):return None
+        ref=doc["reference"]
+        if (type(ref) is not dict or set(ref)!={"digest","width","height"} or type(ref["digest"]) is not str
+                or not HASH.fullmatch(ref["digest"])):return None
+        frame=orientation_frame({"width":ref["width"],"height":ref["height"]},doc["orientation"])
+        geometry=validate_geometry(doc["digits"],doc["dials"],frame,complete=True)
+        resolution,_=confirmed_display_bounds_ml(geometry,frame)
+        weights=[{"id":r["id"],"weight_ml":str(10**(r["exponent"]+6))} for r in geometry["digits"]+geometry["dials"]]
+        if (doc["orientation"]!=validate_orientation(doc["orientation"]) or doc["digits"]!=geometry["digits"]
+                or doc["dials"]!=geometry["dials"] or doc["weights_ml"]!=weights
+                or doc["resolution_m3"]!=format_m3(resolution)):return None
+        return doc
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError):
+        return None
+
+
+def label_value(document,value):
+    raw=parse_m3(value)
+    frame=orientation_frame({"width":document["reference"]["width"],"height":document["reference"]["height"]},
+                            document["orientation"])
+    resolution,maximum=confirmed_display_bounds_ml(document,frame)
+    if raw is None or raw>maximum or raw%resolution:
+        raise ValueError("Label must match the captured raw display range and resolution")
+    return raw
+
+
+def create_learning_tables(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS learning_settings(
+        meter_id TEXT PRIMARY KEY REFERENCES meters(id) ON DELETE CASCADE,
+        enabled INTEGER NOT NULL CHECK(enabled IN (0,1)),
+        revision INTEGER NOT NULL CHECK(revision>=0))""")
+    db.execute("""CREATE TABLE IF NOT EXISTS learning_examples(
+        id TEXT PRIMARY KEY, meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+        revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0),
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','uncertain')),
+        label_ml INTEGER CHECK(label_ml>=0),
+        suggested_ml INTEGER CHECK(suggested_ml>=0),
+        resolution_ml INTEGER NOT NULL CHECK(resolution_ml>0),
+        observation_id TEXT NOT NULL, attempt_status TEXT NOT NULL CHECK(attempt_status IN ('accepted','rejected','provisional','failed')),
+        attempt_reason TEXT NOT NULL CHECK(length(attempt_reason) BETWEEN 1 AND 64),
+        attempt_completed_at_ms INTEGER NOT NULL CHECK(attempt_completed_at_ms>=0),
+        capture_sequence INTEGER NOT NULL CHECK(capture_sequence>0),
+        capture_observed_at_ms INTEGER NOT NULL CHECK(capture_observed_at_ms>=0),
+        capture_clock_verified INTEGER NOT NULL CHECK(capture_clock_verified IN (0,1)),
+        sha256 TEXT NOT NULL CHECK(length(sha256)=64), width INTEGER NOT NULL CHECK(width BETWEEN 1 AND 4096),
+        height INTEGER NOT NULL CHECK(height BETWEEN 1 AND 4096),
+        image BLOB NOT NULL, image_bytes INTEGER NOT NULL CHECK(image_bytes=length(image) AND image_bytes BETWEEN 1 AND 5242880),
+        calibration_revision TEXT NOT NULL CHECK(length(calibration_revision)=64),
+        acquisition_revision TEXT NOT NULL CHECK(length(acquisition_revision)=64),
+        geometry TEXT NOT NULL CHECK(length(geometry)<=8192),
+        provenance TEXT CHECK(provenance IS NULL OR length(provenance)<=128),
+        normal_total_ml INTEGER CHECK(normal_total_ml>=0),
+        CHECK((status='confirmed')=(label_ml IS NOT NULL)),
+        UNIQUE(meter_id,sha256), UNIQUE(meter_id,observation_id))""")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_meter ON learning_examples(meter_id,attempt_completed_at_ms DESC)")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_bytes ON learning_examples(image_bytes)")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_normal ON learning_examples(meter_id,normal_total_ml)")
+
+
+_FIELDS="""id,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,
+           sha256,width,height,suggested_ml,label_ml,resolution_ml"""
+
+
+def example_dto(row):
+    return {"id":row["id"],"status":row["status"],"revision":row["revision"],
+            "attempt_status":row["attempt_status"],"attempt_reason":row["attempt_reason"],
+            "attempt_completed_at_ms":row["attempt_completed_at_ms"],"sha256":row["sha256"],
+            "width":row["width"],"height":row["height"],"suggested_raw_m3":format_m3(row["suggested_ml"]),
+            "label_m3":format_m3(row["label_ml"]),"resolution_m3":format_m3(row["resolution_ml"])}
+
+
+class LearningStore:
+    def __init__(self,store):
+        self.store=store
+
+    @staticmethod
+    def _setting(db,meter):
+        row=db.execute("SELECT enabled,revision FROM learning_settings WHERE meter_id=?",(meter,)).fetchone()
+        return (bool(row["enabled"]),row["revision"]) if row else (False,0)
+
+    @staticmethod
+    def _usage(db,meter):
+        count,pending=db.execute("""SELECT count(*),coalesce(sum(status='pending'),0)
+                                    FROM learning_examples WHERE meter_id=?""",(meter,)).fetchone()
+        total=db.execute("SELECT coalesce(sum(image_bytes),0) FROM learning_examples").fetchone()[0]
+        return pending,{"meter_count":count,"max_meter_count":MAX_METER_COUNT,"total_image_bytes":total,
+                        "max_total_image_bytes":MAX_TOTAL_BYTES,"full":count>=MAX_METER_COUNT or total>=MAX_TOTAL_BYTES}
+
+    def _snapshot(self,db,meter,examples):
+        if db.execute("SELECT 1 FROM meters WHERE id=?",(meter,)).fetchone() is None:return None
+        enabled,rev=self._setting(db,meter)
+        pending,usage=self._usage(db,meter)
+        result={"meter_id":meter,"enabled":enabled,"revision":rev,"pending_count":pending,"usage":usage}
+        if examples:
+            rows=db.execute(f"""SELECT {_FIELDS} FROM learning_examples WHERE meter_id=?
+                ORDER BY attempt_completed_at_ms DESC,rowid DESC LIMIT ?""",(meter,MAX_METER_COUNT)).fetchall()
+            result["examples"]=[example_dto(r) for r in rows]
+        return result
+
+    def snapshot(self,meter,examples=True):
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            return self._snapshot(db,meter,examples)
+
+    def opt_in(self,meter):
+        """Nonwaiting optional token sampled before the first capture; fail closed."""
+        try:
+            with self.store.connect(timeout=0) as db:
+                enabled,rev=self._setting(db,meter)
+                return rev if enabled and revision(rev) else None
+        except Exception:
+            return None
+
+    def configure(self,meter,expected_revision,enabled):
+        if not revision(expected_revision) or type(enabled) is not bool:raise ValueError("Invalid learning setting")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM meters WHERE id=?",(meter,)).fetchone() is None:return None
+            previous,rev=self._setting(db,meter)
+            if rev!=expected_revision:raise LearningConflict("Learning setting changed; reload")
+            if enabled!=previous:
+                if rev>=MAX_REVISION:raise LearningConflict("Learning setting revision exhausted")
+                db.execute("""INSERT INTO learning_settings(meter_id,enabled,revision) VALUES(?,?,?)
+                    ON CONFLICT(meter_id) DO UPDATE SET enabled=excluded.enabled,revision=excluded.revision""",
+                    (meter,int(enabled),rev+1))
+            return self._snapshot(db,meter,False)
+
+    def _label_row(self,db,meter,eid):
+        return db.execute(f"SELECT {_FIELDS},geometry FROM learning_examples WHERE meter_id=? AND id=?",
+                          (meter,eid)).fetchone()
+
+    def label(self,meter,eid,expected_revision,status,value):
+        if not revision(expected_revision) or status not in ("confirmed","uncertain"):
+            raise ValueError("Invalid learning label")
+        if (status=="confirmed" and type(value) is not str) or (status=="uncertain" and value is not None):
+            raise ValueError("Explicit confirmed raw label or unset uncertain label required")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=self._label_row(db,meter,eid)
+            if row is None:return None
+            if row["revision"]!=expected_revision or expected_revision>=MAX_REVISION:
+                raise LearningConflict("Learning example changed; reload")
+            geometry=parse_geometry(row["geometry"])
+            if geometry is None:raise LearningConflict("Captured geometry unavailable")
+            raw=label_value(geometry,value) if status=="confirmed" else None
+            db.execute("UPDATE learning_examples SET revision=revision+1,status=?,label_ml=? WHERE meter_id=? AND id=?",
+                       (status,raw,meter,eid))
+            return example_dto(self._label_row(db,meter,eid))
+
+    def delete(self,meter,eid,expected_revision):
+        if not revision(expected_revision):raise ValueError("Invalid learning example revision")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            row=db.execute("SELECT revision FROM learning_examples WHERE meter_id=? AND id=?",(meter,eid)).fetchone()
+            if row is None:return False
+            if row["revision"]!=expected_revision:raise LearningConflict("Learning example changed; reload")
+            db.execute("DELETE FROM learning_examples WHERE meter_id=? AND id=?",(meter,eid))
+            return True
+
+    def delete_confirmed(self,meter,examples):
+        if (type(examples) is not list or not 1<=len(examples)<=MAX_METER_COUNT
+                or any(type(e) is not dict or set(e)!={"id","expected_revision"} or type(e["id"]) is not str
+                       or not UUID.fullmatch(e["id"]) or not revision(e["expected_revision"]) for e in examples)
+                or len({e["id"] for e in examples})!=len(examples)):
+            raise ValueError("Explicit unique example IDs and revisions required")
+        with self.store.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM meters WHERE id=?",(meter,)).fetchone() is None:return None
+            for e in examples:
+                row=db.execute("SELECT status,revision FROM learning_examples WHERE meter_id=? AND id=?",
+                               (meter,e["id"])).fetchone()
+                if row is None or row["status"]!="confirmed" or row["revision"]!=e["expected_revision"]:
+                    raise LearningConflict("Confirmed examples changed; reload before deleting")
+            db.executemany("DELETE FROM learning_examples WHERE meter_id=? AND id=?",
+                           [(meter,e["id"]) for e in examples])
+            return self._snapshot(db,meter,False)
+
+    def image(self,meter,eid):
+        with self.store.connect() as db:
+            row=db.execute("""SELECT image,sha256,width,height,image_bytes FROM learning_examples WHERE meter_id=?
+                AND id=? AND image_bytes=length(image) AND image_bytes BETWEEN 1 AND ?""",
+                (meter,eid,MAX_IMAGE_BYTES)).fetchone()
+        if row is None:return None
+        try:
+            image=verify_jpeg(row["image"])
+            return image if (image.digest,image.width,image.height)==(row["sha256"],row["width"],row["height"]) else None
+        except Exception:return None
+
+    def collect(self,fence,config,token,original,*,sequence,captured_at_ms,clock_verified,completed_at_ms,
+                deadline,allowed=lambda:True):
+        """Best effort, called only after mandatory durable record; no waiting writer."""
+        def current():return time.monotonic()<deadline and allowed()
+        if (not revision(token) or type(original) is not VerifiedJpeg or not integer(captured_at_ms,0,MAX_TIMESTAMP)
+                or not integer(completed_at_ms,0,MAX_TIMESTAMP) or type(clock_verified) is not bool or not current()):
+            return False
+        try:
+            from .reading_store import AttemptFence, _context, _event
+            from .configuration import configuration_record,load_state,reference_meta
+            if (not isinstance(fence,AttemptFence) or not integer(sequence,fence.first_sequence,fence.last_sequence)
+                    or verify_jpeg(original.data)!=original):return False
+            geometry=geometry_snapshot(config)
+            document=parse_geometry(geometry)
+            resolution=parse_m3(document["resolution_m3"])
+            if (resolution!=fence.layout.resolution_ml or document["reference"]["digest"]!=fence.reference_digest
+                    or config["revision"]!=fence.generation or config["geometry_revision"]!=fence.geometry_revision
+                    or not current()):return False
+            meter=fence.snapshot.meter_id
+            with self.store.connect(timeout=0) as db:
+                db.set_progress_handler(lambda:0 if current() else 1,1000)
+                db.execute("BEGIN IMMEDIATE")
+                enabled,rev=self._setting(db,meter)
+                if not enabled or rev!=token:return False
+                context=_context(db,meter,fence.generation,fence.layout.capacity_ml)
+                if (context.layout!=fence.layout or context.acquisition_revision!=fence.snapshot.acquisition_revision
+                        or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
+                        or context.manual_event_id!=fence.manual_event_id or context.geometry_revision!=fence.geometry_revision):
+                    return False
+                # Compare the exact captured whitelist against the same
+                # current persisted revision, not just shape/layout weights.
+                meter_row=db.execute("SELECT * FROM meters WHERE id=?",(meter,)).fetchone()
+                if (meter_row is None or geometry_snapshot(configuration_record(
+                        db,meter_row,load_state(db,meter),reference_meta(db,meter)))!=geometry):
+                    return False
+                parent=db.execute("""SELECT a.status,a.reason,a.completed_at_ms,d.optical_hint_ml
+                   FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
+                   WHERE a.meter_id=? AND a.observation_id=? AND d.original=?""",
+                    (meter,fence.observation_id,original.data)).fetchone()
+                if (parent is None or parent["completed_at_ms"]!=completed_at_ms
+                        or parent["reason"] not in LEARNING_REASONS or not current()):return False
+                if db.execute("SELECT 1 FROM learning_examples WHERE meter_id=? AND (sha256=? OR observation_id=?)",
+                              (meter,original.digest,fence.observation_id)).fetchone():return False
+                _,usage=self._usage(db,meter)
+                if usage["full"] or usage["total_image_bytes"]+len(original.data)>MAX_TOTAL_BYTES:return False
+                event=_event(db.execute("SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?",
+                                        (meter,fence.observation_id)).fetchone())
+                suggestion=None;policy=None;normal=None
+                if parent["status"]=="accepted":
+                    if (event is None or event.calibration_revision!=fence.snapshot.calibration_revision
+                            or event.acquisition_revision!=fence.snapshot.acquisition_revision):return False
+                    policy=next((p.policy_id for p in POLICIES if event.provenance==p.serialized),None)
+                    if policy not in (V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id):
+                        normal=event.total_ml
+                        count,duplicate=db.execute("""SELECT count(*),coalesce(sum(normal_total_ml=?),0)
+                            FROM learning_examples WHERE meter_id=? AND normal_total_ml IS NOT NULL""",
+                            (normal,meter)).fetchone()
+                        if count>=MAX_NORMAL_COUNT or duplicate:return False
+                    # Exact native complete reading from the actual retained
+                    # frame only. Context-assisted/partial frames never suggest.
+                    if (policy==V2_OPERATIONAL_POLICY.policy_id and sequence==fence.last_sequence
+                            and event.capture_sequence==sequence and event.observed_at_ms==captured_at_ms and event.accepted_digests
+                            and event.accepted_digests[-1]==original.digest):
+                        suggestion=event.raw_ml
+                elif parent["status"]=="rejected" and sequence==fence.last_sequence:
+                    # Stored optical hint was independently bound to this pair
+                    # by the mandatory reading writer, not a consensus value.
+                    suggestion=parent["optical_hint_ml"]
+                if suggestion is not None:
+                    try:
+                        if label_value(document,format_m3(suggestion))!=suggestion:suggestion=None
+                    except ValueError:suggestion=None
+                if not current():return False
+                db.execute("""INSERT INTO learning_examples(
+                    id,meter_id,suggested_ml,resolution_ml,observation_id,attempt_status,attempt_reason,
+                    attempt_completed_at_ms,capture_sequence,capture_observed_at_ms,capture_clock_verified,
+                    sha256,width,height,image,image_bytes,calibration_revision,acquisition_revision,geometry,provenance,normal_total_ml)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (str(uuid4()),meter,suggestion,resolution,fence.observation_id,parent["status"],parent["reason"],
+                     completed_at_ms,sequence,captured_at_ms,int(clock_verified),original.digest,original.width,original.height,
+                     original.data,len(original.data),fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
+                     geometry,policy,normal))
+                if not current():db.rollback();return False
+                db.commit()
+                return True
+        except Exception:
+            # Optional learning never affects mandatory measurement, schedule,
+            # logs, or publication. Busy/expired/pruned/malformed inputs skip.
+            return False

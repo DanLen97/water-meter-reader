@@ -14,6 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .store import Store
+from .learning_store import LearningStore, LearningConflict
 from .reading_store import ReadingStore, ReadingConflict, Retention
 from .volume import parse_m3
 from .security import deployment_mode, check_request, configured_hosts, json_body, json_bytes, parse_calibration_json, read_bounded_body
@@ -157,6 +158,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
 
     retention=Retention.from_environment(os.environ)
     readings = ReadingStore(store,retention)
+    learning = LearningStore(store)
     mqtt_settings = MqttSettingsStore(store.path)
     web = web_dir if web_dir is not None else Path(__file__).resolve().parents[1] / 'web'
     camera_policy = camera_policy if camera_policy is not None else CameraPolicy()
@@ -275,6 +277,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                 if runtime is not None:
                     current=runtime;runtime=None
                     current.stop_digit_evidence()
+                    current.stop_learning()
                     if reconcile_task is not None:
                         reconcile_task.cancel()
                         await asyncio.gather(reconcile_task,return_exceptions=True)
@@ -369,6 +372,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @app.get("/reading-chart.mjs")
     def reading_chart_javascript():
         return asset("reading-chart.mjs","application/javascript")
+
+    @app.get("/learning.mjs")
+    def learning_javascript():
+        return asset("learning.mjs","application/javascript")
 
     @app.get("/healthz")
     def health():
@@ -607,6 +614,82 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if result is None:
             raise HTTPException(404,"Meter not found")
         return result
+
+    def learning_example_id(value):
+        if not valid_id(value):raise HTTPException(404,"Learning example not found")
+
+    async def learning_call(func,*args):
+        try:return await run_in_threadpool(func,*args)
+        except LearningConflict as exc:raise HTTPException(409,str(exc)) from None
+        except ValueError as exc:raise HTTPException(422,str(exc)) from None
+
+    @app.get("/api/v1/meters/{meter_id}/learning")
+    async def get_learning(meter_id:str):
+        check_meter_id(meter_id)
+        result=await learning_call(learning.snapshot,meter_id)
+        if result is None:raise HTTPException(404,"Meter not found")
+        return result
+
+    @app.get("/api/v1/meters/{meter_id}/learning/status")
+    async def get_learning_status(meter_id:str):
+        check_meter_id(meter_id)
+        result=await learning_call(learning.snapshot,meter_id,False)
+        if result is None:raise HTTPException(404,"Meter not found")
+        return result
+
+    @app.patch("/api/v1/meters/{meter_id}/learning")
+    async def configure_learning(meter_id:str,request:Request):
+        check_meter_id(meter_id)
+        body=await json_body(request)
+        if type(body) is not dict or set(body)!={"expected_revision","enabled"}:
+            raise HTTPException(422,"Expected revision and explicit enabled setting required")
+        result=await learning_call(learning.configure,meter_id,body["expected_revision"],body["enabled"])
+        if result is None:raise HTTPException(404,"Meter not found")
+        return result
+
+    @app.patch("/api/v1/meters/{meter_id}/learning/examples/{example_id}/label")
+    async def label_learning(meter_id:str,example_id:str,request:Request):
+        check_meter_id(meter_id);learning_example_id(example_id)
+        body=await json_body(request)
+        if type(body) is not dict or set(body)!={"expected_revision","status","label_m3"}:
+            raise HTTPException(422,"Explicit label status, raw value and revision required")
+        result=await learning_call(learning.label,meter_id,example_id,body["expected_revision"],body["status"],body["label_m3"])
+        if result is None:raise HTTPException(404,"Learning example not found")
+        return result
+
+    @app.delete("/api/v1/meters/{meter_id}/learning/examples/{example_id}",status_code=204)
+    async def delete_learning(meter_id:str,example_id:str,request:Request):
+        check_meter_id(meter_id);learning_example_id(example_id)
+        body=await json_body(request)
+        if type(body) is not dict or set(body)!={"expected_revision","confirm_delete"} or body["confirm_delete"] is not True:
+            raise HTTPException(422,"Explicit example deletion confirmation and revision required")
+        if not await learning_call(learning.delete,meter_id,example_id,body["expected_revision"]):
+            raise HTTPException(404,"Learning example not found")
+        return Response(status_code=204)
+
+    @app.post("/api/v1/meters/{meter_id}/learning/delete-confirmed")
+    async def delete_confirmed_learning(meter_id:str,request:Request):
+        check_meter_id(meter_id)
+        body=await json_body(request,maximum_bytes=32768)
+        if type(body) is not dict or set(body)!={"confirm_delete","examples"} or body["confirm_delete"] is not True:
+            raise HTTPException(422,"Explicit confirmed-example deletion list required")
+        result=await learning_call(learning.delete_confirmed,meter_id,body["examples"])
+        if result is None:raise HTTPException(404,"Meter not found")
+        return result
+
+    @app.get("/api/v1/meters/{meter_id}/learning/examples/{example_id}/image")
+    async def get_learning_image(meter_id:str,example_id:str,request:Request):
+        check_meter_id(meter_id);learning_example_id(example_id)
+        await claim_image_slot(request)
+        image=await learning_call(learning.image,meter_id,example_id)
+        if image is None:raise HTTPException(404,"Learning example image not found")
+        return Response(image.data,media_type="image/jpeg",headers=image.headers)
+
+    @app.get("/api/v1/meters/{meter_id}/learning/export")
+    async def export_learning_examples(meter_id:str):
+        check_meter_id(meter_id)
+        from .learning_export import export_learning
+        return await run_in_threadpool(export_learning,store,meter_id)
 
     @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/digit-evidence")
     async def get_digit_evidence(meter_id:str,observation_id:str):

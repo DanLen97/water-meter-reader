@@ -32,9 +32,10 @@ async function withRefresh({ingress=false,width=1200,locale='en-US',clock=false,
     if(route===`/api/v1/meters/${id}/reading`&&config){const schedule=live?{state:live,next_attempt_at_ms:live==='scheduled'?1798636900000:null,next_attempt_in_ms:live==='scheduled'?90000:null}:undefined;const last_accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'1',total_m3:'1',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};return setTimeout(()=>reply(failRead?503:200,{meter_id:id,last_accepted,latest_attempt:null,manual_baseline_m3:null,manual_baseline_confirmed:false,manual_event_id:null,resume_required:false,...(schedule?{schedule}:{})}),readDelay);}
     if(route===`/api/v1/meters/${id}/reading-series`&&config)return reply(200,{meter_id:id,points:[]});
     if(route===`/api/v1/meters/${id}/history`&&config)return setTimeout(()=>reply(failRead?503:200,{meter_id:id,readings:[],attempts:[]}),readDelay);
+    if(route===`/api/v1/meters/${id}/learning/status`&&config)return reply(200,{meter_id:id,enabled:false,revision:0,pending_count:0,usage:{meter_count:0,max_meter_count:200,total_image_bytes:0,max_total_image_bytes:67108864,full:false}});
     if(route==='/api/v1/sources')return reply(200,{sources:[]});
     const asset=route==='/'?'index.html':route.slice(1);
-    if(['index.html','app.js','styles.css','calibration-geometry.mjs','reading-history.mjs','reading-chart.mjs','recognition-diagnostic.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
+    if(['index.html','app.js','styles.css','calibration-geometry.mjs','reading-history.mjs','reading-chart.mjs','recognition-diagnostic.mjs','learning.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
     return reply(404,{error:'not found'});
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
