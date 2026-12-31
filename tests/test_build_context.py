@@ -9,6 +9,7 @@ PUBLIC_BUILD_FILES = {
     "requirements.txt",
     "reader/__init__.py",
     "reader/app.py",
+    "reader/portable_config.py",
     "reader/alignment.py",
     "reader/proposals.py",
     "reader/vision.py",

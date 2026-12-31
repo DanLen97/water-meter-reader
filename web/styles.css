@@ -468,3 +468,4 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 @media(max-width:850px){.learning-examples-area{grid-template-columns:minmax(0,1fr);gap:6px}.learning-example-list{max-height:180px}.learning-examples-area.has-selection .learning-example-list{max-height:112px}.learning-editor:not(:empty){border-left:0;border-top:1px solid var(--line);padding:12px 0 0;margin-top:0}}
 
 .learning-controls[hidden],.learning-storage-actions[hidden],.learning-cap[hidden]{display:none}
+.portable-dialog textarea{display:block;width:100%;max-width:100%;resize:vertical;min-height:96px;font-family:monospace;overflow-wrap:anywhere}.portable-dialog input:not([type="checkbox"]){max-width:100%;width:100%;margin:4px 0}.portable-dialog .notice{overflow-wrap:anywhere}.portable-dialog .form-footer{flex-wrap:wrap}.portable-dialog [hidden]{display:none}

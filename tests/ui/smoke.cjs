@@ -47,6 +47,13 @@ async function fixture(options={}) {
     requests.push({method:req.method,path:url.pathname,query:url.search,intent:req.headers['x-wmr-intent']});
     if(['POST','PATCH','PUT','DELETE'].includes(req.method)&&req.headers['x-wmr-intent']!=='same-origin')return reply(403,{error:'missing_intent'});
     res.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    if(options.portable&&req.method==='GET'&&url.pathname===`/api/v1/meters/${initial.id}/portable`)return reply(200,options.portable);
+    if(options.portable&&req.method==='POST'&&['/api/v1/meters/import/preview','/api/v1/meters/import'].includes(url.pathname)){
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const raw=Buffer.concat(chunks).toString('utf8');const body=JSON.parse(raw);calls.push({method:req.method,body,raw,path:url.pathname});
+      if(url.pathname.endsWith('/preview'))return reply(200,{review_token:'a'.repeat(64),name:body.name,camera:body.camera,image:{width:4,height:3},digits:1,dials:0,baseline_m3:'0',conflicts:{meter_name:1,camera_name:1,camera_url:1}});
+      if(body.confirm_new!==true||body.acknowledge_conflicts!==true)return reply(409,{detail:'explicit confirmation required'});
+      const id='22222222-2222-4222-8222-222222222222';meterRecords.set(id,{...initial,id,name:body.name,baseline_m3:'0',acquisition_enabled:false});return reply(201,configFor(id));
+    }
     if(url.pathname==='/api/v1/recognition-engine'&&req.method==='GET'&&options.modelStatus){
       const available=phaseResult!=='unavailable';
       return reply(200,{phase:{available,model_id:available?'own-window-rollover-v2':null,diagnostic_only:true},stock:{available:true,diagnostic_only:true}});
@@ -2208,4 +2215,25 @@ test('History chart tooltip anchors exact retained point on hover, keyboard and 
     if(!touch){await page.mouse.move((first.x+latest.x)/2,(first.y+latest.y)/2);assert.equal(await tooltip.isVisible(),false,'hovering an empty gap must not invent a point');await page.mouse.move(first.x+first.width/2,first.y+first.height/2);await tooltip.waitFor();assert.match(await tooltip.innerText(),/GMT\+2/);await page.mouse.move(1,1);assert.equal(await tooltip.isVisible(),false);await page.mouse.move(first.x+first.width/2,first.y+first.height/2);await tooltip.waitFor();await page.setViewportSize({width:width-20,height:900});await tooltip.waitFor({state:'hidden'});await page.setViewportSize({width,height:900});assert.equal(await tooltip.isVisible(),false);}
     await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));assert.deepEqual(await chart.boundingBox(),before);await plot.focus();await page.keyboard.press('Home');await tooltip.waitFor();await chart.getByRole('button',{name:'6 h',exact:true}).click();assert.equal(await tooltip.isVisible(),false,'range change clears tooltip');assert.equal(calls.length,0);
   },{ingress,clock:true,timezoneId:'Europe/Vienna',hasTouch:touch});
+});
+
+test('portable configuration export and explicit import confirmation stay local in DE and EN ingress',async()=>{
+  const portable={schema:1,name:'Imported synthetic',camera:{name:'Synthetic camera',url:'http://192.168.10.8/snapshot.jpg',requires_credentials:true},reference_jpeg_base64:testJpeg.toString('base64'),orientation:{quarter_turns:0,fine_millidegrees:0},digits:[{rect:{x:0,y:0,width:500000,height:500000},exponent:0}],dials:[],operation:{baseline_m3:'0',interval_seconds:300,frames_per_attempt:3,retry_count:2,max_rate_m3_per_hour:'1',rollover_capacity_m3:null}};
+  for(const [width,locale,labels] of [[1200,'de-DE',{menu:'Zähleraktionen: ',export:'Konfiguration exportieren',area:'Portable Konfiguration',close:'Schließen',import:'Importieren',paste:'Konfiguration einfügen',preview:'Vorschau prüfen',commit:'Neuen Zähler importieren',user:'Kamera Benutzername',pass:'Kamera Passwort'}],[340,'en-US',{menu:'Meter actions: ',export:'Export configuration',area:'Portable configuration',close:'Close',import:'Import configuration',paste:'Paste configuration',preview:'Validate preview',commit:'Import new meter',user:'Camera username',pass:'Camera password'}]]){
+    await withPage(width,locale,async({page,calls})=>{
+      await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+      const nav=page.locator(width<620?'.mobile-nav':'.desktop-nav');
+      await nav.getByRole('button',{name:labels.menu+initial.name,exact:true}).click();await page.getByRole('button',{name:labels.export,exact:true}).click();
+      const dialog=page.getByRole('dialog');await dialog.getByLabel(labels.area).waitFor();await page.waitForFunction(()=>document.querySelector('.portable-dialog textarea')?.value?.startsWith('{'));
+      assert.deepEqual(JSON.parse(await dialog.getByLabel(labels.area).inputValue()),portable); const download=page.waitForEvent("download");await dialog.getByRole("button",{name:locale==="de-DE"?"Datei speichern":"Download file"}).click();assert.equal((await download).suggestedFilename(),"meter-configuration.json");await dialog.getByRole('button',{name:labels.close}).click();
+      await nav.getByRole('button',{name:labels.import,exact:true}).click();if(locale==="de-DE")await dialog.getByLabel(labels.paste).fill(JSON.stringify(portable));else await dialog.getByLabel("Configuration file").setInputFiles({name:"synthetic.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(portable))});
+      assert(await dialog.getByRole('button',{name:labels.commit}).isDisabled());assert.equal(calls.length,0);
+      await dialog.getByRole('button',{name:labels.preview}).click();await dialog.getByText('Imported synthetic',{exact:true}).waitFor();
+      assert.equal(calls.length,1);assert(!("credentials" in calls[0].body));assert(await dialog.getByRole('button',{name:labels.commit}).isDisabled());
+      await dialog.getByLabel(labels.user).fill('test-user');await dialog.getByLabel(labels.pass).fill('test-password');await dialog.locator('input[type=checkbox]').check();
+      await dialog.getByRole('button',{name:labels.commit}).click();await page.getByRole('heading',{name:'Imported synthetic',exact:true}).waitFor();
+      assert.equal(calls.length,2);assert.equal(calls[1].body.confirm_new,true);assert.equal(calls[1].body.acknowledge_conflicts,true);assert.equal(calls[1].body.credentials.password,'test-password');
+      assert(!await page.locator('.portable-dialog').count());assert(page.url().includes('/config/reference'));
+    },{portable,ingress:true});
+  }
 });
