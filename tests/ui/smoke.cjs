@@ -1083,17 +1083,19 @@ test('reading overview separates exact raw and cumulative accepted data from rej
   const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',optical_hint_m3:null,quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
   await withPage(320,'en-US',async({page,calls})=>{
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
-    await page.getByText('Raw meter display: 0.000035 m³',{exact:true}).waitFor();
-    await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
-    assert.equal(await page.getByText(/Optical hint \(not confirmed\)/).count(),0);
-    await page.locator('.last-attempt > summary').click();
-    await page.getByText('Reason: Maximum flow exceeded',{exact:true}).waitFor();
-    await page.getByText('Consecutive failures: 2',{exact:true}).waitFor();
-    assert.match(await page.getByText(/Last valid reading time:/).innerText(),/Last valid reading time: /);
+    await page.getByText('Maximum flow exceeded',{exact:true}).waitFor();
+    await page.getByText('Last confirmed reading unchanged',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Raw meter display: 0.000035 m³',{exact:true}).count(),0);
+    assert.equal(await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).count(),0);
+    assert.equal(await page.locator('.last-attempt').count(),0);
+    assert.match(await page.getByText(/Reading time:/).innerText(),/Reading time: /);
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
     assert.equal(await page.getByText(/Optical hint \(not confirmed\)/).count(),0);
     await page.locator('.history-row').filter({hasText:'500 m³'}).locator('summary').click();
+    await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
+    await page.getByText('Reason: Maximum flow exceeded',{exact:true}).waitFor();
+    await page.getByText('Consecutive failures: 2',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Show diagnostic images'}).click();
     for(const label of ['Original image','Recognition overlay']){
       const image=page.getByRole('img',{name:label});
@@ -1260,6 +1262,9 @@ test('ingress index document keeps assets, reading requests, diagnostic images a
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.locator('.history-row').filter({hasText:'500 m³'}).locator('summary').click();
+    await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
+    await page.getByText('Reason: Maximum flow exceeded',{exact:true}).waitFor();
+    await page.getByText('Consecutive failures: 2',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Show diagnostic images'}).click();
     for(const label of ['Original image','Recognition overlay']){
       const image=page.getByRole('img',{name:label});
@@ -1431,14 +1436,13 @@ test('guided rotation after digit mapping reorders physical positions and requir
   });
 });
 
-test('latest rejected optical hint and diagnostic images are visible in overview and history without accepted promotion',async()=>{
+test('latest rejected image in overview and optical hint in history never promote a reading',async()=>{
   const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'clock_unverified',candidate_raw_m3:null,optical_hint_m3:'12.345678',quality_ppm:null,consecutive_failures:1,completed_at_ms:1798636805000,has_diagnostic:true};
   await withPage(320,'de-DE',async({page,calls})=>{
     await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
-    await page.getByText('Optischer Vorschlag (nicht bestätigt): 12,345678 m³',{exact:true}).waitFor();
-    await page.locator('.last-attempt > summary').click();
-    await page.getByText('Grund: Zeitbasis nicht für bestätigte Messungen qualifiziert',{exact:true}).waitFor();
-    await page.getByText('Die Zeitprüfung schützt die Messungen. Prüfe die Zeitsynchronisation des Hosts; diese Meldung allein beweist keine falsche Uhrzeit.',{exact:true}).waitFor();
+    await page.getByText('Zeitbasis nicht für bestätigte Messungen qualifiziert',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Optischer Vorschlag (nicht bestätigt): 12,345678 m³',{exact:true}).count(),0);
+    assert.equal(await page.locator('.last-attempt').count(),0);
     assert.equal(await page.locator('.readout').filter({hasText:'12,345678 m³'}).count(),0);
     for(const label of ['Originalbild','Erkennungs-Markierungen']){
       await page.getByRole('button',{name:label==='Originalbild'?'Original':'Erkennung',exact:true}).click();
@@ -1451,6 +1455,8 @@ test('latest rejected optical hint and diagnostic images are visible in overview
     await page.getByText('Keine Messungen vorhanden.',{exact:true}).waitFor();
     await page.locator('.history-row').filter({hasText:'12,345678 m³'}).locator('summary').click();
     await page.getByText('Optischer Vorschlag (nicht bestätigt): 12,345678 m³',{exact:true}).waitFor();
+    await page.getByText('Grund: Zeitbasis nicht für bestätigte Messungen qualifiziert',{exact:true}).waitFor();
+    await page.getByText('Die Zeitprüfung schützt die Messungen. Prüfe die Zeitsynchronisation des Hosts; diese Meldung allein beweist keine falsche Uhrzeit.',{exact:true}).waitFor();
     await page.getByLabel('Sprache',{exact:true}).selectOption('en');
     await page.getByText('No readings available.',{exact:true}).waitFor();
     await page.locator('.history-row').filter({hasText:'12.345678 m³'}).locator('summary').click();
@@ -1697,11 +1703,11 @@ test('overview has one explicit update action and displays only server-reported 
   await withPage(320,'de-DE',async({page,calls,manualCalls,requests})=>{
     await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
     const panel=page.getByRole('tabpanel');
-    await panel.getByRole('heading',{name:'Nächster geplanter Messversuch'}).waitFor();
+    await panel.getByRole('heading',{name:'Nächste Messung'}).waitFor();
     await panel.locator('.schedule-state').getByText('Geplant',{exact:true}).waitFor();
-    await panel.getByText('Noch 2 Min. 5 Sek. beim letzten Statusabruf.',{exact:true}).waitFor();
-    assert.match(await panel.locator('.schedule-time').innerText(),/Server-Uhrzeit \(ungefähr, nicht qualifiziert; lokale Anzeige\)/);
-    assert.match(await panel.locator('.schedule-time').innerText(),/Keine bestätigte Messung/);
+    const expected=await page.evaluate(ms=>{const value=new Date(ms),today=new Date();return new Intl.DateTimeFormat('de-AT',value.toDateString()===today.toDateString()?{timeStyle:'short'}:{dateStyle:'medium',timeStyle:'short'}).format(value)},schedule.next_attempt_at_ms);
+    assert.equal(await panel.locator('.schedule-time').innerText(),expected);
+    assert.doesNotMatch(await panel.locator('.schedule-status').innerText(),/2 Min|Server-Uhrzeit/);
     assert.equal(await panel.getByRole('button',{name:'Messstatus aktualisieren',exact:true}).count(),0);
     assert.equal(await panel.getByRole('button',{name:'Jetzt Messwert aktualisieren',exact:true}).count(),1);
     assert.equal(calls.length+manualCalls.length,0);

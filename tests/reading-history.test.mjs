@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {operationalMetadata,V2_OPERATIONAL_POLICY} from '../web/recognition-diagnostic.mjs';
-import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot} from '../web/reading-history.mjs';
+import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const accepted={observation_id:observation,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
@@ -106,4 +106,26 @@ test('operational metadata accepts only the exact capability and never fabricate
   assert.deepEqual(historySnapshot({meter_id:meter,readings:[proven],attempts:[rejected]},meter).readings,[proven]);
   assert.deepEqual(readingSnapshot({...snapshot,last_accepted:{...accepted,operational_policy_id:'wrong'}},meter).last_accepted,accepted);
   assert.equal(reasonText('burst_reading_disagreement','en'),'Burst shows different meter readings');
+});
+
+
+test('optional actual duration and native model score never manufacture evidence',()=>{
+  const successful={...rejected,status:'accepted',reason:'coherent_complete_burst',quality_ppm:null,duration_ms:1437,model_score_ppm:934567};
+  assert.equal(attemptEvent(successful).duration_ms,1437);
+  assert.equal(attemptEvent(successful).model_score_ppm,934567);
+  assert.equal(attemptEvent(rejected).duration_ms,null);assert.equal(attemptEvent(rejected).model_score_ppm,null);
+  assert.equal(attemptEvent({...rejected,duration_ms:0,model_score_ppm:999999}).duration_ms,0);
+  assert.equal(attemptEvent({...rejected,duration_ms:0,model_score_ppm:999999}).model_score_ppm,null);
+  for(const invalid of [-1,1.25,'1000',Number.MAX_SAFE_INTEGER+1,null,{}])assert.equal(attemptEvent({...successful,duration_ms:invalid}).duration_ms,null);
+  for(const invalid of [899999,1000001,'950000',null,{}])assert.equal(attemptEvent({...successful,model_score_ppm:invalid}).model_score_ppm,null);
+  assert.equal(readingSnapshot({...snapshot,latest_attempt:successful},meter).last_accepted.total_m3,accepted.total_m3);
+});
+test('next reading time shows local clock today and local date plus time on another day',()=>{
+  const now=new Date(2040,0,1,9,0).getTime(),today=new Date(2040,0,1,15,20).getTime(),tomorrow=new Date(2040,0,2,15,20).getTime();
+  for(const language of ['de','en']){
+    const locale=language==='de'?'de-AT':'en-GB';
+    assert.equal(scheduleTimeText(today,language,now),new Intl.DateTimeFormat(locale,{timeStyle:'short'}).format(today));
+    assert.equal(scheduleTimeText(tomorrow,language,now),new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'short'}).format(tomorrow));
+    assert.equal(scheduleTimeText(null,language,now),null);
+  }
 });

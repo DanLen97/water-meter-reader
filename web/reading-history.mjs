@@ -1,4 +1,4 @@
-import {operationalMetadata,V2_OPERATIONAL_POLICY} from "./recognition-diagnostic.mjs";
+import {V2_OPERATIONAL_POLICY} from "./recognition-diagnostic.mjs";
 // Read-only presentation: never promote candidate values or manual baselines to accepted history.
 const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const exactM3=value=>{
@@ -19,6 +19,12 @@ export function timestampText(value,language='en'){
   if(!epoch(value))return '—';
   return new Intl.DateTimeFormat(language==='de'?'de-AT':'en-GB',{dateStyle:'medium',timeStyle:'medium'}).format(new Date(value));
 }
+export function scheduleTimeText(value,language='en',now=Date.now()){
+  if(!epoch(value)||!epoch(now))return null;
+  const date=new Date(value),today=new Date(now);
+  const sameDay=date.getFullYear()===today.getFullYear()&&date.getMonth()===today.getMonth()&&date.getDate()===today.getDate();
+  return new Intl.DateTimeFormat(language==='de'?'de-AT':'en-GB',sameDay?{timeStyle:'short'}:{dateStyle:'medium',timeStyle:'short'}).format(date);
+}
 export function acceptedEvent(value){
   if(!identity(value)||!exactM3(value.raw_m3)||!exactM3(value.total_m3)||!epoch(value.observed_at_ms)||!token(value.calibration_revision)||!token(value.acquisition_revision))throw new Error('invalid accepted reading');
   const {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision}=value;
@@ -35,7 +41,10 @@ export function attemptEvent(value){
   const optical_hint_m3=Object.hasOwn(value,'optical_hint_m3')?value.optical_hint_m3:null;
   if(optical_hint_m3!==null&&(!exactM3(optical_hint_m3)||value.status!=='rejected'||!value.has_diagnostic||value.candidate_raw_m3!==null||value.quality_ppm!==null||!['clock_unverified','uncertain_alignment'].includes(value.reason)))throw new Error('invalid optical hint');
   const {observation_id,status,reason,candidate_raw_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic}=value;
-  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic};
+  // These additive presentation fields are optional, not acceptance gates.
+  const duration_ms=integer(value.duration_ms)?value.duration_ms:null;
+  const model_score_ppm=status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
+  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,model_score_ppm};
 }
 function envelope(value,meter){if(!object(value)||typeof meter!=='string'||!idPattern.test(meter)||value.meter_id!==meter)throw new Error('mismatched meter history');}
 const futureScheduleStates=new Set(['scheduled','retry_wait','corroboration_wait']);
@@ -87,11 +96,11 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const t=(de,en)=>language==='de'?de:en;
   const panel=node('div',undefined,'content reading-panel');
   const heading=node('div',undefined,'history-heading');
-  heading.append(node('h2',history?t('Verlauf','History'):t('Messstatus','Reading status')));
+  if(history)heading.append(node('h2',t('Verlauf','History')));
   const refresh=history?control(t('Aktualisieren','Refresh'),()=>load()):null;if(refresh)heading.append(refresh);
   const content=node('div',undefined,'history-content');
   const status=node('p','', 'muted small reading-load-status');status.setAttribute('role','status');
-  panel.append(heading,status,content);
+  if(history)panel.append(heading);panel.append(status,content);
   const path='/api/v1/meters/'+encodeURIComponent(meterId);
   const current=()=>panel.isConnected&&isCurrent();
   const volume=value=>volumeText(value,language),time=value=>timestampText(value,language);
@@ -107,57 +116,34 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     const reasons={paused:t('Geplante Messungen sind deaktiviert.','Scheduled measurements are paused.'),running:t('Ein Messversuch läuft bereits.','A measurement attempt is already running.'),due:t('Ein geplanter Messversuch ist bereits fällig.','A scheduled measurement attempt is already due.'),retry_wait:t('Eine Wiederholung ist bereits geplant.','A retry is already scheduled.'),corroboration_wait:t('Ein weiterer Messversuch ist bereits geplant.','A corroborating measurement attempt is already scheduled.')};
     return lastSnapshot?.schedule_source==='live'&&Object.hasOwn(reasons,lastSnapshot.schedule.state)?reasons[lastSnapshot.schedule.state]:t('Betriebsstatus nicht verfügbar.','Acquisition status unavailable.');
   };
-  const legacyPausedBadge=node('span',t('Geplante Messungen deaktiviert','Scheduled measurements paused'),'history-status is-neutral');legacyPausedBadge.hidden=true;
-  const scheduleStatus=node('section',undefined,'schedule-status');scheduleStatus.setAttribute('aria-label',t('Nächster geplanter Messversuch','Next planned measurement attempt'));
-  const scheduleHeading=node('h3',t('Nächster geplanter Messversuch','Next planned measurement attempt'));
+  const scheduleStatus=node('section',undefined,'schedule-status');scheduleStatus.setAttribute('aria-label',t('Nächste Messung','Next reading'));
+  const scheduleHeading=node('h3',t('Nächste Messung','Next reading'));
   const scheduleState=node('p','', 'schedule-state');scheduleState.setAttribute('aria-live','polite');
-  const scheduleDetail=node('p','', 'muted small schedule-detail');
   const scheduleTime=node('p','', 'muted small schedule-time');
-  scheduleStatus.append(scheduleHeading,scheduleState,scheduleDetail,scheduleTime);
-  const modelStatus=node('p',t('Messmodell wird geprüft.','Checking measurement model.'),'muted small operational-model-status');
-  modelStatus.setAttribute('aria-live','polite');
-  let modelPending=false;
-  async function refreshModelStatus(){
-    if(history||modelPending||!current())return;
-    modelPending=true;
-    try{
-      const meta=operationalMetadata(await request('/api/v1/recognition-engine','GET'));
-      if(!current())return;
-      if(!meta){modelStatus.textContent=t('Keine freigegebene V2-Messrichtlinie gemeldet. Versuche können reine Diagnosen bleiben.','No approved V2 measurement policy reported. Attempts may remain diagnostic only.');return;}
-      const scope=t('Nur acht bestätigte Walzen ohne Zeiger; jede Messung muss alle Prüfungen bestehen.','Eight confirmed rollers without dials only; each reading must pass all checks.');
-      const ready=!meta.available?t('V2-Messmodell ausgefallen. Keine neuen V2-Messwerte möglich.','V2 measurement model unavailable. No new V2 readings possible.'):
-        meta.clock_ready?t('V2-Messrichtlinie aktiv; Zeitkontinuität bereit.','V2 measurement policy active; clock continuity ready.'):
-        t('V2-Messmodell vorhanden. Zeitprüfung läuft oder wurde unterbrochen; Host-Zeitsynchronisation prüfen.','V2 measurement model available. Clock continuity is warming up or interrupted; check host time synchronization.');
-      modelStatus.textContent=ready+' '+scope+' ('+meta.policy_id+')';
-    }catch{if(current())modelStatus.textContent=t('Status des Messmodells nicht verfügbar.','Measurement model status unavailable.');}
-    finally{modelPending=false;}
-  }
+  scheduleStatus.append(scheduleHeading,scheduleState,scheduleTime);
   const manualStatus=node('p','', 'muted small reading-request-status');manualStatus.setAttribute('role','status');
   const section=(title,className='section')=>{const el=node('section',undefined,className);el.append(node('h2',title));return el;};
   const line=(label,value)=>node('p',`${label}: ${value}`,'small');
-  function durationText(ms){
-    const parts=[];let remaining=ms;
-    for(const [unit,de,en] of [[86400000,'T','d'],[3600000,'Std.','h'],[60000,'Min.','min']]){
-      const count=Math.floor(remaining/unit);remaining%=unit;if(count)parts.push(count+' '+t(de,en));
-    }
-    if(remaining||!parts.length){const secs=new Intl.NumberFormat(locale,{maximumFractionDigits:3,useGrouping:false}).format(remaining/1000);parts.push(secs+' '+t('Sek.','sec'));}
-    return parts.join(' ');
+  function updateManualButton(){
+    if(!manualButton)return;
+    const busy=manualPending||lastSnapshot?.schedule.state==='running';
+    manualButton.disabled=!manualAvailable()||manualPending||pending;
+    manualButton.setAttribute('aria-busy',String(busy));
+    manualButton.title=manualTitle();
   }
   function updateSchedule(schedule){
     const labels={paused:t('Pausiert','Paused'),unavailable:t('Nicht verfügbar','Unavailable'),running:t('Läuft','Running'),due:t('Fällig','Due'),scheduled:t('Geplant','Scheduled'),retry_wait:t('Warte auf Wiederholung','Waiting to retry'),corroboration_wait:t('Warte auf weiteren Messversuch','Waiting for corroboration')};
-    const future=futureScheduleStates.has(schedule.state);
-    if(scheduleState.textContent!==labels[schedule.state])scheduleState.textContent=labels[schedule.state];
-    scheduleDetail.textContent=future?t('Noch '+durationText(schedule.next_attempt_in_ms)+' beim letzten Statusabruf.','Remaining at last status read: '+durationText(schedule.next_attempt_in_ms)+'.'):
-      t('Der Zeitplan allein ist keine bestätigte Messung.','The schedule alone is not a confirmed reading.');
-    scheduleTime.textContent=future?(schedule.next_attempt_at_ms===null?t('Server-Uhrzeit nicht verfügbar.','Server clock unavailable.'):
-      t('Server-Uhrzeit (ungefähr, nicht qualifiziert; lokale Anzeige): ','Server clock (approximate, not qualified; local display): ')+time(schedule.next_attempt_at_ms))+' '+t('Keine bestätigte Messung.','Not a confirmed reading.') : '';
-    legacyPausedBadge.hidden=lastSnapshot?.schedule_source!=='legacy'||paused!==true;
+    const state=lastSnapshot?.schedule_source==='legacy'&&paused===true?'paused':schedule.state;
+    if(scheduleState.textContent!==labels[state])scheduleState.textContent=labels[state];
+    scheduleTime.textContent=futureScheduleStates.has(schedule.state)?scheduleTimeText(schedule.next_attempt_at_ms,language)??t('Uhrzeit nicht verfügbar','Time unavailable'):'';
+    // The local displayed time is a scheduler projection, never a reading.
+    scheduleTime.title=schedule.next_attempt_at_ms===null?'':t('Ungefährer geplanter Zeitpunkt','Approximate scheduled time');
     if(lastSnapshot?.schedule_source==='live'&&schedule.state!=='unavailable'&&onAcquisitionStatus)onAcquisitionStatus(schedule.state!=='paused');
-    if(manualButton){manualButton.disabled=!manualAvailable()||manualPending||pending;manualButton.title=manualTitle();}
+    updateManualButton();
   }
   function displaySnapshot(next){
     // Schedule readback changes continuously even when the evidence does not.
-    // Preserve the expanded last attempt, selected image and scroll on a
+    // Preserve the selected image and scroll on a
     // schedule-only change rather than replacing the entire overview.
     const {schedule:nextSchedule,schedule_source:nextSource,...nextEvidence}=next;
     const {schedule:oldSchedule,schedule_source:oldSource,...oldEvidence}=lastSnapshot??{};
@@ -182,11 +168,11 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     const icon=node('span',kind==='confirmed'?'✓':kind==='diagnostic'?'!':kind==='error'?'×':'–','status-icon');icon.setAttribute('aria-hidden','true');
     el.append(icon,attemptLabel(a));return el;
   }
-  function imageFigure(attempt,kind){
+  function imageFigure(attempt,kind,showHeading=true){
     const label=kind==='original'?t('Originalbild','Original image'):t('Erkennungs-Markierungen','Recognition overlay');
     const figure=node('figure',undefined,'attempt-image');const img=node('img');img.alt=label;
     img.addEventListener('error',()=>figure.replaceChildren(node('p',t('Bild nicht mehr verfügbar.','Image no longer available.'),'muted small')),{once:true});
-    figure.append(node('figcaption',label),img);
+    if(showHeading)figure.append(node('figcaption',label));figure.append(img);
     img.src=resourceUrl(path+'/attempts/'+encodeURIComponent(attempt.observation_id)+'/diagnostic/'+kind);
     return figure;
   }
@@ -203,9 +189,9 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     const segmented=node('div',undefined,'segmented'),picture=node('div',undefined,'reading-image');
     const original=control(t('Original','Original'),()=>choose('original'));
     const overlay=control(t('Erkennung','Recognition'),()=>choose('overlay'));
-    function choose(kind){original.setAttribute('aria-pressed',String(kind==='original'));overlay.setAttribute('aria-pressed',String(kind==='overlay'));picture.replaceChildren(imageFigure(a,kind));}
+    function choose(kind){original.setAttribute('aria-pressed',String(kind==='original'));overlay.setAttribute('aria-pressed',String(kind==='overlay'));picture.replaceChildren(imageFigure(a,kind,false));}
     segmented.append(original,overlay);head.append(segmented);choose('overlay');block.append(picture);
-    const caption=node('div',undefined,'photo-caption');caption.append(node('span',t('Versuch: ','Attempt: ')+time(a.completed_at_ms),'muted small'),badge(a));block.append(caption);
+    const caption=node('div',undefined,'photo-caption');caption.append(node('span',time(a.completed_at_ms),'muted small'),badge(a));block.append(caption);
     if(previous)block.append(node('p',t('Der jüngste Versuch hat kein Bild. Dieses Bild stammt aus einem früheren Versuch.','The latest attempt has no image. This image belongs to an earlier attempt.'),'muted small'));
     return block;
   }
@@ -228,29 +214,34 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   }
   function overview(v){
     const grid=node('div',undefined,'overview-a'),summary=node('div',undefined,'reading-summary');
-    const last=section(t('Letzte bestätigte Messung','Last confirmed reading'));
+    const last=section(t('Letzte Messung','Last reading'));
     const readoutActions=node('div',undefined,'readout-actions');
-    const r=v.last_accepted;
+    const r=v.last_accepted,a=v.latest_attempt;
     if(r){last.append(node('p',t('Fortlaufende Gesamtsumme','Continuous cumulative total'),'readout-label'));readoutActions.append(node('p',volume(r.total_m3),'readout'));}
     else readoutActions.append(node('p',t('Noch keine bestätigte Messung','No confirmed reading yet'),'readout empty'));
-    manualButton=control(t('Jetzt Messwert aktualisieren','Update reading now'),()=>requestNow());manualButton.className='primary';manualButton.disabled=!manualAvailable()||manualPending||pending;
+    manualButton=control(t('Jetzt Messwert aktualisieren','Update reading now'),()=>requestNow());manualButton.className='primary reading-update';
+    const spinner=node('span',undefined,'reading-spinner');spinner.setAttribute('aria-hidden','true');manualButton.prepend(spinner);
     const action=node('div',undefined,'reading-now');action.append(manualButton);
-    manualButton.title=manualTitle();
+    updateManualButton();
     readoutActions.append(action);last.append(readoutActions,manualStatus);
-    if(r)last.append(line(t('Rohstand am Zähler','Raw meter display'),volume(r.raw_m3)),line(t('Letzter gültiger Messzeitpunkt','Last valid reading time'),time(r.observed_at_ms)));
-    if(r?.operational_policy_id===V2_OPERATIONAL_POLICY)last.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));
-    summary.append(last);
-    const a=v.latest_attempt;
-    const meterStatus=node('div',undefined,'attempt-status');
-    meterStatus.append(legacyPausedBadge);
-    meterStatus.append(badge(a));
-    if(a)meterStatus.append(node('p',reasonText(a.reason,language),'small'),node('p',time(a.completed_at_ms),'muted small'));
-    summary.append(meterStatus,scheduleStatus,modelStatus);
-    if(a){
-      if(a.status!=='accepted')summary.append(opticalBlock(a));
-      const attempt=node('details',undefined,'last-attempt');attempt.append(node('summary',t('Letzter Versuch','Latest attempt')));attempt.append(attemptDetails(a));
-      if(onHistory)attempt.append(control(t('Im Verlauf anzeigen','View in history'),()=>{if(current())onHistory();}));summary.append(attempt);
-    }else summary.append(node('p',t('Prüfe in Konfiguration > Betrieb, ob geplante Messungen aktiviert sind. Ein Versuch wird erst nach bestandenen Prüfungen als Messung gespeichert.','In Configuration > Operation, check whether scheduled measurements are enabled. An attempt is accepted only after it passes all checks.'),'muted small'));
+    if(r){
+      last.append(line(t('Messzeitpunkt','Reading time'),time(r.observed_at_ms)));
+      // A real accepted event is authoritative; only its exact accepted
+      // attempt can supply elapsed time. Never use a later attempt's duration.
+      const matching=[a,v.latest_diagnostic].find(attempt=>attempt?.status==='accepted'&&attempt.observation_id===r.observation_id);
+      const elapsed=matching?.duration_ms??null;
+      const success=t('Erfolgreiche Messung','Successful reading')+(elapsed===null?'':t(' (Dauer ',' (Duration ')+elapsed+' ms)');
+      const mark=node('p',undefined,'reading-success is-confirmed');const icon=node('span','✓','status-icon');icon.setAttribute('aria-hidden','true');mark.append(icon,success);last.append(mark);
+    }
+    if(a&&a.status!=='accepted'){
+      const notice=node('p',undefined,'attempt-status current-attempt-note');
+      notice.append(badge(a),node('span',reasonText(a.reason,language),'current-attempt-reason'));
+      if(r)notice.append(node('span',t('Letzte bestätigte Messung unverändert','Last confirmed reading unchanged'),'current-attempt-reason'));
+      last.append(notice);
+    }else if(a&&(!r||a.observation_id!==r.observation_id)){
+      last.append(node('p',t('Bestätigter Versuch (Messwert nicht verfügbar)','Accepted attempt (reading unavailable)'),'muted small'));
+    }
+    summary.append(last,scheduleStatus);
     if(v.resume_required)summary.append(node('p',t('Manuelle Wiederaufnahme in der Konfiguration erforderlich. Der letzte bestätigte Stand bleibt erhalten.','Manual resume is required in configuration. The last confirmed reading remains unchanged.'),'notice'));
     const diagnostic=a?.has_diagnostic?a:v.latest_diagnostic;
     grid.append(summary,photoBlock(diagnostic,!!(diagnostic&&diagnostic.observation_id!==a?.observation_id)));
@@ -285,9 +276,18 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       // Only a matching attempt supplies its reason. Never manufacture an
       // acceptance reason for a historical reading whose attempt was pruned.
       const reason=a&&(!r||a.status==='accepted')?reasonText(a.reason,language):'';
-      header.append(eventBadge,node('span',reason,'history-reason muted'),node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
+      header.append(eventBadge,node('span',reason,'history-reason muted'));
+      const modelScore=r&&a?.status==='accepted'&&a.model_score_ppm!==null&&r.operational_policy_id===V2_OPERATIONAL_POLICY;
+      const modelScoreExplanation=t('Niedrigster Rohscore der Ziffernerkennung; keine kalibrierte Wahrscheinlichkeit oder Sicherheitsgarantie.','Lowest raw digit-model score; not a calibrated probability or safety guarantee.');
+      if(modelScore){
+        const score=new Intl.NumberFormat(locale,{maximumFractionDigits:2}).format(a.model_score_ppm/10000)+' / 100';
+        const label=node('span',t('Modellscore','Model score')+' '+score,'history-model-score muted');
+        label.title=modelScoreExplanation;label.setAttribute('aria-label',label.textContent+'. '+modelScoreExplanation);header.append(label);
+      }
+      header.append(node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
+      const chevron=node('span',undefined,'history-chevron');chevron.setAttribute('aria-hidden','true');header.append(chevron);
       row.append(header);
-      if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if(r.operational_policy_id===V2_OPERATIONAL_POLICY)detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));row.append(detail);}
+      if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if(r.operational_policy_id===V2_OPERATIONAL_POLICY)detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));row.append(detail);}
       if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a));}
       list.append(row);
     }
@@ -296,7 +296,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   }
   async function requestNow(){
     if(!current()||!manualAvailable()||manualPending||pending||!lastSnapshot)return;
-    manualPending=true;clearTimeout(timer);manualButton.disabled=true;
+    manualPending=true;clearTimeout(timer);updateManualButton();
     manualStatus.textContent=t('Messversuch wird angefordert.','Requesting a measurement attempt.');
     let scheduled=false;
     try{
@@ -332,19 +332,19 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       manualStatus.textContent=scheduled?t('Angefordert; Messstatus konnte nicht geladen werden. Er wird automatisch erneut abgerufen.','Requested; reading status could not be loaded. An automatic status retry follows.'):
         error?.status===409?t('Anforderung nicht verfügbar. Prüfe die Konfiguration, den laufenden Versuch oder die Zeitplanung.','Request unavailable. Check configuration, an ongoing attempt, or scheduling.'):
         t('Anforderung nicht bestätigt. Messstatus prüfen, bevor du es erneut versuchst.','Request not confirmed. Check the reading status before retrying.');
-    }}finally{manualPending=false;if(current()){manualButton.disabled=!manualAvailable();scheduleRefresh();}}
+    }}finally{manualPending=false;if(current()){updateManualButton();scheduleRefresh();}}
   }
   function scheduleRefresh(){clearTimeout(timer);if(!history)timer=setTimeout(()=>{if(current()&&!document.hidden)load();else if(current())scheduleRefresh();},30000);}
   async function load(){
     if(!current()||pending||manualPending)return;
-    pending=true;clearTimeout(timer);refreshModelStatus();if(manualButton)manualButton.disabled=true;if(refresh)refresh.disabled=true;if(history||!lastSnapshot)status.textContent=t('Wird geladen.','Loading.');
+    pending=true;clearTimeout(timer);updateManualButton();if(refresh)refresh.disabled=true;if(history||!lastSnapshot)status.textContent=t('Wird geladen.','Loading.');
     try{
       const value=await request(path+(history?'/history?limit=100':'/reading'));
       if(!current())return;
       if(history)histories(historySnapshot(value,meterId));else displaySnapshot(readingSnapshot(value,meterId));
       status.textContent='';
     }catch{if(current()){lastSnapshot=null;content.replaceChildren();status.textContent=history?t('Messdaten konnten nicht geladen werden. Bitte aktualisieren.','Reading data could not be loaded. Please refresh.'):t('Messdaten konnten nicht geladen werden. Der Status wird automatisch erneut abgerufen.','Reading data could not be loaded. An automatic status retry follows.');}}
-    finally{pending=false;if(current()){if(manualButton)manualButton.disabled=!manualAvailable()||manualPending;if(refresh)refresh.disabled=false;scheduleRefresh();}}
+    finally{pending=false;if(current()){updateManualButton();if(refresh)refresh.disabled=false;scheduleRefresh();}}
   }
   queueMicrotask(load);return panel;
 }
