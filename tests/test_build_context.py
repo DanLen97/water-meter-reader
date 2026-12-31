@@ -5,6 +5,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 PUBLIC_BUILD_FILES = {
     "Dockerfile",
+    "water_meter_reader/start.py",
     "requirements.txt",
     "reader/__init__.py",
     "reader/app.py",

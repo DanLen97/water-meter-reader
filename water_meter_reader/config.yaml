@@ -1,0 +1,37 @@
+name: Water Meter Reader
+version: "0.1.0"
+slug: water_meter_reader
+description: Local mechanical water-meter diagnostics and conservative reading validation.
+url: https://github.com/DanLen97/water-meter-reader
+arch:
+  - amd64
+  - aarch64
+homeassistant: "2026.12.0"
+stage: experimental
+startup: application
+boot: manual
+init: true
+timeout: 90
+ingress: true
+ingress_port: 8080
+ingress_stream: true
+panel_admin: true
+panel_title: Water Meter Reader
+panel_icon: mdi:water-pump
+host_network: false
+homeassistant_api: false
+hassio_api: false
+auth_api: false
+docker_api: false
+full_access: false
+apparmor: true
+watchdog: tcp://[HOST]:8080
+map:
+  - type: app_config
+    path: /opt/wmr-model-package
+    read_only: true
+options:
+  model_manifest_sha256: ""
+schema:
+  model_manifest_sha256: str
+image: ghcr.io/danlen97/water-meter-reader-haos
