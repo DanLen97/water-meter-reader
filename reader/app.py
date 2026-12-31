@@ -27,6 +27,8 @@ from .roller import DigitEngine
 from .tesseract_roller import TesseractDigitEngine
 from .wheel_phase import WheelPhaseEngine, UnavailableWheelPhaseEngine
 from .window_model import WindowDiagnosticModel, configured_window_model
+from .model_package import MANIFEST_ENV as WINDOW_MANIFEST_ENV
+from .phase_model import PHASE_MANIFEST_ENV, configured_phase_model
 from .operational_identity import approved_operational_identity, operational_layout_supported
 from .configuration import ConfigurationConflict
 from .scheduler_runtime import AcquisitionRuntime, WindowDiagnosticVision, system_sample
@@ -172,6 +174,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     recognition_engine = digit_engine if digit_engine is not None else TesseractDigitEngine(
         Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata"))
     wheel_engine = phase_engine if phase_engine is not None else UnavailableWheelPhaseEngine()
+    packaged_phase = None
     # Only the normal, loader-owned exact reviewed package may activate the
     # operational policy. Explicit injection remains a separate test seam;
     # other packages and manual diagnostics never authorize production output.
@@ -218,6 +221,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @asynccontextmanager
     async def lifespan(_app):
         nonlocal runtime, window_model, mqtt_runtime, readings, operational_identity, host_sampler
+        nonlocal packaged_phase, wheel_engine
         # A restarted lifespan must not retain old authority if the package or
         # clock policy is unavailable this time.
         readings=ReadingStore(store,retention)
@@ -229,7 +233,16 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         mqtt_runtime=None;mqtt_task=None
         try:
             if owns_window_model:
-                window_model = await run_in_threadpool(configured_window_model)
+                # The operator explicitly chooses exactly one local package.
+                # A conflicting or invalid configuration never falls back to
+                # another model, including the approved operational V2.
+                if os.environ.get(PHASE_MANIFEST_ENV):
+                    if not os.environ.get(WINDOW_MANIFEST_ENV):
+                        packaged_phase = await run_in_threadpool(configured_phase_model)
+                        if packaged_phase is not None:
+                            wheel_engine = packaged_phase
+                else:
+                    window_model = await run_in_threadpool(configured_window_model)
             recognize=(scheduled_recognize if scheduled_recognize is not None else
                        (WindowDiagnosticVision(window_model) if window_model is not None else PhaseVision(UnavailableWheelPhaseEngine())))
             sample=scheduled_sample
@@ -291,9 +304,15 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                     if mqtt_task is not None:
                         await mqtt_task
                 finally:
-                    if owns_window_model and window_model is not None:
-                        await run_in_threadpool(window_model.close)
-                        window_model=None
+                    try:
+                        if owns_window_model and window_model is not None:
+                            await run_in_threadpool(window_model.close)
+                            window_model=None
+                    finally:
+                        if packaged_phase is not None:
+                            await run_in_threadpool(packaged_phase.close)
+                            packaged_phase=None
+                            wheel_engine=UnavailableWheelPhaseEngine()
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None,
                   redirect_slashes=not haos_ingress)
@@ -383,9 +402,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
 
     @app.get("/api/v1/recognition-engine")
     def recognition_engine_status():
-        available=window_model is not None and window_model.available
+        selected=window_model if window_model is not None else packaged_phase
+        available=selected is not None and selected.available
         result={"phase":{"available":available,
-                         "model_id":window_model.model_id if available else None,
+                         "model_id":selected.model_id if available else None,
                          "diagnostic_only":True},
                 "stock":{"available":True,"diagnostic_only":True}}
         # Explicit saved-reference tests remain diagnostic even when the

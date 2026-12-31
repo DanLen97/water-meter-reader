@@ -6,7 +6,7 @@ import math
 from PIL import Image
 
 from .calibration import confirmed_resolution_ml
-from .dials import AngleEvidence,DialCalibration,recognize_dial
+from .dials import AngleEvidence,DialCalibration,PointerAngleEngine,detect_angle,recognize_dial
 from .region_crop import confirmed_geometry,crop_region,pixel_point
 
 @dataclass(frozen=True)
@@ -32,7 +32,8 @@ class CalibratedDialBatch:
     resolution_ml: int                # least configured display place, whole geometry
     reason: str
 
-def recognize_calibrated_dials(aligned: Image.Image | None,configuration:dict) -> CalibratedDialBatch:
+def recognize_calibrated_dials(aligned: Image.Image | None,configuration:dict, *,
+                               angle_engine: PointerAngleEngine = detect_angle) -> CalibratedDialBatch:
     """Candidate evidence for each confirmed dial on a canonical RGB image.
 
     The caller MUST supply either a verified, oriented saved reference for
@@ -68,7 +69,8 @@ def recognize_calibrated_dials(aligned: Image.Image | None,configuration:dict) -
                 center=tuple((v+.5)*scale-.5 for v in center)
                 zero=tuple((v+.5)*scale-.5 for v in zero)
             try:
-                observation=recognize_dial(crop,DialCalibration(center,zero,cw,multiplier,multiplier))
+                observation=recognize_dial(crop,DialCalibration(center,zero,cw,multiplier,multiplier),
+                                           angle_engine=angle_engine)
                 reason=observation.reason
             except ValueError:
                 # Geometrically valid calibration may still be too small for

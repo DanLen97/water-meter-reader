@@ -13,6 +13,7 @@ from .roller import DigitEngine, EngineUnavailable, RollerPolicy
 from .wheel_phase import WheelPhaseEngine, PhaseEngineUnavailable, PhasePolicy
 from .wheel_phase_calibration import recognize_reference_wheel_phases
 from .window_model import WindowDiagnosticModel
+from .phase_model import PackagedPhaseModel
 from .vision import oriented_image
 from .calibration import CalibrationError
 
@@ -34,6 +35,8 @@ class _DeadlinePhaseEngine:
     def infer(self, cell, context):
         if time.monotonic() >= self.deadline:
             raise PhaseEngineUnavailable("Diagnostic deadline")
+        if isinstance(self.engine, PackagedPhaseModel):
+            return self.engine.infer(cell, context, self.deadline)
         return self.engine.infer(cell, context)
 
 
@@ -100,5 +103,7 @@ def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
         })
     return {"meter_id":configuration["id"],"revision":configuration["revision"],
             "reference_digest":reference.digest,"engine":selected_engine,
-            "model_id":window_model.model_id if selected_engine=="phase" and window_model is not None else None,
+            "model_id":(window_model.model_id if window_model is not None else
+                        phase_engine.model_id if isinstance(phase_engine, PackagedPhaseModel) else None)
+                        if selected_engine=="phase" else None,
             "diagnostic_only":True,"regions":regions}

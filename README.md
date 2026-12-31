@@ -10,7 +10,7 @@ The reader runs as a standalone Docker/Compose service with a local browser setu
 2. From the repository directory, run `docker compose up --build --wait`.
 3. Open <http://127.0.0.1:8080/> and configure your camera and meter. Home Assistant is disabled by default (globally and for each new meter). Local diagnostics work without MQTT.
 
-For the local V2 roller model, use the [verified model-package setup](docs/development.md#local-v2-model-package). The exact approved V2 package permits normal guarded local measurement attempts for eight confirmed rollers without dials, subject to the model, clock and consensus policy. Home Assistant output still requires separate explicit opt-in. See the [model card](docs/model-card.md) and [training recipe](docs/model-training.md) for model evidence and provenance.
+For the local V2 roller model, use the [verified model-package setup](docs/development.md#local-v2-model-package). The exact approved V2 package permits normal guarded local measurement attempts for eight confirmed rollers without dials, subject to the model, clock and consensus policy. Home Assistant output still requires separate explicit opt-in. See the [model card](docs/model-card.md) and [training recipe](docs/model-training.md) for model evidence and provenance. See [compatible local model package contracts](docs/model-packages.md) for alternative diagnostic models.
 
 ## Home Assistant OS app (experimental)
 

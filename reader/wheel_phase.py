@@ -129,8 +129,11 @@ def recognize_wheel_phase(
     total=math.fsum(masses)
     # Paired-network scores need not sum to one. Preserve missing mass and
     # never inflate a weak optical guess by softmax or division by total.
-    if not 0<total<=1.000001:
+    if not 0<=total<=1.000001:
         return WheelPhaseEvidence("unreadable","invalid_phase_distribution")
+    if total==0:
+        return WheelPhaseEvidence("uncertain","low_phase_mass",group_mass=0.,
+                                  missing_mass=1.,masses=masses)
     missing=max(0.,1-total)
     top=max(range(100),key=masses.__getitem__)
     classes=[]
@@ -140,6 +143,9 @@ def recognize_wheel_phase(
     kind,d,mass=max(classes,key=lambda entry:entry[2])
     if mass>1:
         return WheelPhaseEvidence("unreadable","invalid_phase_distribution")
+    if sum(value==masses[top] for value in masses)!=1:
+        return WheelPhaseEvidence("uncertain","phase_peak_disagrees",group_mass=mass,
+                                  missing_mass=missing,masses=masses)
     # Fixed experimental .8 options alongside strict evidence. Only when
     # actual peak and grouped mass agree. Never promote these to candidate.
     exp_candidate=exp_adjacent=exp_phase=None
