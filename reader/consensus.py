@@ -9,8 +9,9 @@ from enum import StrEnum
 from typing import Literal
 
 from .volume import MAX_VOLUME_ML
-from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY
 from .physics_context import bound_proof
+from .last_center import bound_proof as bound_last_center_proof
 
 _MS_PER_HOUR = 3_600_000
 _PPM_MAX = 1_000_000
@@ -188,7 +189,7 @@ class Policy:
             raise ValueError("Policy requires explicit positive quality thresholds")
         if self.min_spacing_ms * (self.frame_count - 1) > self.max_burst_span_ms:
             raise ValueError("Burst timing policy cannot permit the required captures")
-        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id):
+        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id):
             raise ValueError("Unknown operational evidence policy")
 
 
@@ -247,7 +248,7 @@ def _valid_observed_time(value: object) -> bool:
 
 
 def _compose_frame(layout: Layout, frame: Frame, policy: Policy, assisted_places=()) -> CompleteCandidate | Reason:
-    operational = policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id)
+    operational = policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id)
     if operational:
         # Narrow static raw-digit contract: no dials, guessed carry, wrap,
         # calibrated alignment score or calibrated digit confidence. Static
@@ -379,7 +380,7 @@ def _corroborates(provisional: Provisional | None, snapshot: Snapshot, layout: L
 
 
 def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy: Policy,
-                   provisional: Provisional | None = None, *, physics_context=None) -> Decision:
+                   provisional: Provisional | None = None, *, physics_context=None,last_center_context=None) -> Decision:
     """Evaluate complete coherent captures against the prior confirmed value.
 
     The acquisition seam supplies fresh, independently captured IDs/timestamps.
@@ -408,6 +409,25 @@ def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy:
     if _same_provisional_context(provisional, snapshot, layout, policy) and any(
             frame.capture_id in provisional.capture_ids for frame in attempt.frames):
         return reject(Reason.REPLAY)
+    if policy.adapter_policy_id==V2_LAST_CENTER_POLICY.policy_id:
+        if physics_context is not None or provisional is not None:return reject(Reason.REGION_UNRESOLVED)
+        partial=bound_last_center_proof(last_center_context,snapshot,layout,attempt,policy)
+        if partial is None:return reject(Reason.REGION_UNRESOLVED)
+        # One actual complete frame only; the partial image proves its prefix,
+        # not a raw reading. The native envelope has consumed BOTH captures.
+        frame=attempt.frames[partial.complete_index]
+        candidate=_compose_frame(layout,frame,policy)
+        if isinstance(candidate,Reason):return reject(candidate)
+        if candidate.raw_ml!=partial.raw_ml:return reject(Reason.REGION_SIGNIFICANCE)
+        candidates.append(candidate)
+        delta=candidate.raw_ml-prior.raw_ml
+        if not _within_flow(delta,frame.observed_at_ms-prior.observed_at_ms,policy):
+            return reject(Reason.BACKWARD if delta<0 else Reason.FLOW)
+        if prior.total_ml+delta>MAX_VOLUME_ML:return reject(Reason.OVERFLOW)
+        accepted=AcceptedReading(snapshot.meter_id,snapshot.calibration_revision,snapshot.acquisition_revision,
+            candidate.raw_ml,prior.total_ml+delta,frame.observed_at_ms,frame.capture_id,frame.capture_sequence)
+        return Decision(Status.ACCEPTED,Reason.COHERENT,watermark,accepted,candidates=tuple(candidates))
+    if last_center_context is not None:return reject(Reason.REGION_UNRESOLVED)
     proof=None
     if policy.adapter_policy_id==V2_CONTEXT_POLICY.policy_id:
         proof=bound_proof(physics_context,snapshot,layout,attempt,policy)

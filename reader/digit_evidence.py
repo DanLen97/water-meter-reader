@@ -14,8 +14,9 @@ import time
 from PIL import Image, ImageOps
 
 from .images import ImageError, VerifiedJpeg, verify_jpeg
-from .operational_identity import V2_OPERATIONAL_POLICY as IDENTITY,V2_CONTEXT_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY as IDENTITY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY
 from .physics_context import context_proof
+from .last_center import last_center_proof
 from .region_crop import confirmed_geometry, crop_region
 from .window_model import WindowDiagnosticObservation
 
@@ -178,7 +179,7 @@ def parse_frame(encoded):
                        "calibration_revision","acquisition_revision","frame"}:
             return None
         if (not _matches(_UUID,data["meter_id"]) or not _matches(_UUID,data["observation_id"])
-                or data["policy_id"] not in (IDENTITY.policy_id,V2_CONTEXT_POLICY.policy_id) or data["model_id"]!=IDENTITY.model_id or data["model_sha256"]!=IDENTITY.model_sha256
+                or data["policy_id"] not in (IDENTITY.policy_id,V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id) or data["model_id"]!=IDENTITY.model_id or data["model_sha256"]!=IDENTITY.model_sha256
                 or data["manifest_sha256"]!=IDENTITY.manifest_sha256
                 or not _matches(_HASH,data["calibration_revision"]) or not _matches(_HASH,data["acquisition_revision"])):
             return None
@@ -226,6 +227,13 @@ def parse_frame(encoded):
         complete=f["aligned"] and f["center_count"]==8 and len(set(centers))==8 and all(d["reason"] in {"raw_digit","context_supported"} for d in f["digits"])
         if (f["frame_reason"]=="complete")!=complete:return None
         if data["policy_id"]==V2_CONTEXT_POLICY.policy_id and not complete:return None
+        if data["policy_id"]==V2_LAST_CENTER_POLICY.policy_id:
+            if complete:
+                if f["digits"][-1]["raw_score_ppm"]<950_000:return None
+            elif (not f["aligned"] or f["frame_reason"]!="incomplete" or f["center_count"]!=7
+                    or len(set(centers))!=7 or any(d["reason"]!="raw_digit" for d in f["digits"][:7])
+                    or f["digits"][-1]["reason"]!="center_unmatched"):
+                return None
         return data
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError):
         return None
@@ -295,6 +303,9 @@ def evidence_envelope(rows,meter_id,observation_id):
                 or bool(row["has_sheet"])!=frame["has_sheet"]):
             return None
         expected=doc;frames.append(frame)
+    if expected["policy_id"]==V2_LAST_CENTER_POLICY.policy_id:
+        if len(frames)!=2 or {f["frame_reason"] for f in frames}!={"complete","incomplete"}:return None
+        if [d["candidate"] for d in frames[0]["digits"][:7]]!=[d["candidate"] for d in frames[1]["digits"][:7]]:return None
     return {**expected,"frames":frames}
 
 
@@ -320,6 +331,34 @@ def contextualize_retained_frames(rows,evidence):
             d["reason"]="context_supported" if i in frame.assisted_places else "raw_digit"
         doc["policy_id"]=V2_CONTEXT_POLICY.policy_id
         f["frame_reason"]="complete"
+        encoded=_canonical(doc)
+        if parse_frame(encoded) is None:return ()
+        result.append((oid,index,encoded,sheet,len(encoded)+(len(sheet) if sheet else 0)))
+    return tuple(result)
+
+
+def label_last_center_frames(rows,evidence):
+    """Writer-owned provenance annotation, not a reconstruction of a missing digit."""
+    proof=last_center_proof(evidence)
+    if proof is None or len(rows)!=2:return ()
+    result=[]
+    for row,observed in zip(rows,evidence.frames):
+        oid,index,metadata,sheet,size=row
+        doc=parse_frame(metadata)
+        if doc is None or doc["policy_id"]!=IDENTITY.policy_id:return ()
+        frame=doc["frame"]
+        if (frame["capture_digest"]!=observed.digest or frame["capture_sequence"]!=str(observed.sequence)
+                or frame["center_count"]!=observed.center_count or frame["aligned"] is not True
+                or frame["frame_reason"]!=("incomplete" if observed.absent_last_center else "complete")):
+            return ()
+        for digit,actual in zip(frame["digits"],observed.digits):
+            if (digit["reason"],digit["candidate"],digit["raw_score_ppm"],digit["center_presence_ppm"],digit["center_index"])!=(
+                "raw_digit",actual.raw_class,actual.raw_score_ppm,actual.presence_ppm,actual.center_index):return ()
+        if observed.absent_last_center:
+            missing=frame["digits"][-1]
+            if missing["reason"]!="center_unmatched" or any(missing[k] is not None for k in (
+                "candidate","raw_score_ppm","center_presence_ppm","center_index")):return ()
+        doc["policy_id"]=V2_LAST_CENTER_POLICY.policy_id
         encoded=_canonical(doc)
         if parse_frame(encoded) is None:return ()
         result.append((oid,index,encoded,sheet,len(encoded)+(len(sheet) if sheet else 0)))

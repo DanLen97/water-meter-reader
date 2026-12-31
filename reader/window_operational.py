@@ -6,8 +6,11 @@ Raw class scores are model outputs, not calibrated probabilities of accuracy.
 from __future__ import annotations
 
 import math
+from dataclasses import dataclass
 from .consensus import Layout, RegionEvidence
 from .physics_context import Digit
+from .last_center import LAST_MIN_PPM,NORMAL_PPM
+from .wheel_phase import WheelPhaseEvidence
 from .operational_identity import V2_OPERATIONAL_POLICY, approved_operational_identity, operational_layout_supported
 from .window_model import WindowDiagnosticModel, WindowDiagnosticObservation
 
@@ -64,3 +67,56 @@ def operational_regions(observations,configuration,layout):
     if digits is None or any(d.raw_score_ppm<900_000 for d in digits):return None
     return tuple(RegionEvidence(r.id,d.raw_class*r.weight_ml,None,"resolved",raw_score_ppm=d.raw_score_ppm)
                  for r,d in zip(layout.regions,digits))
+
+
+
+@dataclass(frozen=True)
+class LastCenterObservation:
+    digits: tuple[Digit,...]
+    center_count: int
+    absent_last_center: bool
+    absence_reason: str | None
+
+
+def last_center_observations(observations,configuration,layout):
+    """Actual exact raw optical evidence; no recognition fallback or digit fill.
+
+    A seven-center result must account for all seven centers in seven
+    leading configured regions, leaving genuinely no center for the last.
+    Off-center and extra/ambiguous centers cannot be silently discarded.
+    """
+    if not operational_layout_supported(configuration) or not isinstance(layout,Layout):return None
+    configured=configuration["digits"]
+    if tuple((r.id,r.weight_ml,r.kind) for r in layout.regions)!=tuple(
+            (r["id"],10**(r["exponent"]+6),"roller") for r in configured):return None
+    if type(observations) is not tuple or len(observations)!=8:return None
+    by_id={}
+    for item in observations:
+        if type(item) is not WindowDiagnosticObservation or type(item.region_id) is not str or item.region_id in by_id:
+            return None
+        by_id[item.region_id]=item
+    if set(by_id)!={r["id"] for r in configured}:return None
+    ordered=tuple(by_id[r["id"]] for r in configured)
+    count=ordered[0].center_count
+    if type(count) is not int or count not in (7,8):return None
+    digits=[];seen=set()
+    for i,(item,region) in enumerate(zip(ordered,configured)):
+        if type(item.exponent) is not int or item.exponent!=region["exponent"] or type(item.center_count) is not int or item.center_count!=count:
+            return None
+        if count==7 and i==7:
+            if (not isinstance(item.evidence,WheelPhaseEvidence) or item.evidence.status!="unreadable"
+                    or item.evidence.reason!="window_center_unmatched"
+                    or any(v is not None for v in (item.raw_candidate,item.raw_confidence,item.raw_top_score,item.raw_reason,
+                                                    item.center_presence,item.center_index))):
+                return None
+            continue
+        if (type(item.raw_candidate) is not int or not 0<=item.raw_candidate<=9
+                or item.raw_reason!="visible_digit" or item.raw_top_score!=item.raw_confidence
+                or not _score(item.raw_confidence,.95 if i==7 else .9) or not _score(item.center_presence,.75)
+                or type(item.center_index) is not int or not 0<=item.center_index<96 or item.center_index in seen):
+            return None
+        score=math.floor(item.raw_confidence*1_000_000)
+        if score<(LAST_MIN_PPM if i==7 else NORMAL_PPM):return None
+        seen.add(item.center_index)
+        digits.append(Digit(i,item.raw_candidate,score,math.floor(item.center_presence*1_000_000),item.center_index,count))
+    return LastCenterObservation(tuple(digits),count,count==7,ordered[-1].evidence.reason if count==7 else None) if len(digits)==count else None

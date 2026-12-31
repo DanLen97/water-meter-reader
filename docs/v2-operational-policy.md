@@ -84,3 +84,65 @@ physical-meter accuracy or probability calibration is established. An erroneous
 independent anchor, physical reset/backflow, or correlated model error may
 still compromise readings; the host clock synchronization and meter
 monotonic/maximum-flow assumptions remain explicit.
+
+
+## Last-center absent corroboration (#42)
+
+A separate policy, `own-window-rollover-v2-static-burst-last-center-absent-v1`,
+may qualify **one actually complete capture** only when ordinary v1 and
+context-assisted acceptance abstain. It applies only to exactly two fresh
+independent registered captures in the existing pinned eight-roller layout:
+one has all eight distinct matched normal optical centers/classes, each raw
+visible score >=900000 ppm and final roller >=950000 ppm; the other has exactly
+seven distinct high-presence centers, all accounted for in the seven leading
+configured regions, all raw visible scores >=900000 ppm, and the final region
+center genuinely absent. Presence threshold remains 750000 ppm for all
+observed centers. The seven raw leading classes must exactly agree with the
+complete capture. Any extra/off-center/ambiguous/tied/unknown/low-confidence
+center or class, significant missing place, or disagreement abstains. No
+score, class, center or complete candidate is created for the missing place.
+
+This path requires the actual current durable latest accepted event to be the
+same independently qualified v1 anchor (same configuration, source,
+acquisition, calibration, manual event, and continuously ready process local
+clock session/epoch). A contextual or partial-corroboration event cannot
+authorize another exception: **a new fully qualified v1 reading is required**
+first. No initial sample, old unmarked v1 event, restart/readiness loss,
+long-gap, configured rollover, or reachable display wrap qualifies. All
+existing verified acquisition identity, reservation, age, spacing, replay,
+exact original JPEG digest, static alignment, maximum-flow and cumulative
+overflow constraints remain.
+
+The accepted value, capture sequence and UTC observation time are those of
+the **actual complete capture**, whether it occurred first or second. The
+native decision contains exactly one complete candidate; the native capture
+watermark consumes **both** frames and both original digests remain in the
+durable accepted replay fence. The missing last place is not inferred as
+equal to that of the complete capture. If the incomplete capture occurs first,
+the observed prefix must admit at least one resolution-aligned value reachable
+from the confirmed prior at its own time and from which the actual complete
+value is physically reachable by its own later time. This is existence only;
+no such hypothetical value becomes a candidate. The complete capture's exact
+flow inequality is never evaluated using the later partial time. The
+conservative no-wrap guard uses the larger of elapsed UTC and actual
+same-session monotonic elapsed +1 ms, plus a full display resolution.
+
+Schema v11 adds a distinct bounded canonical evidence proof with actual
+original frame scores, completed capture index, digest and proof hash. The
+writer independently re-derives the complete candidate and exact native
+decision under the existing CAS/lease before commit. Clock marker uses actual
+complete capture time. The new provenance and proof are revalidated before
+normal MQTT output (still requires explicit existing global/per-meter enable,
+current exact pinned model/clock/layout and publication lease). No old rows are
+backfilled or promoted; ordinary v1 and #35 policy remain unchanged. The
+optional postcommit evidence worker can omit sheets/detail without affecting
+acceptance. Its partial frame remains **incomplete**, with null last
+candidate/score/presence/index, not an accepted full image. The retained
+original/overlay pair still depicts the actual final capture, which may be
+the partial one; metadata explicitly identifies the complete capture index.
+
+Synthetic evidence validates these constraints, not real meter accuracy.
+One actual high-confidence full image and seven matching leading classes
+provide less least-place corroboration than ordinary v1, hence the independent
+prior and narrow no-chaining policy. Correlated optical errors, incorrect
+independent anchors and wrong physical assumptions remain possible.

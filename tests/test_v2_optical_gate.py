@@ -71,6 +71,27 @@ class OpticalGateTests(unittest.TestCase):
         self.assertIsNone(operational_regions(evidence,{**self.configuration,'dials':[{'id':'dial'}]},self.layout))
         self.assertIsNone(operational_regions(evidence, self.configuration,replace(self.layout,regions=self.layout.regions[1:])))
 
+    def test_last_center_exception_requires_exact_seven_leading_visible_matches(self):
+        from reader.window_operational import last_center_observations
+        full=tuple(replace(d,raw_top_score=d.raw_confidence,raw_reason="visible_digit") for d in observations())
+        # Last center presence equal to the existing normal 0.75 threshold.
+        full=(*full[:-1],replace(full[-1],center_presence=.75))
+        self.assertIsNotNone(last_center_observations(full,self.configuration,self.layout))
+        self.assertIsNone(last_center_observations((*full[:-1],replace(full[-1],raw_confidence=.949999,raw_top_score=.949999)),self.configuration,self.layout))
+        last=replace(full[-1],raw_candidate=None,raw_confidence=None,raw_top_score=None,raw_reason=None,
+            center_index=None,center_presence=None,center_count=7,evidence=WheelPhaseEvidence("unreadable","window_center_unmatched"))
+        partial=tuple(replace(d,center_count=7) for d in full[:-1])+(last,)
+        proof=last_center_observations(partial,self.configuration,self.layout)
+        self.assertTrue(proof.absent_last_center);self.assertEqual(len(proof.digits),7)
+        self.assertIsNone(operational_regions(partial,self.configuration,self.layout))
+        for bad in (replace(last,center_count=8),replace(last,center_index=95),
+                    replace(last,raw_reason="tied_class"),replace(last,raw_top_score=.6),
+                    replace(last,evidence=WheelPhaseEvidence("unreadable","window_center_ambiguous"))):
+            self.assertIsNone(last_center_observations((*partial[:-1],bad),self.configuration,self.layout))
+        first=replace(partial[0],raw_candidate=None,raw_confidence=None,raw_top_score=None,raw_reason=None,center_index=None,
+                      center_presence=None,evidence=WheelPhaseEvidence("unreadable","window_center_unmatched"))
+        self.assertIsNone(last_center_observations((first,*partial[1:-1],replace(full[-1],center_count=7)),self.configuration,self.layout))
+
     def test_integrity_alone_synthetic_or_injected_spec_never_qualifies(self):
         synthetic=model(SyntheticSession());self.assertIsNone(synthetic.verified_spec);self.assertFalse(operational_model_supported(synthetic))
         injected=WindowDiagnosticModel(V2_OPERATIONAL_SPEC,b'synthetic-not-real-model',session_factory=lambda _:SyntheticSession())

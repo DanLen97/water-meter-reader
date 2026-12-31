@@ -18,6 +18,7 @@
 !reader/reading_store.py
 !reader/digit_evidence.py
 !reader/physics_context.py
+!reader/last_center.py
 !reader/scheduler.py
 !reader/scheduler_runtime.py
 !reader/volume.py
