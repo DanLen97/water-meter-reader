@@ -33,7 +33,7 @@ class ReadingApiTests(unittest.TestCase):
             self.assertEqual(client.get(path+"/history?limit=101").status_code,422)
             self.assertEqual(client.get(path+"/history?limit=1&limit=2").status_code,422)
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],10)
             # Simulate the real v4 layout with new tables absent.
             for table in ("reading_diagnostics","reading_attempts","accepted_history","last_accepted",
                           "reading_resumes","reading_state"):
@@ -69,7 +69,7 @@ class ReadingApiTests(unittest.TestCase):
             self.assertEqual(client.get(diagnostic).content,JPEG.data)
             self.assertEqual(client.get(diagnostic.replace("original","overlay")).content,JPEG.data)
         with fixture.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],10)
             self.assertIsNone(db.execute("SELECT optical_hint_ml FROM reading_diagnostics").fetchone()[0])
 
     def test_enable_and_rollover_require_explicit_valid_persisted_configuration(self):

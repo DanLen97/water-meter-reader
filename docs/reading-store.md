@@ -62,3 +62,30 @@ the matching bounded JPEG (0–9, at most 64 KiB), or 404. Both are read-only,
 noncacheable and meter/attempt-scoped. No raw image paths, credentials,
 network or inference are used for readback. Attempt DTO `has_digit_evidence`
 is false when no retained child exists.
+
+
+### Context-assisted V2 events (#35)
+
+Schema v10 adds `reading_context_evidence` (bounded canonical original
+capture/anchor/interval inputs, SHA-256 corruption detection, actual raw minimum)
+and `reading_context_clock` (opaque process session/epoch and actual accepted
+capture monotonic milliseconds). No prior event receives new metadata.
+Context proofs are retained while either the corresponding accepted history or
+attempt row remains; optional image and per-frame diagnostic retention cannot
+erase a current accepted proof. Clock markers follow accepted history, and
+pruning the independent anchor prevents further contextual acceptance.
+
+Ordinary v1 event/attempt DTO fields and the >=900000 ppm `model_score_ppm`
+constraint remain unchanged. Actual contextual acceptance has
+`operational_policy_id="own-window-rollover-v2-static-burst-physics-context-v1"`
+and `context_assisted:true` on the accepted event. The matching attempt has
+`context_assisted:true`, `context_raw_score_ppm` (actual minimum raw model score,
+500001..899999) and `model_score_ppm:null`. It remains an accepted native
+coherent burst with no calibrated quality. Optional retained #34 per-frame
+evidence uses the new exact policy ID, complete frames and
+`context_supported` reason only on actual assisted digits; other raw
+digits keep their original scores and `raw_digit` reason. The writer assigns
+these labels from independently validated proof and discards inconsistent
+optional detail rather than claiming contextual evidence that did not occur.
+The restart/clock-session anchor requirement and proof arithmetic are in
+[v2 operational policy](v2-operational-policy.md#context-assisted-extension-35).

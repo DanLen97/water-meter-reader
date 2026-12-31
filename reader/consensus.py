@@ -9,7 +9,8 @@ from enum import StrEnum
 from typing import Literal
 
 from .volume import MAX_VOLUME_ML
-from .operational_identity import V2_OPERATIONAL_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY
+from .physics_context import bound_proof
 
 _MS_PER_HOUR = 3_600_000
 _PPM_MAX = 1_000_000
@@ -187,7 +188,7 @@ class Policy:
             raise ValueError("Policy requires explicit positive quality thresholds")
         if self.min_spacing_ms * (self.frame_count - 1) > self.max_burst_span_ms:
             raise ValueError("Burst timing policy cannot permit the required captures")
-        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id):
+        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id):
             raise ValueError("Unknown operational evidence policy")
 
 
@@ -245,8 +246,8 @@ def _valid_observed_time(value: object) -> bool:
     return _int_between(value, 0, MAX_VOLUME_ML)
 
 
-def _compose_frame(layout: Layout, frame: Frame, policy: Policy) -> CompleteCandidate | Reason:
-    operational = policy.adapter_policy_id == V2_OPERATIONAL_POLICY.policy_id
+def _compose_frame(layout: Layout, frame: Frame, policy: Policy, assisted_places=()) -> CompleteCandidate | Reason:
+    operational = policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id)
     if operational:
         # Narrow static raw-digit contract: no dials, guessed carry, wrap,
         # calibrated alignment score or calibrated digit confidence. Static
@@ -271,14 +272,15 @@ def _compose_frame(layout: Layout, frame: Frame, policy: Policy) -> CompleteCand
     if len(by_id) != len(frame.regions) or set(by_id) != {region.id for region in layout.regions}:
         return Reason.REGIONS
     total = 0
-    for region in layout.regions:
+    for place,region in enumerate(layout.regions):
         evidence = by_id[region.id]
         if evidence.status != "resolved" or evidence.contribution_ml is None:
             return Reason.REGION_UNRESOLVED
         if not _int_between(evidence.contribution_ml, 0, 9 * region.weight_ml) or evidence.contribution_ml % region.weight_ml:
             return Reason.REGION_SIGNIFICANCE
         if operational:
-            if evidence.confidence_ppm is not None or not _int_between(evidence.raw_score_ppm, max(900_000,policy.min_confidence_ppm), _PPM_MAX):
+            minimum=500_001 if place in assisted_places else max(900_000,policy.min_confidence_ppm)
+            if evidence.confidence_ppm is not None or not _int_between(evidence.raw_score_ppm, minimum, _PPM_MAX):
                 return Reason.REGION_CONFIDENCE
         elif evidence.raw_score_ppm is not None or not _int_between(evidence.confidence_ppm, policy.min_confidence_ppm, _PPM_MAX):
             return Reason.REGION_CONFIDENCE
@@ -377,7 +379,7 @@ def _corroborates(provisional: Provisional | None, snapshot: Snapshot, layout: L
 
 
 def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy: Policy,
-                   provisional: Provisional | None = None) -> Decision:
+                   provisional: Provisional | None = None, *, physics_context=None) -> Decision:
     """Evaluate complete coherent captures against the prior confirmed value.
 
     The acquisition seam supplies fresh, independently captured IDs/timestamps.
@@ -406,12 +408,17 @@ def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy:
     if _same_provisional_context(provisional, snapshot, layout, policy) and any(
             frame.capture_id in provisional.capture_ids for frame in attempt.frames):
         return reject(Reason.REPLAY)
-    for frame in attempt.frames:
-        candidate = _compose_frame(layout, frame, policy)
+    proof=None
+    if policy.adapter_policy_id==V2_CONTEXT_POLICY.policy_id:
+        proof=bound_proof(physics_context,snapshot,layout,attempt,policy)
+        if proof is None:return reject(Reason.REGION_CONFIDENCE)
+    elif physics_context is not None:return reject(Reason.REGION_CONFIDENCE)
+    for index,frame in enumerate(attempt.frames):
+        candidate = _compose_frame(layout, frame, policy,proof.frames[index].assisted_places if proof else ())
         if isinstance(candidate, Reason):
             return reject(candidate)
         candidates.append(candidate)
-    if policy.adapter_policy_id == V2_OPERATIONAL_POLICY.policy_id and len({c.raw_ml for c in candidates}) != 1:
+    if policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id) and len({c.raw_ml for c in candidates}) != 1:
         return reject(Reason.BURST_DISAGREEMENT)
     capacity = layout.capacity_ml
     elapsed = attempt.frames[-1].observed_at_ms - prior.observed_at_ms

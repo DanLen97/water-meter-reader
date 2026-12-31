@@ -17,8 +17,10 @@ from reader.consensus import Attempt,Frame,RegionEvidence,Status,evaluate_burst
 from reader.images import verify_jpeg
 from reader.mqtt_runtime import MqttRuntime,publication_snapshot
 from reader.mqtt_settings import MqttSettingsStore
-from reader.operational_identity import V2_OPERATIONAL_POLICY as IDENTITY,V2_OPERATIONAL_SPEC,approved_operational_identity,operational_layout_supported
-from reader.reading_store import DiagnosticPair,ReadingStore
+from reader.operational_identity import V2_CONTEXT_POLICY, V2_OPERATIONAL_POLICY as IDENTITY,V2_OPERATIONAL_SPEC,approved_operational_identity,operational_layout_supported
+from reader.reading_store import DiagnosticPair,ReadingStore,Retention
+from reader.physics_context import Context,Capture,Digit,native_attempt,operational_limits,serialize_context
+from reader.consensus import Policy
 from reader.store import Store
 from reader.scheduler import GuardedLease
 from test_calibration_api import OPERATION,BASE_ORIENTATION,reference
@@ -52,11 +54,11 @@ class OperationalStoreTests(unittest.TestCase):
         self.readings=ReadingStore(self.store,operational_identity=IDENTITY)
         self.settings=MqttSettingsStore(self.store.path);self.settings.initialize()
 
-    def decision(self,readings=None,*,operational=True,verified=True,raw=None,miss=False):
+    def decision(self,readings=None,*,operational=True,verified=True,raw=None,miss=False,clock_session=None):
         readings=readings or self.readings
         config=self.store.get_configuration(METER)
         frame_count=config["operation"]["frames_per_attempt"]
-        fence=readings.prepare(METER,config["revision"],frame_count)
+        fence=readings.prepare(METER,config["revision"],frame_count,clock_session=clock_session)
         value=fence.snapshot.confirmed.raw_ml+1000 if raw is None else raw
         started=max(fence.snapshot.confirmed.observed_at_ms,fence.snapshot.watermark.observed_at_ms)+1000
         frames=[]
@@ -108,6 +110,101 @@ class OperationalStoreTests(unittest.TestCase):
 
     def enable_global(self):self.settings.patch(self.settings.public()["revision"],{"url":"mqtt://192.168.10.2","enabled":True})
 
+    def _context_attempt(self,session,*,score=600_000):
+        cfg=self.store.get_configuration(METER)
+        fence=self.readings.prepare(METER,cfg["revision"],cfg["operation"]["frames_per_attempt"],clock_session=session)
+        self.assertIsNotNone(fence.context_latest)
+        self.assertIsNotNone(fence.context_anchor)
+        latest=fence.context_latest
+        images=self.burst(fence)
+        started=max(latest.time_ms,fence.snapshot.watermark.observed_at_ms)+1_000
+        captures=tuple(Capture(latest.identity,fence.capture_id(seq),seq,started+i*1_000,image.digest,True,
+            tuple(Digit(j,latest.raw_ml//r.weight_ml%10,score if j==0 else 950_000,750_000,j,8)
+                   for j,r in enumerate(fence.layout.regions)),started+i*1_000)
+            for i,(seq,image) in enumerate(zip(range(fence.first_sequence,fence.last_sequence+1),images)))
+        limits=operational_limits(fence.layout,len(captures),360_000_000)
+        evidence=Context(latest.identity,latest,fence.context_anchor,fence.snapshot.watermark.sequence,
+            fence.snapshot.watermark.observed_at_ms,limits,True,started,captures[-1].time_ms+500,captures,session)
+        policy=Policy(limits.max_ml_per_hour,limits.frame_count,900_000,900_000,limits.min_spacing_ms,limits.max_span_ms,
+            limits.max_age_ms,limits.long_gap_ms,limits.resolution_ml*10,300_000,limits.resolution_ml*2,V2_CONTEXT_POLICY.policy_id)
+        attempt=native_attempt(evidence,fence.layout)
+        result=evaluate_burst(fence.snapshot,fence.layout,attempt,policy,physics_context=evidence)
+        self.assertEqual(result.status,Status.ACCEPTED,result)
+        self.assertEqual(evaluate_burst(fence.snapshot,fence.layout,attempt,replace(policy,adapter_policy_id=IDENTITY.policy_id)).status,Status.REJECTED)
+        return fence,result,evidence,images
+
+    def test_context_writer_rederives_bound_proof_and_mqtt_revalidates(self):
+        session="00000000-0000-4000-8000-000000000001:0"
+        self.include();self.enable_global()
+        fence,decision,done=self.decision(clock_session=session)
+        self.assertTrue(self.commit(fence,decision,done,clock_session=session,clock_monotonic_ms=decision.accepted.observed_at_ms))
+        anchor=self.readings.last_accepted(METER)
+        fence,decision,evidence,images=self._context_attempt(session)
+        def record(proof=evidence,decision=decision,**kwargs):
+            fields={"clock_session":session,"clock_monotonic_ms":evidence.frames[-1].monotonic_ms,
+                    "physics_context":proof,"provenance":V2_CONTEXT_POLICY,"images":images,**kwargs}
+            return self.commit(fence,decision,evidence.completed_ms,**fields)
+        f=evidence.frames[0];d=f.digits[0]
+        for forged in (None,replace(evidence,anchor=replace(evidence.anchor,observation_id="wrong")),
+                replace(evidence,clock_verified=False),
+                replace(evidence,identity=replace(evidence.identity,source="other")),
+                replace(evidence,frames=(replace(f,digest="0"*64),*evidence.frames[1:])),
+                replace(evidence,frames=(replace(f,sequence=f.sequence+1),*evidence.frames[1:])),
+                replace(evidence,frames=(replace(f,digits=(replace(d,raw_score_ppm=700_000),*f.digits[1:])),*evidence.frames[1:]))):
+            self.assertFalse(record(forged))
+        self.assertFalse(record(decision=replace(decision,candidates=(replace(decision.candidates[0],minimum_raw_score_ppm=900_000),*decision.candidates[1:]))))
+        self.assertFalse(record(clock_session=session[:-1]+"1"))
+        self.assertFalse(record(clock_monotonic_ms=evidence.frames[-1].monotonic_ms+1))
+        self.assertEqual(self.readings.last_accepted(METER),anchor)
+        self.assertTrue(record())
+        self.assertFalse(record())
+        event=self.readings.last_accepted(METER)
+        self.assertEqual(event.provenance,V2_CONTEXT_POLICY.serialized)
+        def output():
+            _,snapshot=publication_snapshot(self.settings,lambda _:True,operational_identity=IDENTITY)
+            return next(m for m in snapshot.meters if m.meter_id==METER)
+        self.assertTrue(output().publication_allowed)
+        # Ordinary diagnostic retention is independent of acceptance proof.
+        ReadingStore(self.store,Retention(diagnostic_count=0)).apply_retention()
+        self.assertTrue(output().publication_allowed)
+        self.assertFalse(self.readings.overview(METER)["latest_attempt"]["has_diagnostic"])
+        with self.store.connect() as db:
+            db.execute("UPDATE reading_context_evidence SET raw_score_ppm=700000 WHERE observation_id=?",(event.observation_id,))
+        self.assertFalse(output().publication_allowed)
+        with self.store.connect() as db:
+            db.execute("UPDATE reading_context_evidence SET raw_score_ppm=600000,proof=? WHERE observation_id=?",
+                (serialize_context(replace(evidence,anchor=replace(evidence.anchor,observation_id="wrong"))),event.observation_id))
+        self.assertFalse(output().publication_allowed)
+        with self.store.connect() as db:
+            db.execute("UPDATE reading_context_evidence SET proof=? WHERE observation_id=?",(serialize_context(evidence),event.observation_id))
+        self.assertTrue(output().publication_allowed)
+        # Bounded history can remove the independent anchor: previously
+        # validated current event remains publishable, but no new contextual
+        # acceptance can use a pruned anchor.
+        ReadingStore(self.store,Retention(history_count=1)).apply_retention()
+        self.assertTrue(output().publication_allowed)
+        cfg=self.store.get_configuration(METER)
+        next_fence=self.readings.prepare(METER,cfg["revision"],cfg["operation"]["frames_per_attempt"],clock_session=session)
+        self.assertIsNone(next_fence.context_anchor)
+        with self.store.connect() as db:
+            db.execute("DELETE FROM reading_context_evidence WHERE observation_id=?",(event.observation_id,))
+        self.assertFalse(output().publication_allowed)
+
+    def test_v9_migration_does_not_invent_clock_anchor_for_old_v1_events(self):
+        self.accepted()
+        old=self.readings.last_accepted(METER)
+        with self.store.connect() as db:
+            db.execute("DROP TABLE reading_context_clock")
+            db.execute("DROP TABLE reading_context_evidence")
+            db.execute("PRAGMA user_version=9")
+        self.store.initialize()
+        self.assertEqual(self.readings.last_accepted(METER),old)
+        self.assertNotIn("context_assisted",self.readings.overview(METER)["last_accepted"])
+        cfg=self.store.get_configuration(METER)
+        fence=self.readings.prepare(METER,cfg["revision"],cfg["operation"]["frames_per_attempt"],
+            clock_session="00000000-0000-4000-8000-000000000001:0")
+        self.assertIsNone(fence.context_anchor)
+
     def test_complete_native_burst_model_score_is_minimum_across_frames_only(self):
         fence,decision,done=self.decision()
         self.assertEqual(decision.status,Status.ACCEPTED)
@@ -154,7 +251,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],10)
             self.assertEqual(tuple(db.execute("SELECT duration_ms,model_score_ppm FROM reading_attempts").fetchone()),(None,None))
 
     def test_exact_registry_and_confirmed_physical_scope(self):
@@ -181,7 +278,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],9)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],10)
             self.assertEqual(tuple(db.execute("SELECT provenance,accepted_digests FROM last_accepted").fetchone()),(None,None))
 
     def test_provenance_required_raw_gates_static_burst_and_accepted_pair(self):

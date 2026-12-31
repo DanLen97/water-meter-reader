@@ -16,7 +16,7 @@ import time
 from typing import Callable
 
 from .configuration import configuration_record,load_state,reference_meta
-from .reading_store import _context,_last,_event,requires_resume,ReadingConflict
+from .reading_store import _context,_last,_event,requires_resume,ReadingConflict,context_event_valid
 from .operational_identity import OperationalIdentity,V2_OPERATIONAL_POLICY,operational_layout_supported
 from .mqtt_settings import MqttSettingsStore,PrivateMqttSnapshot
 from .mqtt_output import (
@@ -83,7 +83,7 @@ def publication_snapshot(settings_store:MqttSettingsStore,
                         acquisition=context.acquisition_revision
                         last=_last(db,meter_id)
                         provenance_ok=(operational_identity is None or (last is not None
-                            and last.provenance==operational_identity.serialized
+                            and (last.provenance==operational_identity.serialized or context_event_valid(db,last,context))
                             and len(last.accepted_digests)==context.frame_count
                             and _event(db.execute("SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?",
                                                   (meter_id,last.observation_id)).fetchone())==last))

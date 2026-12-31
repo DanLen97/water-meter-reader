@@ -16,7 +16,7 @@ from reader.consensus import Reason,Status
 from reader.host_clock import HostClockSampler
 from reader.images import verify_jpeg
 from reader.model_package import OUTPUT_SHAPES,WindowModelSpec
-from reader.operational_identity import V2_OPERATIONAL_POLICY
+from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY
 from reader.reading_store import AttemptFence,ReadingStore
 from reader.scheduler_runtime import AcquisitionRuntime,WindowOperationalVision
 from reader.store import Store
@@ -39,9 +39,10 @@ def synthetic(n):
 
 
 class EightDigitSession(SyntheticSession):
-    def __init__(self,*,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False):
+    def __init__(self,*,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,weak_place=7):
         super().__init__();self.disagree,self.transition,self.low=disagree,transition,low
         self.unknown,self.missing,self.ambiguous=unknown,missing,ambiguous
+        self.weak_place=weak_place
     def run(self,names,inputs):
         self.calls+=1
         outputs={name:np.full((1,*shape[1:]),-20,dtype=np.float32) for name,shape in OUTPUT_SHAPES.items()}
@@ -50,7 +51,7 @@ class EightDigitSession(SyntheticSession):
             digit=0 if i<7 else 2 if self.disagree and self.calls==3 else 1
             outputs['presence'][0,center]=20
             outputs['digit'][0,digit,center]=20
-            if self.low and self.calls==3 and i==7:
+            if self.low and self.calls==3 and i==self.weak_place:
                 outputs['digit'][0,digit,center]=1
                 outputs['digit'][0,2,center]=0
             if self.calls==3 and i==7:
@@ -89,6 +90,19 @@ class ObservedStore(ReadingStore):
             return allowed
 
 
+class CommittingStore(ObservedStore):
+    """Test-only bridge to the actual durable writer; no live camera/model."""
+    def __init__(self,store):
+        ReadingStore.__init__(self,store,operational_identity=V2_OPERATIONAL_POLICY)
+        self.records=[];self.on_commit=None
+    def prepare(self,*args,**kwargs):
+        return ReadingStore.prepare(self,*args,**kwargs)
+    def record(self,fence,decision,*,lease_check,**kwargs):
+        allowed=ReadingStore.record(self,fence,decision,lease_check=lease_check,**kwargs)
+        self.records.append((fence,decision,allowed,kwargs))
+        return allowed
+
+
 class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
@@ -103,8 +117,8 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
         self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
 
-    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3)):
-        session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous)
+    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7):
+        session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous,weak_place=weak_place)
         artifact=b'synthetic-test-no-real-weights';spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
         model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
         with self.assertRaises(ValueError):WindowOperationalVision(model)
@@ -129,6 +143,50 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(len(calls),self.store.get_configuration(METER)['operation']['frames_per_attempt']);self.assertEqual(len(self.readings.records),before+1)
                 return self.readings.records[-1]
             finally:await runtime.scheduler.close();model.close()
+
+    async def test_context_assisted_runtime_durable_evidence_and_no_anchor_renewal(self):
+        self.readings=CommittingStore(self.store)
+        # Three independent images qualify a v1 raw optical anchor.
+        first,decision,allowed,record=await self.execute()
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        anchor=self.readings.last_accepted(METER)
+        self.assertEqual(anchor.provenance,V2_OPERATIONAL_POLICY.serialized)
+        self.clock.advance(10)
+        fence,decision,allowed,record=await self.execute(low=True,weak_place=0,frame_indexes=(4,5,6))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        event=self.readings.last_accepted(METER)
+        self.assertEqual(event.provenance,V2_CONTEXT_POLICY.serialized)
+        context=record["physics_context"]
+        self.assertEqual(context.anchor.observation_id,anchor.observation_id)
+        self.assertEqual(context.latest.observation_id,anchor.observation_id)
+        self.assertEqual(event.raw_ml,anchor.raw_ml)
+        dto=self.readings.overview(METER)
+        self.assertTrue(dto["last_accepted"]["context_assisted"])
+        self.assertEqual(dto["last_accepted"]["operational_policy_id"],V2_CONTEXT_POLICY.policy_id)
+        self.assertIsNone(dto["latest_attempt"]["model_score_ppm"])
+        self.assertTrue(dto["latest_attempt"]["context_assisted"])
+        self.assertTrue(730_000<=dto["latest_attempt"]["context_raw_score_ppm"]<=732_000)
+        details=self.readings.digit_evidence(METER,event.observation_id)
+        self.assertEqual(details["policy_id"],V2_CONTEXT_POLICY.policy_id)
+        self.assertTrue(all(f["frame_reason"]=="complete" for f in details["frames"]))
+        self.assertEqual(details["frames"][1]["digits"][0]["reason"],"context_supported")
+        # A third fresh read may use the old independent anchor, not assisted event.
+        self.images.extend([synthetic(i) for i in range(7,10)])
+        self.clock.advance(10)
+        fence,decision,allowed,record=await self.execute(low=True,weak_place=0,frame_indexes=(7,8,9))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        self.assertEqual(record["physics_context"].anchor.observation_id,anchor.observation_id)
+        self.assertEqual(record["physics_context"].latest.observation_id,event.observation_id)
+        # A new sampler session cannot borrow a previous session anchor.
+        self.sampler=HostClockSampler(assume_synchronized=True,
+            wall_ns=lambda:(self.clock.utc0+round((self.clock.monotonic-100)*1000))*1_000_000,
+            monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
+        self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
+        self.images.extend([synthetic(i) for i in range(10,13)])
+        fence,decision,allowed,record=await self.execute(low=True,weak_place=0,frame_indexes=(10,11,12))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED,decision)
+        self.assertIsNone(fence.context_anchor)
+        self.assertNotIn("physics_context",record)
 
     async def test_retained_attempt_explains_actual_low_digit_in_second_frame_without_acceptance(self):
         # Actual synthetic inference, reference-space registration and runtime

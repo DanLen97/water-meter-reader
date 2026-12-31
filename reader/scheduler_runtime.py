@@ -33,8 +33,9 @@ from .phase_runtime import PhaseVision, align_window_observation
 from .window_model import WindowDiagnosticObservation
 from .digit_evidence import (CapturedDigitEvidence, PendingDigitEvidence,
                              MAX_PENDING_ALIGNED_BYTES, capture_digit_evidence)
-from .window_operational import operational_model_supported, operational_regions
-from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY, operational_layout_supported
+from .window_operational import operational_model_supported, operational_regions,observed_digits
+from .physics_context import Context as PhysicsContext,Capture as ContextCapture,Digit as ContextDigit,operational_limits,native_attempt,context_proof
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY, operational_layout_supported
 from .host_clock import HostClockSampler, HOST_CLOCK_POLICY_ID
 from .wheel_phase import WheelPhaseEvidence
 from .store import MAX_ENABLED_METERS
@@ -74,6 +75,7 @@ class WindowDiagnosticEvidence(FrameEvidence):
     """Display metadata separate from native raw/registration evidence."""
     optical_hint: OpticalDiagnosticHint | None = None
     digit_evidence: PendingDigitEvidence | None = None
+    context_digits: tuple[ContextDigit,...] | None = None
 
 
 @dataclass(frozen=True)
@@ -131,6 +133,8 @@ class _Evaluated:
     provenance: OperationalIdentity | None = None
     accepted_digests: tuple[str,...] = ()
     digit_pending: tuple[PendingDigitEvidence,...] = ()
+    physics_context: PhysicsContext | None = None
+    clock_monotonic_ms: int | None = None
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -275,6 +279,8 @@ class WindowDiagnosticVision:
                 reason="window evidence unavailable"
         resolved=(operational_regions(observed,config,fence.layout) if operational and aligned is not None
                   and type(sequence) is int and fence.first_sequence<=sequence<=fence.last_sequence else None)
+        raw_context=(observed_digits(observed,config,fence.layout) if operational and aligned is not None
+                     and type(sequence) is int and fence.first_sequence<=sequence<=fence.last_sequence else None)
         if resolved is not None:
             # Use only the verified complete raw observations for the overlay.
             # The unqualified diagnostic phase head cannot hide or invent a
@@ -308,7 +314,7 @@ class WindowDiagnosticVision:
             detail=PendingDigitEvidence(observation.digest,sequence,aligned is not None,
                                         alignment.reason,aligned,observed,resolved is not None)
         return WindowDiagnosticEvidence(regions,None,False,overlay=overlay,optical_hint=hint,
-                                        registration_gate=operational and aligned is not None,digit_evidence=detail)
+                                        registration_gate=operational and aligned is not None,digit_evidence=detail,context_digits=raw_context)
 
 
 class WindowOperationalVision(WindowDiagnosticVision):
@@ -451,6 +457,7 @@ class AcquisitionRuntime:
             sample_provider,sample_epoch=self._sample,self._sample_epoch
         started=sample_provider()
         clock_lease=(sample_provider.qualification_lease() if type(sample_provider) is HostClockSampler else None)
+        clock_session=sample_provider.continuity_token() if type(sample_provider) is HostClockSampler else None
         def reserve():
             config=self.store.get_configuration(context.plan.meter_id)
             if config is None or not self._plan(config).eligible or self._plan(config)!=context.plan:
@@ -458,7 +465,8 @@ class AcquisitionRuntime:
             capacity=config["operation"].get("rollover_capacity_m3")
             try:
                 fence=self.readings.prepare(context.plan.meter_id,context.plan.generation,context.plan.frames_per_attempt,
-                                            capacity_ml=None if capacity is None else parse_m3(capacity))
+                                            capacity_ml=None if capacity is None else parse_m3(capacity),
+                                            **({"clock_session":clock_session} if clock_session is not None else {}))
             except ReadingConflict:
                 raise AttemptFailure("configuration_review_required",retryable=False) from None
             if (fence.reference_digest!=config["reference"]["digest"] or fence.geometry_revision!=config["geometry_revision"]
@@ -521,7 +529,7 @@ class AcquisitionRuntime:
             deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
             snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
             if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
-            reference=snapshot[0];converted=[];diagnostic=None;digit_evidence=[];aligned_bytes=0
+            reference=snapshot[0];converted=[];diagnostic=None;digit_evidence=[];aligned_bytes=0;context_digits=[]
             for index,observation in enumerate(observations):
                 if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
                 if phase_mode:
@@ -554,17 +562,18 @@ class AcquisitionRuntime:
                         if aligned_bytes+size>MAX_PENDING_ALIGNED_BYTES:detail=replace(detail,aligned_image=None)
                         else:aligned_bytes+=size
                     digit_evidence.append(detail)
+                    context_digits.append(evidence.context_digits)
                 if evidence.overlay is not None:
                     hint=evidence.optical_hint if window_identity_valid and isinstance(evidence,WindowDiagnosticEvidence) else None
                     diagnostic=DiagnosticPair(observation.image,evidence.overlay,hint)
             if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
             pending=tuple(digit_evidence) if all(type(item) is PendingDigitEvidence for item in digit_evidence) else ()
-            return tuple(converted),diagnostic,pending
+            return tuple(converted),diagnostic,pending,tuple(context_digits)
         async with self.vision_slots if self.vision_slots is not None else nullcontext():
             async with self.image_slots if self.image_slots is not None else nullcontext():
-                converted,diagnostic,digit_pending=await _blocking(process)
+                converted,diagnostic,digit_pending,context_digits=await _blocking(process)
         completed=self.sample()
-        commit_lease=None;provenance=None
+        commit_lease=None;provenance=None;physics_context=None
         digests=tuple(o.image.digest for o in observations)
         previous=provisional if isinstance(provisional,_BoundProvisional) else None
         prior=previous.evidence if previous is not None and previous.lease() else None
@@ -600,11 +609,31 @@ class AcquisitionRuntime:
                 else:
                     attempt=Attempt(converted,prepared.started.utc_ms,completed.utc_ms,clock_ok)
                     decision=evaluate_burst(fence.snapshot,fence.layout,attempt,policy,prior)
+                    # Normal v1 remains preferred and creates an independent anchor.
+                    # Only a complete actual majority-class burst can propose a
+                    # context exception; never repair or discard one conflicting frame.
+                    if (decision.status==Status.REJECTED and window_identity_valid and clock_ok
+                            and fence.context_latest is not None and fence.context_anchor is not None
+                            and len(context_digits)==len(observations)
+                            and all(d is not None for d in context_digits)):
+                        identity=fence.context_latest.identity
+                        candidate=PhysicsContext(identity,fence.context_latest,fence.context_anchor,
+                            fence.snapshot.watermark.sequence,fence.snapshot.watermark.observed_at_ms,
+                            operational_limits(fence.layout,prepared.policy.frame_count,prepared.policy.max_ml_per_hour),
+                            clock_ok,prepared.started.utc_ms,completed.utc_ms,
+                            tuple(ContextCapture(identity,fence.capture_id(o.sequence),o.sequence,o.sample.utc_ms,
+                                o.image.digest,actual.registration_gate,digits,math.floor(o.sample.monotonic*1000))
+                                for o,actual,digits in zip(observations,converted,context_digits)),fence.clock_session)
+                        if context_proof(candidate) is not None:
+                            proposed=evaluate_burst(fence.snapshot,fence.layout,native_attempt(candidate,fence.layout),
+                                replace(policy,adapter_policy_id=V2_CONTEXT_POLICY.policy_id),physics_context=candidate)
+                            if proposed.status==Status.ACCEPTED:
+                                decision=proposed;physics_context=candidate
                     if decision.candidates:
                         # Complete raw candidates are understood only under
                         # this provenance, including rejected/provisional
                         # prefixes; durable accepted provenance is store-owned.
-                        provenance=V2_OPERATIONAL_POLICY
+                        provenance=V2_CONTEXT_POLICY if physics_context is not None else V2_OPERATIONAL_POLICY
                         commit_lease=_CompositeLease(runtime_lease,operational_lease,prepared.clock_lease,
                                                      checks=(clock_current,))
             else:
@@ -629,7 +658,9 @@ class AcquisitionRuntime:
         # acceptance behavior deliberately remains unchanged.
         retained=diagnostic if decision.status!=Status.ACCEPTED or provenance is not None else None
         accepted_digests=digests if decision.status==Status.ACCEPTED and provenance is not None else ()
-        result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests,digit_pending)
+        result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests,digit_pending,
+                          physics_context,math.floor(observations[-1].sample.monotonic*1000)
+                          if observations and accepted_digests else None)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
@@ -641,10 +672,11 @@ class AcquisitionRuntime:
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
         evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
-        effective_lease=lease_check;provenance=None;accepted_digests=();digit_pending=()
+        effective_lease=lease_check;provenance=None;accepted_digests=();digit_pending=();physics_context=None;clock_monotonic_ms=None
         if isinstance(evaluation,_Evaluated):
             completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None;provenance=evaluation.provenance
             accepted_digests=evaluation.accepted_digests;digit_pending=evaluation.digit_pending
+            physics_context=evaluation.physics_context;clock_monotonic_ms=evaluation.clock_monotonic_ms
             if evaluation.adapter_lease is not None:
                 # Lock order is scheduler lifetime -> runtime adapter -> phase
                 # qualification. ReadingStore holds these only for final SQLite
@@ -685,4 +717,7 @@ class AcquisitionRuntime:
                                    duration_ms=duration_ms,
                                    failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic,
                                    **({"provenance":provenance} if provenance is not None else {}),
-                                   **({"accepted_digests":accepted_digests} if accepted_digests else {}))
+                                   **({"accepted_digests":accepted_digests} if accepted_digests else {}),
+                                   **({"physics_context":physics_context} if physics_context is not None else {}),
+                                   **({"clock_session":prepared.fence.clock_session,"clock_monotonic_ms":clock_monotonic_ms} if prepared.fence.clock_session is not None
+                                      and provenance is not None and decision.status==Status.ACCEPTED else {}))
