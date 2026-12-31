@@ -1,10 +1,10 @@
 /* Read-only retained V2 observations; never a model invocation or measurement. */
 import {jpegHeaderDimensions} from './calibration-geometry.mjs';
+import {V2_OPERATIONAL_POLICY as POLICY,V2_CONTEXT_POLICY as CONTEXT_POLICY} from './recognition-diagnostic.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HASH=/^[0-9a-f]{64}$/;
 const MODEL='own-window-rollover-v2';
-const POLICY='own-window-rollover-v2-static-burst-v1';
 const MODEL_SHA='af8c918e52da30baacab581cbf9ddce33ff08ed02e34c9469879127f5c8cb6ef';
 const MANIFEST_SHA='54c5160fc161d955096e4ae972bcd32832160bfc3a92ba0708e269f670dda970';
 const MAX_METADATA=128*1024,MAX_SHEET=64*1024;
@@ -25,6 +25,7 @@ const framesReasons={
 };
 const digitReasons={
   raw_digit:['Sichtbare Rohziffer erkannt','Visible raw digit observed'],
+  context_supported:['Plausibilitätsgestützt (unter normaler Schwelle)','Context-assisted (below normal gate)'],
   low_raw_score:['Rohscore unter der Schwelle','Raw score below threshold'],
   unknown_class:['Unbekannte Klasse erkannt','Unknown class detected'],
   tied_class:['Kein eindeutiger Klassenrang','No unique top class'],
@@ -54,14 +55,16 @@ const alignmentReasons={
 
 const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 const rawPass=d=>d.reason==='raw_digit'&&d.candidate!==null&&d.raw_score_ppm!==null&&d.raw_score_ppm>=RAW_GATE&&d.center_presence_ppm!==null&&d.center_presence_ppm>=PRESENCE_GATE&&d.center_index!==null;
+const contextPass=d=>d.reason==='context_supported'&&d.candidate!==null&&d.raw_score_ppm>500000&&d.raw_score_ppm<RAW_GATE&&d.center_presence_ppm>=PRESENCE_GATE&&d.center_index!==null;
 function invalid(){throw new Error('Invalid retained digit evidence');}
 
 /* The identity and bounded structure are checked before any image requests.
    No reconstruction from current configuration, arithmetic or phase evidence. */
-export function parseAttemptEvidence(value,{meterId,observationId,calibrationRevision=null,acquisitionRevision=null}){
+export function parseAttemptEvidence(value,{meterId,observationId,calibrationRevision=null,acquisitionRevision=null,expectedPolicy=null,contextRawScore=null}){
   if(!object(value)||!UUID.test(meterId??'')||!UUID.test(observationId??'')||
      value.meter_id!==meterId||value.observation_id!==observationId||
-     value.model_id!==MODEL||value.policy_id!==POLICY||value.model_sha256!==MODEL_SHA||value.manifest_sha256!==MANIFEST_SHA||
+     value.model_id!==MODEL||![POLICY,CONTEXT_POLICY].includes(value.policy_id)||
+     (expectedPolicy!==null&&value.policy_id!==expectedPolicy)||(value.policy_id===CONTEXT_POLICY&&expectedPolicy!==CONTEXT_POLICY)||value.model_sha256!==MODEL_SHA||value.manifest_sha256!==MANIFEST_SHA||
      !hash(value.calibration_revision)||!hash(value.acquisition_revision)||
      (calibrationRevision!==null&&value.calibration_revision!==calibrationRevision)||
      (acquisitionRevision!==null&&value.acquisition_revision!==acquisitionRevision)||
@@ -80,7 +83,8 @@ export function parseAttemptEvidence(value,{meterId,observationId,calibrationRev
          (i&&f.digits[i-1].exponent-1!==d.exponent)||!nullable(d.candidate,v=>integer(v,0,9))||
          !nullable(d.raw_score_ppm,ppm)||!nullable(d.center_presence_ppm,ppm)||
          !nullable(d.center_index,v=>integer(v,0,95))||!Object.hasOwn(digitReasons,d.reason)||
-         (d.candidate!==null&&d.raw_score_ppm===null))invalid();
+         (d.candidate!==null&&d.raw_score_ppm===null)||
+         (d.reason==='context_supported'&&(value.policy_id!==CONTEXT_POLICY||f.frame_reason!=='complete'||!contextPass(d))))invalid();
       ids.add(d.region_id);
       return {position:d.position,region_id:d.region_id,exponent:d.exponent,candidate:d.candidate,raw_score_ppm:d.raw_score_ppm,center_presence_ppm:d.center_presence_ppm,center_index:d.center_index,reason:d.reason};
     });
@@ -88,10 +92,15 @@ export function parseAttemptEvidence(value,{meterId,observationId,calibrationRev
     if(firstRegions===null)firstRegions=JSON.stringify(regions);
     else if(JSON.stringify(regions)!==firstRegions)invalid();
     if(!f.aligned&&digits.some(d=>d.candidate!==null||d.raw_score_ppm!==null||d.center_presence_ppm!==null||d.center_index!==null))invalid();
-    if(f.frame_reason==='complete'&&(!f.aligned||f.center_count!==8||!digits.every(rawPass)||new Set(digits.map(d=>d.center_index)).size!==8))invalid();
+    if(f.frame_reason==='complete'&&(!f.aligned||f.center_count!==8||!digits.every(d=>rawPass(d)||(value.policy_id===CONTEXT_POLICY&&contextPass(d)))||new Set(digits.map(d=>d.center_index)).size!==8))invalid();
     return {frame_index:f.frame_index,capture_sequence:f.capture_sequence,capture_digest:f.capture_digest,aligned:f.aligned,alignment_reason:f.alignment_reason,center_count:f.center_count,frame_reason:f.frame_reason,has_sheet:f.has_sheet,digits};
   });
-  return {meter_id:meterId,observation_id:observationId,model_id:MODEL,policy_id:POLICY,model_sha256:MODEL_SHA,manifest_sha256:MANIFEST_SHA,
+  if(value.policy_id===CONTEXT_POLICY){
+    const digits=frames.flatMap(f=>f.digits);
+    if(frames.some(f=>f.frame_reason!=='complete')||!digits.some(contextPass)||
+      (contextRawScore!==null&&Math.min(...digits.map(d=>d.raw_score_ppm))!==contextRawScore))invalid();
+  }
+  return {meter_id:meterId,observation_id:observationId,model_id:MODEL,policy_id:value.policy_id,model_sha256:MODEL_SHA,manifest_sha256:MANIFEST_SHA,
           calibration_revision:value.calibration_revision,acquisition_revision:value.acquisition_revision,frames};
 }
 
@@ -141,9 +150,9 @@ export function validatedSheet(bytes){
 }
 
 export async function showAttemptEvidence({target,meterId,observationId,calibrationRevision=null,acquisitionRevision=null,
-  resourceUrl,language='en',attemptReason='',attemptReasonLabel='',isCurrent=()=>true,signal}){
+  resourceUrl,language='en',expectedPolicy=null,contextRawScore=null,attemptReason='',attemptReasonLabel='',isCurrent=()=>true,signal}){
   const de=language==='de',t=(a,b)=>de?a:b,translated=(map,key)=>Object.hasOwn(map,key)?map[key][de?0:1]:key;
-  const num=new Intl.NumberFormat(de?'de-AT':'en-GB',{maximumFractionDigits:2});
+  const num=new Intl.NumberFormat(de?'de-AT':'en-GB',{maximumFractionDigits:expectedPolicy===CONTEXT_POLICY?4:2});
   const score=value=>value===null?'—':num.format(value/10000)+' / 100';
   const unavailable=t('Keine gespeicherten Zifferndetails verfügbar.','No retained digit evidence available.');
   const cropUnavailable=t('Ausschnitt nicht verfügbar.','Crop unavailable.');
@@ -153,7 +162,7 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
   // One bounded lifetime for metadata and all ten possible local sheets.
   const timeout=setTimeout(cancel,15000);
   const active=()=>!controller.signal.aborted&&target.isConnected&&isCurrent();
-  const context={meterId,observationId,calibrationRevision,acquisitionRevision};
+  const context={meterId,observationId,calibrationRevision,acquisitionRevision,expectedPolicy,contextRawScore};
   const fetchBytes=(path,type,limit)=>boundedResponse(localUrl(path,resourceUrl),type,limit,controller.signal);
   try{
     const bytes=await fetchBytes(apiPath(context),'application/json',MAX_METADATA);
@@ -173,8 +182,8 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
     for(const frame of value.frames){
       const section=node('section',undefined,'digit-evidence-frame');
       section.append(node('h3',t('Aufnahme ','Capture ')+(frame.frame_index+1)+' · '+t('Sequenz ','Sequence ')+frame.capture_sequence));
-      const complete=frame.frame_reason==='complete';
-      section.append(node('p',(complete?'✓ ':'! ')+translated(framesReasons,frame.frame_reason),complete?'digit-evidence-complete':'digit-evidence-failed'));
+      const complete=frame.frame_reason==='complete',assisted=frame.digits.some(contextPass);
+      section.append(assisted?node('p',t('Aufnahme mit Kontextunterstützung vollständig','Frame completed with contextual support'),'context-assisted-marker'):node('p',(complete?'✓ ':'! ')+translated(framesReasons,frame.frame_reason),complete?'digit-evidence-complete':'digit-evidence-failed'));
       section.append(node('p',t('Ausrichtung: ','Registration: ')+translated(alignmentReasons,frame.alignment_reason),'small'),
         node('p',t('Erkannte Walzenmitten: ','Detected wheel centers: ')+(frame.center_count===null?'—':frame.center_count)+' / 8 '+t('erforderlich','required'),
           frame.center_count!==null&&frame.center_count!==8?'digit-evidence-failed small':'muted small'));
@@ -182,21 +191,22 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
       if(duplicate)section.append(node('p',t('Identische Bildbytes innerhalb der Serie.','Identical image bytes within the burst.'),'digit-evidence-failed small'));
       const grid=node('div',undefined,'digit-evidence-grid'),crops=[];
       for(const d of frame.digits){
-        const pass=rawPass(d),diff=disagreements.has(d.position);
-        const card=node('article',undefined,'digit-evidence-card'+(!pass||diff?' digit-evidence-card-failed':''));
+        const pass=rawPass(d),assisted=contextPass(d),diff=disagreements.has(d.position);
+        const card=node('article',undefined,'digit-evidence-card'+((!pass&&!assisted)||diff?' digit-evidence-card-failed':assisted?' digit-evidence-card-assisted':''));
         const title=node('h4',t('Walze ','Roller ')+(d.position+1));
         const place=node('p','10^'+d.exponent+' m³','muted small');
         const crop=node('div',frame.has_sheet?t('Ausschnitt wird geladen.','Loading crop.'):cropUnavailable,'digit-evidence-crop empty');
         crops.push(crop);
         card.append(title,place,crop,node('p',d.candidate===null?'—':String(d.candidate),'digit-evidence-value'));
         card.append(node('p',t('Rohziffer','Raw digit'),'muted small'),
-          node('p',t('Rohscore: ','Raw score: ')+score(d.raw_score_ppm),d.raw_score_ppm!==null&&d.raw_score_ppm<RAW_GATE?'digit-evidence-failed small':'small'),
+          node('p',t('Rohscore: ','Raw score: ')+score(d.raw_score_ppm),assisted?'context-assisted-marker small':d.raw_score_ppm!==null&&d.raw_score_ppm<RAW_GATE?'digit-evidence-failed small':'small'),
           node('p',t('Schwelle ≥ 90 / 100','Gate ≥ 90 / 100'),'muted small'),
           node('p',t('Mitten-Score: ','Center score: ')+score(d.center_presence_ppm),d.center_presence_ppm!==null&&d.center_presence_ppm<PRESENCE_GATE?'digit-evidence-failed small':'small'),
           node('p',t('Schwelle ≥ 75 / 100','Gate ≥ 75 / 100'),'muted small'));
-        card.append(node('p',(pass?'✓ ':'! ')+translated(digitReasons,d.reason),pass?'digit-evidence-pass small':'digit-evidence-failed small'));
+        card.append(node('p',(pass?'✓ ':assisted?'':'! ')+translated(digitReasons,d.reason),assisted?'context-assisted-marker small':pass?'digit-evidence-pass small':'digit-evidence-failed small'));
+        if(assisted)card.append(node('p',t('Kontext: Rohscore > 50 / 100 und < 90 / 100','Context: raw score > 50 / 100 and < 90 / 100'),'muted small'));
         if(d.center_presence_ppm!==null&&d.center_presence_ppm<PRESENCE_GATE)card.append(node('p',t('Mitten-Score unter der Schwelle.','Center score below threshold.'),'digit-evidence-failed small'));
-        if(d.raw_score_ppm!==null&&d.raw_score_ppm<RAW_GATE&&d.reason!=='low_raw_score')card.append(node('p',t('Rohscore unter der Schwelle.','Raw score below threshold.'),'digit-evidence-failed small'));
+        if(d.raw_score_ppm!==null&&d.raw_score_ppm<RAW_GATE&&d.reason!=='low_raw_score'&&!assisted)card.append(node('p',t('Rohscore unter der Schwelle.','Raw score below threshold.'),'digit-evidence-failed small'));
         if(diff)card.append(node('p',t('Rohziffer weicht in der Serie ab.','Raw digit differs across burst.'),'digit-evidence-failed small'));
         grid.append(card);
       }

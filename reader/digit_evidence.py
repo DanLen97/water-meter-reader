@@ -14,7 +14,8 @@ import time
 from PIL import Image, ImageOps
 
 from .images import ImageError, VerifiedJpeg, verify_jpeg
-from .operational_identity import V2_OPERATIONAL_POLICY as IDENTITY
+from .operational_identity import V2_OPERATIONAL_POLICY as IDENTITY,V2_CONTEXT_POLICY
+from .physics_context import context_proof
 from .region_crop import confirmed_geometry, crop_region
 from .window_model import WindowDiagnosticObservation
 
@@ -27,7 +28,7 @@ MAX_PENDING_ALIGNED_BYTES=8*1024*1024
 TILE=(80,96)
 SHEET=(640,96)
 DIGIT_REASONS={
-    "raw_digit","low_raw_score","unknown_class","tied_class","center_unmatched",
+    "raw_digit","context_supported","low_raw_score","unknown_class","tied_class","center_unmatched",
     "center_ambiguous","window_geometry_invalid","inference_unavailable",
     "alignment_failed","observation_unavailable",
 }
@@ -175,7 +176,7 @@ def parse_frame(encoded):
                        "calibration_revision","acquisition_revision","frame"}:
             return None
         if (not _matches(_UUID,data["meter_id"]) or not _matches(_UUID,data["observation_id"])
-                or data["policy_id"]!=IDENTITY.policy_id or data["model_id"]!=IDENTITY.model_id or data["model_sha256"]!=IDENTITY.model_sha256
+                or data["policy_id"] not in (IDENTITY.policy_id,V2_CONTEXT_POLICY.policy_id) or data["model_id"]!=IDENTITY.model_id or data["model_sha256"]!=IDENTITY.model_sha256
                 or data["manifest_sha256"]!=IDENTITY.manifest_sha256
                 or not _matches(_HASH,data["calibration_revision"]) or not _matches(_HASH,data["acquisition_revision"])):
             return None
@@ -208,9 +209,10 @@ def parse_frame(encoded):
                 return None
             ids.add(d["region_id"]);exponents.append(d["exponent"])
             r=d["reason"];score=d["raw_score_ppm"];presence=d["center_presence_ppm"];index=d["center_index"]
-            if r in {"raw_digit","low_raw_score","unknown_class","tied_class"}:
+            if r in {"raw_digit","context_supported","low_raw_score","unknown_class","tied_class"}:
                 if presence is None or index is None or not f["aligned"]:return None
                 centers.append(index)
+                if r=="context_supported" and (data["policy_id"]!=V2_CONTEXT_POLICY.policy_id or d["candidate"] is None or not _integer(score,500_001,899_999)):return None
                 if r=="raw_digit" and (d["candidate"] is None or not _integer(score,900_000,1_000_000)):return None
                 if r=="low_raw_score" and (d["candidate"] is None or not _integer(score,0,899_999)):return None
                 if r=="unknown_class" and (d["candidate"] is not None or score is None):return None
@@ -219,8 +221,9 @@ def parse_frame(encoded):
                 return None
             if (r=="alignment_failed")!= (not f["aligned"]):return None
         if any(a-b!=1 for a,b in zip(exponents,exponents[1:])):return None
-        complete=f["aligned"] and f["center_count"]==8 and len(set(centers))==8 and all(d["reason"]=="raw_digit" for d in f["digits"])
+        complete=f["aligned"] and f["center_count"]==8 and len(set(centers))==8 and all(d["reason"] in {"raw_digit","context_supported"} for d in f["digits"])
         if (f["frame_reason"]=="complete")!=complete:return None
+        if data["policy_id"]==V2_CONTEXT_POLICY.policy_id and not complete:return None
         return data
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError):
         return None
@@ -250,7 +253,7 @@ def prepare_retained_frames(values,fence,original,accepted_digests):
         for i,value in enumerate(values):
             if type(value) is not CapturedDigitEvidence:return ()
             doc=parse_frame(value.metadata)
-            if doc is None:return ()
+            if doc is None or doc["policy_id"]!=IDENTITY.policy_id:return ()
             frame=doc["frame"]
             if (doc["meter_id"]!=fence.snapshot.meter_id or doc["observation_id"]!=fence.observation_id
                     or doc["calibration_revision"]!=fence.snapshot.calibration_revision
@@ -291,3 +294,31 @@ def evidence_envelope(rows,meter_id,observation_id):
             return None
         expected=doc;frames.append(frame)
     return {**expected,"frames":frames}
+
+
+def contextualize_retained_frames(rows,evidence):
+    """Writer-owned annotation from the independently validated proof only.
+
+    Optional UI detail must exactly match the proof's original raw evidence;
+    otherwise discard it rather than show static-policy failure as acceptance.
+    """
+    proof=context_proof(evidence)
+    if proof is None or len(rows)!=len(proof.frames):return ()
+    result=[]
+    for row,frame in zip(rows,proof.frames):
+        oid,index,metadata,sheet,size=row
+        doc=parse_frame(metadata)
+        if doc is None:return ()
+        f=doc["frame"]
+        if (f["capture_digest"]!=frame.digest or f["capture_sequence"]!=str(frame.sequence)
+                or f["center_count"]!=8 or f["aligned"] is not True):return ()
+        for i,d in enumerate(f["digits"]):
+            if (d["candidate"],d["raw_score_ppm"],d["center_presence_ppm"],d["center_index"])!=(
+                   frame.raw_classes[i],frame.raw_scores_ppm[i],frame.presence_ppm[i],frame.center_indices[i]):return ()
+            d["reason"]="context_supported" if i in frame.assisted_places else "raw_digit"
+        doc["policy_id"]=V2_CONTEXT_POLICY.policy_id
+        f["frame_reason"]="complete"
+        encoded=_canonical(doc)
+        if parse_frame(encoded) is None:return ()
+        result.append((oid,index,encoded,sheet,len(encoded)+(len(sheet) if sheet else 0)))
+    return tuple(result)

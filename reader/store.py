@@ -169,8 +169,12 @@ class Store:
                 from .reading_store import create_digit_evidence_table
                 create_digit_evidence_table(db)
                 version = 9
-                db.execute("PRAGMA user_version = 9")
-            elif version != 9:
+            if version == 9:
+                from .reading_store import create_context_evidence_table
+                create_context_evidence_table(db)
+                version = 10
+                db.execute("PRAGMA user_version = 10")
+            elif version != 10:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):

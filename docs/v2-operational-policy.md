@@ -15,3 +15,72 @@ The native consensus core independently binds capture identity, revision and mon
 The host clock continuity policy is an explicit assumption of synchronized host UTC, not independent UTC authentication. It must remain ready across preparation, all captures and commit. Model identity, runtime generation, clock readiness and scheduler/configuration transaction leases must remain valid through durable commit. Generic/injected model or clock paths and unsupported layouts remain diagnostic-only. Rejected and provisional observations cannot become accepted values or MQTT output. For an accepted V2 attempt, the exact last frame and its observed raw-digit overlay may be retained under normal bounded local retention, without an unconfirmed optical hint. Stored acceptance provenance identifies the specific reviewed package and policy; it does not assert universal physical model qualification.
 
 Synthetic tests check the gates and failure paths rather than physical accuracy. This is a deliberately bounded first policy, not approval of arbitrary meter hardware or mechanical carry models.
+
+
+## Context-assisted extension (#35)
+
+A separate policy identity, `own-window-rollover-v2-static-burst-physics-context-v1`,
+may qualify a complete static burst only when the ordinary v1 optical gate
+abstains and the original evidence supports an invariant-place exception.
+All-high-score bursts still use exact v1 provenance and become independent
+anchors. No score, missing digit, or model/package identity is substituted.
+This is not mechanical carry inference or model fine-tuning.
+
+The previous accepted event must be the current durable confirmed state with
+exact meter, calibration, acquisition, source, configuration and manual-event
+identity. The independently qualified anchor is the newest retained v1 event
+in that scope, and is not renewed by contextual acceptance. Both must carry
+the same currently ready process-local host-clock session and epoch marker
+and their actual capture monotonic time. Existing v1 rows have no marker;
+a restart, readiness loss, replaced clock provider or pruned anchor requires
+a new independently qualified v1 reading before context is available.
+Current capture clock continuity and revocable commit lease remain mandatory.
+
+At each capture, let A be anchor raw display in integer mL, R display
+resolution and F configured maximum mL/h. Context takes the conservative
+elapsed upper bound E = max(UTC elapsed, monotonic elapsed + 1 ms for flooring).
+The reachable interval for **invariance only** is
+[A, floor_to_resolution(A + floor(F*E/3600000) + R)].
+The added full display resolution guards quantization at a carry boundary.
+An enabled rollover, reachable display wrap, or long-gap boundary disables
+context. A decimal place of weight W is invariant only when
+floor(A/W) equals floor(upper/W): equal digits modulo ten at endpoints are
+not enough. The native exact flow inequality from the *latest* accepted
+reading and between captures is unchanged, as are all static-burst, watermark,
+clock, age, replay, layout, overflow, and exact agreement guards.
+
+A weak digit must be the actually observed unique visible raw argmax with
+strictly more than 500000 ppm (floor of the full softmax including unknown),
+below 900000 ppm, and match the invariant place. Every changing place must
+still score >=900000 ppm. All eight real distinct correctly matched centers
+retain presence >=750000 ppm and static registration. Unknown, tied, missing,
+unmatched/ambiguous centers, low score on a changing place, confident
+disagreement, contradictory classes, and differing full readings all abstain.
+Configured frame count is unchanged; no frame is discarded to manufacture
+agreement. The least significant place is not invariant under the full
+resolution margin. Context cannot resolve a genuinely missing class or a
+different raw reading. The native decision retains exact original raw scores.
+
+Within the writer transaction the current durable last event, independent
+anchor, clock-session markers, exact configuration, reservation, original
+per-frame raw evidence, capture IDs/times/digests and native policy decision
+are checked again. The writer recomputes context and native acceptance before
+writing. Schema v10 adds bounded canonical context metadata with actual minimum
+raw score and a corruption-detection digest, separate from optional image
+diagnostics; retained proof is revalidated for MQTT against exact approved
+provenance and current identities. Prior history references are checked if
+retained; pruning cannot authorize new context. Normal publication is allowed
+only for an actual new context event with valid durable proof, current exact
+model/clock/layout and existing publication lease. No historical row is
+backfilled, republished as contextual or assigned a higher score. An accepted
+context event cannot become a new independent anchor.
+
+Synthetic tests exercise exact integer/carry and quantization bounds,
+same-session monotonic elapsed, low raw score/unknown/replay/clock and prior
+identity rejection, actual synthetic model/registration/scheduler, repeat
+assistance without anchor renewal, clock provider restart, durable writer
+forgery attempts, schema migration and MQTT proof revalidation. No real
+physical-meter accuracy or probability calibration is established. An erroneous
+independent anchor, physical reset/backflow, or correlated model error may
+still compromise readings; the host clock synchronization and meter
+monotonic/maximum-flow assumptions remain explicit.

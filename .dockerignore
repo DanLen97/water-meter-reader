@@ -17,6 +17,7 @@
 !reader/consensus.py
 !reader/reading_store.py
 !reader/digit_evidence.py
+!reader/physics_context.py
 !reader/scheduler.py
 !reader/scheduler_runtime.py
 !reader/volume.py

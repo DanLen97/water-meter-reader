@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {operationalMetadata,V2_OPERATIONAL_POLICY} from '../web/recognition-diagnostic.mjs';
+import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY} from '../web/recognition-diagnostic.mjs';
 import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -128,4 +128,20 @@ test('next reading time shows local clock today and local date plus time on anot
     assert.equal(scheduleTimeText(tomorrow,language,now),new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'short'}).format(tomorrow));
     assert.equal(scheduleTimeText(null,language,now),null);
   }
+});
+
+test('context provenance and lower actual scores require explicit matching policy metadata',()=>{
+  const proven={...accepted,operational_policy_id:V2_CONTEXT_POLICY,context_assisted:true};
+  const attempt={...rejected,observation_id:observation,status:'accepted',reason:'coherent_complete_burst',quality_ppm:null,model_score_ppm:null,context_assisted:true,context_raw_score_ppm:731058};
+  const v=readingSnapshot({...snapshot,last_accepted:proven,latest_attempt:attempt},meter);
+  assert.deepEqual(v.last_accepted,proven);
+  assert.equal(v.latest_attempt.context_raw_score_ppm,731058);
+  assert.equal(v.latest_attempt.model_score_ppm,null);
+  for(const score of [500000,900000,1000001,'731058',null])assert.equal(attemptEvent({...attempt,context_raw_score_ppm:score}).context_raw_score_ppm,null);
+  assert.equal(attemptEvent({...attempt,model_score_ppm:990000}).context_raw_score_ppm,null);
+  assert.equal(attemptEvent({...attempt,model_score_ppm:990000}).model_score_ppm,null);
+  assert.equal(attemptEvent({...attempt,status:'rejected'}).context_assisted,undefined);
+  assert.equal(attemptEvent({...attempt,context_assisted:false}).context_raw_score_ppm,undefined);
+  for(const event of [{...proven,context_assisted:false},{...proven,operational_policy_id:'unknown'},{...proven,operational_policy_id:V2_OPERATIONAL_POLICY}])
+    assert.deepEqual(readingSnapshot({...snapshot,last_accepted:event},meter).last_accepted,accepted);
 });

@@ -274,6 +274,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             try:
                 if runtime is not None:
                     current=runtime;runtime=None
+                    current.stop_digit_evidence()
                     if reconcile_task is not None:
                         reconcile_task.cancel()
                         await asyncio.gather(reconcile_task,return_exceptions=True)

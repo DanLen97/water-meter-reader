@@ -49,10 +49,15 @@ scaled to fit with neutral padding; it is **not** an independent model input.
 The whole-strip model is run only during acquisition. Unaligned frames have no
 crop. If capture/evaluation failed before usable evidence or the optional
 rendering/storage budget cannot retain it, details remain unavailable, never
-reconstructed. Optional contact-sheet rendering is deferred until after mandatory
-inference and native decision, under the existing bounded recording/image slot;
-retained aligned RGB references are capped at 8 MiB per attempt and optional
-rendering reserves a small separate timeout budget. Retention includes both metadata bytes and sheets under the
+reconstructed. Optional contact-sheet rendering and detail insertion occur only after the
+mandatory attempt, reading and any required contextual proof have committed.
+One process-wide nonwaiting optional worker reserve (no queue) has a separate
+one-second deadline; retained aligned RGB references are capped at 8 MiB per
+attempt. The worker does not use mandatory image slots or the scheduling record
+budget. A stalled worker prevents another optional worker from accumulating,
+not subsequent measurements. The late append revalidates the retained exact
+parent, identity and stored contextual proof, uses a nonwaiting database writer
+and skips on expiry, busy storage, pruned/changed data, or full shared budget. Retention includes both metadata bytes and sheets under the
 existing diagnostic count and total byte caps, cascading with the parent pair.
 
 `GET /api/v1/meters/{id}/attempts/{observation_id}/digit-evidence` returns the
@@ -62,3 +67,30 @@ the matching bounded JPEG (0–9, at most 64 KiB), or 404. Both are read-only,
 noncacheable and meter/attempt-scoped. No raw image paths, credentials,
 network or inference are used for readback. Attempt DTO `has_digit_evidence`
 is false when no retained child exists.
+
+
+### Context-assisted V2 events (#35)
+
+Schema v10 adds `reading_context_evidence` (bounded canonical original
+capture/anchor/interval inputs, SHA-256 corruption detection, actual raw minimum)
+and `reading_context_clock` (opaque process session/epoch and actual accepted
+capture monotonic milliseconds). No prior event receives new metadata.
+Context proofs are retained while either the corresponding accepted history or
+attempt row remains; optional image and per-frame diagnostic retention cannot
+erase a current accepted proof. Clock markers follow accepted history, and
+pruning the independent anchor prevents further contextual acceptance.
+
+Ordinary v1 event/attempt DTO fields and the >=900000 ppm `model_score_ppm`
+constraint remain unchanged. Actual contextual acceptance has
+`operational_policy_id="own-window-rollover-v2-static-burst-physics-context-v1"`
+and `context_assisted:true` on the accepted event. The matching attempt has
+`context_assisted:true`, `context_raw_score_ppm` (actual minimum raw model score,
+500001..899999) and `model_score_ppm:null`. It remains an accepted native
+coherent burst with no calibrated quality. Optional retained #34 per-frame
+evidence uses the new exact policy ID, complete frames and
+`context_supported` reason only on actual assisted digits; other raw
+digits keep their original scores and `raw_digit` reason. The writer assigns
+these labels from independently validated proof and discards inconsistent
+optional detail rather than claiming contextual evidence that did not occur.
+The restart/clock-session anchor requirement and proof arithmetic are in
+[v2 operational policy](v2-operational-policy.md#context-assisted-extension-35).

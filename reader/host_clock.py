@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import threading
 import time
+from uuid import uuid4
 
 HOST_CLOCK_POLICY_ID = "local-clock-continuity-v1"
 
@@ -68,6 +69,7 @@ class HostClockSampler:
         self._failure: str | None = None
         self._ready = False
         self._epoch = 0
+        self._session = str(uuid4())
         self._reason = "warming_up" if assume_synchronized else "host_sync_not_assumed"
 
     @property
@@ -81,6 +83,15 @@ class HostClockSampler:
         """Bounded diagnostic reason, without clock values or external calls."""
         with self._lock:
             return self._reason
+
+    def continuity_token(self):
+        """Opaque session/epoch marker; only one continuously ready sampler qualifies.
+
+        Restart, provider replacement, or loss of readiness forces a new
+        independent optical anchor before context can use elapsed UTC.
+        """
+        with self._lock:
+            return f"{self._session}:{self._epoch}" if self._ready else None
 
     def qualification_lease(self):
         """Revoke accepted/provisional commit on later loss of readiness (ABA-safe)."""
