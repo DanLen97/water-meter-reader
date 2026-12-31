@@ -223,3 +223,44 @@ test('legacy backend phase diagnostic stays explicit and never invents model ide
     assert.equal(calls[0].body.engine,'phase');
   },320,{reply:legacyPhaseReply,defaultEngine:'phase'});
 });
+
+
+const phaseWithRawHint={...phaseReply,regions:[phaseReply.regions[0],{...phaseReply.regions[1],raw_candidate:7,raw_confidence:.985}]};
+for(const language of ['en','de']){
+  test('uncertain phase raw optical hint stays separate from a candidate ('+language+')',async()=>{
+    await fixture(async(page,calls)=>{
+      const de=language==='de';
+      await page.getByRole('button',{name:de?'Erkennung testen':'Test recognition',exact:true}).click();
+      const digit=page.getByRole('article').filter({has:page.getByRole('heading',{name:de?'Ziffer 2':'Digit 2',exact:true})});
+      await digit.getByText(de?'Kein eindeutiger Kandidat':'No definite candidate',{exact:true}).waitFor();
+      await digit.getByText(de?'Modell-Rohhinweis (kein bestätigter Messwert): 7':'Raw model hint (not an accepted reading): 7',{exact:true}).waitFor();
+      await digit.getByText(de?'Modell-Rohscore (unkalibriert): 0,985 / 1':'Raw model confidence (uncalibrated score): 0.985 / 1',{exact:true}).waitFor();
+      assert.equal(await digit.getByText(de?'Kandidat: 7':'Candidate: 7',{exact:true}).count(),0);
+      assert.equal(await page.getByText(de?'Kandidat: 2':'Candidate: 2',{exact:true}).count(),1);
+      assert.equal(calls.length,1);
+    },320,{metadata,reply:phaseWithRawHint,defaultEngine:'phase',language});
+  });
+}
+test('malformed raw optical confidence prevents rendering misleading evidence',async()=>{
+  await fixture(async(page,calls)=>{
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Recognition test unavailable.',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Raw model hint (not an accepted reading): 7',{exact:true}).count(),0);
+    assert.equal(await page.getByText('Candidate: 2',{exact:true}).count(),0);
+    assert.equal(calls.length,1);
+  },320,{metadata,reply:{...phaseWithRawHint,regions:[phaseWithRawHint.regions[0],{...phaseWithRawHint.regions[1],raw_confidence:1.03}]},defaultEngine:'phase'});
+});
+
+
+test('raw optical hint does not resolve a rollover between adjacent digits',async()=>{
+  const transition={...uncertainEvidence,status:'transition_candidate',reason:'observed_adjacent_transition',adjacent:[9,0],phase_tenth:95,raw_phase_tenth:95,group_mass:.95,missing_mass:.02};
+  await fixture(async(page,calls)=>{
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    const digit=page.getByRole('article').filter({has:page.getByRole('heading',{name:'Digit 2',exact:true})});
+    await digit.getByText('No definite candidate',{exact:true}).waitFor();
+    await digit.getByText('Raw model hint (not an accepted reading): 0',{exact:true}).waitFor();
+    await digit.getByText('Adjacent digits: 9 → 0 (unresolved)',{exact:true}).waitFor();
+    assert.equal(await digit.getByText('Candidate: 0',{exact:true}).count(),0);
+    assert.equal(calls.length,1);
+  },320,{metadata,reply:{...phaseReply,regions:[phaseReply.regions[0],{...phaseReply.regions[1],reason:transition.reason,confidence:.95,raw_candidate:0,raw_confidence:.93,phase:transition}]},defaultEngine:'phase'});
+});

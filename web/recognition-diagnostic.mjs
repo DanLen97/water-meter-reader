@@ -105,7 +105,11 @@ function parseResponse(value,config,engine,metadata,legacy){
     if(r.kind==='digit'&&engine==='stock'&&!nullable(r.raw_candidate,digit))throw new Error('invalid raw OCR evidence');
     if(r.kind==='digit'&&engine==='phase'){
       const p=r.phase;
-      if(!object(p)||p.reason!==r.reason||p.candidate!==r.candidate||p.group_mass!==r.confidence||r.raw_candidate!==null||r.polarity!==null||
+      // Raw optical classification is independent of strict phase evidence.
+      const raw=r.raw_candidate??null,rawConfidence=r.raw_confidence??null;
+      if(!nullable(raw,digit)||!nullable(rawConfidence,n=>finite(n,0,1))||
+         (raw===null)!==(rawConfidence===null)||(raw!==null&&!validModelId(value.model_id)))throw new Error('invalid raw model evidence');
+      if(!object(p)||p.reason!==r.reason||p.candidate!==r.candidate||p.group_mass!==r.confidence||r.polarity!==null||
          !['settled_candidate','transition_candidate','uncertain','unreadable'].includes(p.status)||
          (p.status==='settled_candidate'?'candidate':p.status==='unreadable'?'unreadable':'uncertain')!==r.status||
          !nullable(p.raw_phase_tenth,phaseIndex)||!nullable(p.phase_tenth,phaseIndex)||!nullable(p.adjacent,adjacent)||
@@ -188,6 +192,10 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
         else row.append(node('p',t('Kein eindeutiger Kandidat','No definite candidate'),'muted'));
         if(r.kind==='digit'&&engine==='stock'&&r.status!=='candidate'&&r.raw_candidate!==null)row.append(node('p',t('OCR-Rohwert (kein Kandidat)','Raw OCR (not a candidate)')+': '+r.raw_candidate,'muted small'));
         if(r.kind==='digit'&&engine==='phase'){
+          if(r.raw_candidate!=null){
+            row.append(node('p',t('Modell-Rohhinweis (kein bestätigter Messwert)','Raw model hint (not an accepted reading)')+': '+r.raw_candidate,'muted small'));
+            row.append(node('p',t('Modell-Rohscore (unkalibriert)','Raw model confidence (uncalibrated score)')+': '+new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:3}).format(r.raw_confidence)+' / 1','small'));
+          }
           const p=r.phase;const fmt=value=>new Intl.NumberFormat(de?'de':'en',{minimumFractionDigits:1,maximumFractionDigits:1}).format(value/10);
           if(p.raw_phase_tenth!==null)row.append(node('p',t('Walzenphase roh (keine Ziffer)','Raw wheel phase (not a digit)')+': '+fmt(p.raw_phase_tenth),'muted small'));
           if(p.adjacent!==null)row.append(node('p',`${t('Benachbarte Ziffern','Adjacent digits')}: ${p.adjacent.join(' → ')} (${t('nicht aufgelöst','unresolved')})`));
