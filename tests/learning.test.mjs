@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {canonicalLearningValue,parseLearningExample,parseLearningStatus,previewSha256Fallback} from '../web/learning.mjs';
+import {canonicalLearningValue,parseLearningExample,parseLearningStatus,previewSha256Fallback,partialMaskComplete} from '../web/learning.mjs';
 const meter='11111111-1111-4111-8111-111111111111',id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const example={id,status:'pending',revision:0,attempt_status:'rejected',attempt_reason:'unresolved_region',attempt_completed_at_ms:1798636800000,sha256:'a'.repeat(64),width:640,height:96,suggested_raw_m3:'12.3',label_m3:null,resolution_m3:'0.001'};
 const snapshot={meter_id:meter,enabled:false,revision:0,pending_count:1,usage:{meter_count:1,max_meter_count:200,total_image_bytes:12000,max_total_image_bytes:67108864,full:false},examples:[example]};
@@ -50,4 +50,15 @@ test('bounded preview SHA-256 fallback matches known vectors and platform across
     assert.equal(previewSha256Fallback(bytes),createHash('sha256').update(bytes).digest('hex'),String(size));
   }
   assert.throws(()=>previewSha256Fallback(new Uint8Array(1048577)));
+});
+
+test('partial mask requires explicit position count, including trailing and unknown leading zeros',()=>{
+  for(const [input,mask,valid] of [
+    ['00288.85','00288.85?',false],['288.850','00288.85?',true],['00288,857','00288.85?',true],
+    ['28.857','00288.85?',false],['00288.8570','00288.85?',false],['00288.85?','00288.85?',false],
+    ['88.123','00?88.123',false],['088.123','00?88.123',true],['988.123','00?88.123',true],
+    ['123.4','?123.4',false],['0123.4','?123.4',true],['9123,4','?123.4',true],
+    ['0','000?',true],['1.0','000?',false],['0.1','000.1?',false],['0.10','000.1?',true],
+    ['123.456','123.456',false],['1','?',false]
+  ])assert.equal(partialMaskComplete(input,mask),valid,input+' / '+mask);
 });

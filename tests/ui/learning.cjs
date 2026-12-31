@@ -208,8 +208,11 @@ test('verified crop is default in DE/mobile and EN/desktop, original toggle and 
     assert.equal(requests.filter(r=>r.route.endsWith('/image')).length,0);
     assert.deepEqual(await page.locator('.learning-image img').evaluate(img=>[img.naturalWidth,img.naturalHeight]),[320,80]);
     assert.equal(await input.inputValue(),partial);assert(await confirm.isDisabled());
-    assert(await page.getByText(de?'Unbekannte Ziffern (?) selbst am Bild ablesen und ersetzen. Erst dann bestätigen.':'Read and replace unknown digits (?) from the image before confirming.',{exact:true}).isVisible());
+    assert(await page.getByText(de?'Unbekannte Ziffern (?) am Bild ablesen und ersetzen. Alle Stellen beibehalten, auch Nullen.':'Read and replace unknown digits (?) from the image. Keep every position, including zeros.',{exact:true}).isVisible());
     assert.match(await zip.getAttribute('class'),/primary/);
+    assert.equal(await zip.textContent(),de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)');
+    await input.fill(de?'00123,45':'00123.45');assert(await confirm.isDisabled(),'removing the unknown position may not imply a trailing zero');
+    assert(await page.locator('.learning-unknown').isVisible());assert.equal(mutations.length,0);
     const geometry=await page.evaluate(()=>{const input=document.querySelector('#learning-label-value').getBoundingClientRect(),button=document.querySelector('.learning-value-entry .primary').getBoundingClientRect(),image=document.querySelector('.learning-image').getBoundingClientRect();return {inputBottom:input.bottom,buttonBottom:button.bottom,imageTop:image.top};});
     assert(geometry.inputBottom<=geometry.imageTop&&geometry.buttonBottom<=geometry.imageTop&&geometry.imageTop-geometry.inputBottom<220,'label and action must sit immediately above preview');
     await input.fill(de?'00123,4?6':'00123.4?6');await original.click();await page.getByRole('img',{name:de?'Gespeichertes Originalbild des Zählers':'Retained original meter image'}).waitFor();
@@ -223,8 +226,11 @@ test('verified crop is default in DE/mobile and EN/desktop, original toggle and 
     await confirm.click();await page.waitForFunction(()=>document.querySelector('.learning-badge').textContent==='2');
     assert.deepEqual(mutations[0].body,{expected_revision:0,status:'confirmed',label_m3:'123.486'});
     await page.locator('.learning-example-row').first().click();assert.equal(await input.inputValue(),de?'12,3':'12.3','exact raw suggestion takes priority over display mask');
+    await page.waitForFunction(()=>!document.querySelector('.learning-value-entry .primary').disabled);
     await page.getByLabel(de?'Lernbilder filtern':'Filter learning images').selectOption('confirmed');
     await page.locator('.learning-example-row').first().click();assert.equal(await input.inputValue(),de?'123,486':'123.486','human label takes priority');
+    await page.waitForFunction(()=>!document.querySelector('.learning-value-entry .primary').disabled);
+    await input.fill(de?'123,48':'123.48');assert.equal(await page.getByRole('button',{name:de?'Beschriftung speichern':'Save label',exact:true}).isDisabled(),false,'existing human label editing is not constrained by old partial mask');
   });
 });
 test('bad preview linkage, digest, dimension or byte cap falls back to original without labeling',async()=>{

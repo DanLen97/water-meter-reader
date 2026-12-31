@@ -23,6 +23,15 @@ export function canonicalLearningValue(value,resolution){
   const n=ml(normalized),r=ml(resolution);return n!==null&&r!==null&&r>0n&&n%r===0n?normalized:null;
 }
 const displayMask=v=>typeof v==='string'&&/^[0-9?]{1,13}(?:\.[0-9?]{1,6})?$/.test(v)&&/[0-9]/.test(v);
+/* Completing a partial positional display must not silently turn an omitted
+   fractional digit into zero or discard an unknown leading roller. Known
+   leading zeros may be omitted, but every unknown position is explicit. */
+export function partialMaskComplete(value,mask){
+  if(!displayMask(mask)||!mask.includes('?')||typeof value!=='string'||! /^\d{1,13}(?:[.,]\d{1,6})?$/.test(value.trim()))return false;
+  const [whole,fraction='']=value.trim().replace(',','.').split('.'),[maskWhole,maskFraction='']=mask.split('.');
+  const minimumWhole=Math.max(1,maskWhole.replace(/^0+/,'').length);
+  return whole.length>=minimumWhole&&fraction.length===maskFraction.length;
+}
 export function parseLearningExample(v){
   if(!object(v)||!id(v.id)||!statuses.includes(v.status)||!integer(v.revision)||!attempts.includes(v.attempt_status)||
      !isCode(v.attempt_reason)||!integer(v.attempt_completed_at_ms,253402300799999)||typeof v.sha256!=='string'||!HASH.test(v.sha256)||
@@ -233,7 +242,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   const controls=el('div',undefined,'learning-controls'),select=el('select');select.setAttribute('aria-label',t('Lernbilder filtern','Filter learning images'));
   const filters=Object.entries({pending:t('Offen','Pending'),confirmed:t('Bestätigt','Confirmed'),uncertain:t('Unsicher','Uncertain'),all:t('Alle','All')});
   for(const [key,label] of filters){const o=el('option',label);o.value=key;select.append(o);}select.value=filter;
-  const exportButton=btn(t('Bestätigte Bilder (ZIP)','Confirmed images (ZIP)'),exportConfirmed,'primary');
+  const exportButton=btn(t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'),exportConfirmed,'primary');
   exportButton.setAttribute('aria-label',t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'));
   const bulkButton=btn(t('Bestätigte Bilder löschen','Delete confirmed images'),()=>bulkDelete(),'danger-button');
   controls.append(select,exportButton);const list=el('div',undefined,'learning-example-list'),detail=el('div',undefined,'learning-editor'),examplesArea=el('div',undefined,'learning-examples-area');examplesArea.append(list,detail);
@@ -271,8 +280,9 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   }
   function setEditorBusy(){
     if(!editor)return;const lock=busy||blocked||editor.stale;
-    editor.input.disabled=lock;editor.confirm.disabled=lock||!editor.imageReady||editor.input.value.includes('?');
-    editor.unknownWarning.hidden=!editor.input.value.includes('?');editor.uncertain.disabled=lock;editor.remove.disabled=lock;editor.preview.disabled=busy;editor.original.disabled=busy;
+    const incomplete=editor.input.value.includes('?')||(editor.partialMask!==null&&!partialMaskComplete(editor.input.value,editor.partialMask));
+    editor.input.disabled=lock;editor.confirm.disabled=lock||!editor.imageReady||incomplete;
+    editor.unknownWarning.hidden=!incomplete;editor.uncertain.disabled=lock;editor.remove.disabled=lock;editor.preview.disabled=busy;editor.original.disabled=busy;
   }
   function openExample(example){
     if(!active()||busy||!status?.examples.some(x=>x.id===example.id&&x.revision===example.revision))return;
@@ -291,9 +301,10 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     const label=el('label',t('Abgelesener Rohstand (m³)','Observed raw display (m³)'));label.htmlFor='learning-label-value';
     const input=el('input');input.id=label.htmlFor;input.type='text';input.inputMode='decimal';input.maxLength=21;input.autocomplete='off';
     const initial=example.label_m3??example.suggested_raw_m3??example.suggested_display??null;
+    const partialMask=example.label_m3===null&&example.suggested_raw_m3===null&&example.suggested_display?.includes('?')?example.suggested_display:null;
     input.value=initial===null?'':language==='de'?initial.replace('.',','):initial;
     const resolution=el('p',t('Auflösung: ','Resolution: ')+formatVolume(language,example.resolution_m3),'muted small');
-    const unknownWarning=el('p',t('Unbekannte Ziffern (?) selbst am Bild ablesen und ersetzen. Erst dann bestätigen.','Read and replace unknown digits (?) from the image before confirming.'),'learning-unknown small');unknownWarning.setAttribute('role','status');unknownWarning.hidden=true;
+    const unknownWarning=el('p',t('Unbekannte Ziffern (?) am Bild ablesen und ersetzen. Alle Stellen beibehalten, auch Nullen.','Read and replace unknown digits (?) from the image. Keep every position, including zeros.'),'learning-unknown small');unknownWarning.setAttribute('role','status');unknownWarning.hidden=true;
     const notice=el('p',undefined,'learning-action-status small');notice.setAttribute('role','status');
     const buttons=el('div',undefined,'learning-label-actions');
     const confirm=btn(example.status==='confirmed'?t('Beschriftung speichern','Save label'):t('Wert bestätigen','Confirm value'),()=>saveLabel('confirmed'),'primary');
@@ -302,7 +313,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     const valueEntry=el('div',undefined,'learning-value-entry');valueEntry.append(input,confirm);
     buttons.append(uncertain,remove);form.append(label,valueEntry,resolution,unknownWarning,notice,buttons);
     detail.append(title,meta,reason,form,imageHead,imageNote,imageBox);
-    editor={example,input,notice,confirm,uncertain,remove,unknownWarning,preview,original,stale:false,dirty:false,imageReady:false};
+    editor={example,input,notice,confirm,uncertain,remove,unknownWarning,partialMask,preview,original,stale:false,dirty:false,imageReady:false};
     input.addEventListener('input',()=>{if(editor?.example.id===example.id){editor.dirty=true;resetEditorMessage();setEditorBusy();}});
     async function loadImage(kind,fallback=false){
       if(!active()||busy||editor?.example.id!==example.id)return;
@@ -363,6 +374,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   }
   function saveLabel(kind){
     if(!editor||editor.stale||busy||blocked||(kind==='confirmed'&&!editor.imageReady))return;
+    if(kind==='confirmed'&&editor.partialMask!==null&&!partialMaskComplete(editor.input.value,editor.partialMask)){setEditorBusy();editor.input.focus();return;}
     const example=editor.example,label=kind==='confirmed'?canonicalLearningValue(editor.input.value,example.resolution_m3):null;
     if(kind==='confirmed'&&label===null){editor.notice.textContent=t('Gib einen exakten, nichtnegativen Rohstand passend zur Auflösung ein.','Enter an exact nonnegative raw display matching the resolution.');editor.notice.className='notice error';editor.input.focus();return;}
     mutate(async()=>{
