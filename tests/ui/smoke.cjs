@@ -52,6 +52,7 @@ async function fixture(options={}) {
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const raw=Buffer.concat(chunks).toString('utf8');const body=JSON.parse(raw);calls.push({method:req.method,body,raw,path:url.pathname});
       if(url.pathname.endsWith('/preview'))return reply(200,{review_token:'a'.repeat(64),name:body.name,camera:body.camera,image:{width:4,height:3},digits:1,dials:0,baseline_m3:'0',conflicts:{meter_name:1,camera_name:1,camera_url:1}});
       if(body.confirm_new!==true||body.acknowledge_conflicts!==true)return reply(409,{detail:'explicit confirmation required'});
+      if(options.portableHold)await options.portableHold();if(options.portableCommitError)return reply(500,{detail:"uncertain fixture"});
       const id='22222222-2222-4222-8222-222222222222';meterRecords.set(id,{...initial,id,name:body.name,baseline_m3:'0',acquisition_enabled:false});return reply(201,configFor(id));
     }
     if(url.pathname==='/api/v1/recognition-engine'&&req.method==='GET'&&options.modelStatus){
@@ -2236,4 +2237,22 @@ test('portable configuration export and explicit import confirmation stay local 
       assert(!await page.locator('.portable-dialog').count());assert(page.url().includes('/config/reference'));
     },{portable,ingress:true});
   }
+});
+test('portable confirmation retains busy fence and uncertain Escape reloads meter list',async()=>{
+  const portable={schema:1,name:'Held import',camera:{name:'Synthetic camera',url:'http://192.168.10.8/snapshot.jpg',requires_credentials:true},reference_jpeg_base64:testJpeg.toString('base64'),orientation:{quarter_turns:0,fine_millidegrees:0},digits:[{rect:{x:0,y:0,width:500000,height:500000},exponent:0}],dials:[],operation:{baseline_m3:'0',interval_seconds:300,frames_per_attempt:3,retry_count:2,max_rate_m3_per_hour:'1',rollover_capacity_m3:null}};
+  let release,entered;const gate=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve);
+  try{await withPage(340,'en-US',async({page,calls,requests})=>{
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();await page.locator('.mobile-nav').getByRole('button',{name:'Import configuration',exact:true}).click();
+    const dialog=page.getByRole('dialog'),submit=dialog.getByRole('button',{name:'Import new meter'}),ack=dialog.locator('input[type=checkbox]'),user=dialog.getByLabel('Camera username'),pass=dialog.getByLabel('Camera password');
+    await dialog.getByLabel('Paste configuration').fill(JSON.stringify(portable));await dialog.getByRole('button',{name:'Validate preview'}).click();await dialog.getByText('Held import',{exact:true}).waitFor();
+    await user.fill('fixture-user');await pass.fill('fixture-password');await ack.check();await submit.click();await started;
+    try{assert(await ack.isDisabled());assert(await user.isDisabled());assert(await pass.isDisabled());assert(await submit.isDisabled());
+    // Even an adversarial dispatched change cannot unlock the in-flight fence.
+    await ack.evaluate(el=>{el.checked=false;el.dispatchEvent(new Event('change',{bubbles:true}));el.checked=true;el.dispatchEvent(new Event('change',{bubbles:true}));});
+    assert(await submit.isDisabled());await submit.evaluate(el=>el.click());await page.keyboard.press('Escape');assert(await dialog.isVisible());assert.equal(calls.filter(c=>c.path.endsWith('/import')).length,1);
+    }finally{release();}
+    await dialog.getByText(/Import status uncertain/).waitFor();const before=requests.filter(r=>r.path=='/api/v1/meters'&&r.method=='GET').length;
+    assert(await submit.isDisabled());await page.keyboard.press('Escape');await dialog.waitFor({state:'detached'});await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    assert(requests.filter(r=>r.path==='/api/v1/meters'&&r.method==='GET').length>before);assert.equal(calls.filter(c=>c.path.endsWith('/import')).length,1);
+  },{portable,portableHold:()=>{entered();return gate;},portableCommitError:true,ingress:true});}finally{release();}
 });

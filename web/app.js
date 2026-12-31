@@ -396,9 +396,11 @@ function importPortable(){
   const pass=element("input",{type:"password",autocomplete:"new-password",maxlength:256,"aria-label":t("Kamera Passwort","Camera password")});
   const auth=element("div",{},paragraph(t("Kamera-Zugangsdaten lokal erneut eingeben.","Re-enter camera credentials locally.")),user,pass);auth.hidden=true;
   const ack=element("input",{type:"checkbox"}),conflict=element("label",{},ack,t("Trotz bestehender Treffer separate Einträge erstellen","Create separate records despite existing matches"));conflict.hidden=true;
-  const close=button(t("Schließen","Close"),()=>{if(!busy){closePortable(dialog);if(uncertain)loadMeters();}});
+  const dismiss=()=>{if(busy)return;closePortable(dialog);if(uncertain)loadMeters();};
+  const close=button(t("Schließen","Close"),dismiss);
   const reset=()=>{review=null;reviewedText=null;summary.replaceChildren();auth.hidden=true;conflict.hidden=true;ack.checked=false;user.value="";pass.value="";commit.disabled=true;};
-  const setBusy=value=>{busy=value;close.disabled=value;area.disabled=file.disabled=preview.disabled=value||uncertain;commit.disabled=value||!review||(!conflict.hidden&&!ack.checked)||uncertain;};
+  const updateCommit=()=>{commit.disabled=busy||!review||(!conflict.hidden&&!ack.checked)||uncertain;};
+  const setBusy=value=>{busy=value;close.disabled=value;area.disabled=file.disabled=preview.disabled=ack.disabled=user.disabled=pass.disabled=value||uncertain;updateCommit();};
   const preview=button(t("Vorschau prüfen","Validate preview"),async()=>{
     if(busy||uncertain)return;reset();const raw=area.value.trim();if(!raw||raw.length>PORTABLE_LIMIT||new TextEncoder().encode(raw).length>PORTABLE_LIMIT){status.textContent=t("Ungültige oder zu große Datei.","Invalid or oversized document.");return;}
     setBusy(true);status.textContent=t("Wird geprüft…","Validating…");
@@ -421,10 +423,10 @@ function importPortable(){
       state.mutation=false;closePortable(dialog);history.pushState(null,"","#/meter/"+result.id+"/config/reference");await loadMeters();showToast(t("Importiert. Bitte Geometrie und Basiswert prüfen.","Imported. Review geometry and baseline."));
     }catch(error){state.mutation=false;if(error.status&&error.status<500){reset();status.textContent=t("Import abgelehnt. Bitte Vorschau neu prüfen.","Import refused. Validate the preview again.");}else{uncertain=true;reset();status.textContent=t("Importstatus unklar. Schließen und Liste neu laden; nicht erneut importieren.","Import status uncertain. Close and reload the list; do not retry.");}}finally{setBusy(false);}
   },{className:"primary",disabled:true});
-  area.addEventListener("input",()=>{reset();status.textContent="";});ack.addEventListener("change",()=>setBusy(false));
-  file.addEventListener("change",async()=>{reset();const chosen=file.files?.[0];file.value="";if(!chosen)return;try{if(chosen.size>PORTABLE_LIMIT)throw new Error();setBusy(true);area.value=await chosen.text();status.textContent="";}catch{status.textContent=t("Datei zu groß oder nicht lesbar.","File too large or unreadable.");}finally{setBusy(false);}});
+  area.addEventListener("input",()=>{if(busy||uncertain)return;reset();status.textContent="";});ack.addEventListener("change",()=>{if(!busy&&!uncertain)updateCommit();});
+  file.addEventListener("change",async()=>{if(busy||uncertain)return;reset();const chosen=file.files?.[0];file.value="";if(!chosen)return;try{if(chosen.size>PORTABLE_LIMIT)throw new Error();setBusy(true);area.value=await chosen.text();status.textContent="";}catch{status.textContent=t("Datei zu groß oder nicht lesbar.","File too large or unreadable.");}finally{setBusy(false);}});
   dialog.append(paragraph(t("JSON einfügen oder Datei auswählen. Es wird keine Kamera kontaktiert.","Paste JSON or choose a file. No camera will be contacted."),"muted small"),file,area,status,summary,auth,conflict,element("div",{className:"form-footer"},close,preview,commit));
-  dialog.addEventListener("cancel",event=>{event.preventDefault();if(!busy)closePortable(dialog);});
+  dialog.addEventListener("cancel",event=>{event.preventDefault();dismiss();});
 }
 function meterMenu(meter){
   const pop=element("div",{className:"meter-menu-panel",hidden:""});pop.hidden=true;
