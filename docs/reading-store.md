@@ -97,3 +97,12 @@ these labels from independently validated proof and discards inconsistent
 optional detail rather than claiming contextual evidence that did not occur.
 The restart/clock-session anchor requirement and proof arithmetic are in
 [v2 operational policy](v2-operational-policy.md#context-assisted-extension-35).
+
+The History chart reads `GET /api/v1/meters/{id}/reading-series`, a
+no-store, meter-scoped snapshot of the currently retained accepted history.
+The response contains only `meter_id` and `points` (each with the actual
+`observed_at_ms` and canonical exact decimal `total_m3`). It is bounded by the
+configured history count (at most 10,000), ordered ascending by observation
+time with storage row ID as an internal tie-break. Manual baseline events,
+provisional/rejected/failed attempts, images and diagnostic hints are not part
+of this series. The read does not alter retention or acceptance.

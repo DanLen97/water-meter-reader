@@ -1092,6 +1092,32 @@ class ReadingStore:
             attempts=[self._attempt_dto(row) for row in self._attempt_rows(db,meter_id,min(limit,self.retention.attempt_count))]
             return {"meter_id":meter_id,"readings":readings,"attempts":attempts}
 
+    def reading_series(self,meter_id):
+        """Bounded actual accepted totals only, in observation-time order.
+
+        Match existing retention's newest capture-sequence selection. Sorting
+        the bounded result by time and storage row ID handles equal timestamps
+        without making a query over attempts, images or manual baseline data.
+        """
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            if db.execute("SELECT 1 FROM meters WHERE id=?",(meter_id,)).fetchone() is None:
+                return None
+            rows=db.execute("""SELECT observed_at_ms,total_ml FROM
+                (SELECT observed_at_ms,total_ml,rowid AS event_rowid
+                 FROM accepted_history WHERE meter_id=? ORDER BY capture_sequence DESC LIMIT ?)
+                ORDER BY observed_at_ms,event_rowid""",
+                (meter_id,min(self.retention.history_count,10_000))).fetchall()
+            points=[]
+            for row in rows:
+                stamp,total=row["observed_at_ms"],row["total_ml"]
+                # Browser Date's representable UTC range is smaller than the
+                # SQLite integer domain; never return a lossy or invented point.
+                if not _integer(stamp,0,8_640_000_000_000_000) or not _integer(total):
+                    raise ReadingConflict("Accepted reading series is unavailable")
+                points.append({"observed_at_ms":stamp,"total_m3":format_m3(total)})
+            return {"meter_id":meter_id,"points":points}
+
     @staticmethod
     def _digit_evidence(db,meter_id,observation_id):
         rows=db.execute("""SELECT e.frame_index,e.metadata,(e.sheet IS NOT NULL) AS has_sheet

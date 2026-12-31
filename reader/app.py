@@ -366,6 +366,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     def attempt_evidence_javascript():
         return asset("attempt-evidence.mjs","application/javascript")
 
+    @app.get("/reading-chart.mjs")
+    def reading_chart_javascript():
+        return asset("reading-chart.mjs","application/javascript")
+
     @app.get("/healthz")
     def health():
         return {"status": "ok"}
@@ -590,6 +594,16 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if limit>100:
             raise HTTPException(422,"History limit must be an integer from 1 to 100")
         result=await run_in_threadpool(readings.history_snapshot,meter_id,limit)
+        if result is None:
+            raise HTTPException(404,"Meter not found")
+        return result
+
+    @app.get("/api/v1/meters/{meter_id}/reading-series")
+    async def get_reading_series(meter_id:str,request:Request):
+        check_meter_id(meter_id)
+        if request.query_params:
+            raise HTTPException(422,"Reading series does not accept query parameters")
+        result=await run_in_threadpool(readings.reading_series,meter_id)
         if result is None:
             raise HTTPException(404,"Meter not found")
         return result
