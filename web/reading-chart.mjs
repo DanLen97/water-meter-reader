@@ -32,9 +32,13 @@ const decimal=(v)=>Number(v.toFixed(2));
 function gapLimit(points){
   const intervals=[];
   for(let i=1;i<points.length;i++){const elapsed=points[i].observed_at_ms-points[i-1].observed_at_ms;if(elapsed>0)intervals.push(elapsed);}
-  if(intervals.length<2)return 3600000;
+  // Infer a visible typical cadence only from at least three intervals.
+  // The lower median resists an isolated long hole; the margin tolerates
+  // ordinary acquisition jitter without requiring a historical schedule.
+  if(intervals.length<3)return 3600000;
   intervals.sort((a,b)=>a-b);
-  return Math.min(3600000,Math.max(900000,3*intervals[Math.floor((intervals.length-1)/2)]));
+  const typical=intervals[Math.floor((intervals.length-1)/2)];
+  return Math.min(3600000,Math.max(typical+90000,1.8*typical));
 }
 const MINUTE=60000,DAY=86400000;
 // Natural local wall-clock ticks, independent of the actual observations.
@@ -121,7 +125,7 @@ export function readingChart({meterId,language='en',request,isCurrent=()=>true})
   }
   const legend=dom('div','reading-chart-legend');legend.setAttribute('role','group');legend.setAttribute('aria-label',t('Legende','Legend'));
   for(const [kind,label] of [['measured',t('Bestätigte Messungen','Confirmed readings')],['gap',t('Lücke ohne bestätigte Messung','Gap without confirmed readings')]]){
-    const item=dom('span','reading-chart-legend-item'),swatch=dom('span','reading-chart-swatch '+kind);swatch.setAttribute('aria-hidden','true');item.append(swatch,dom('span',null,label));legend.append(item);
+    const item=dom('span','reading-chart-legend-item'),swatch=dom('span','reading-chart-swatch '+kind);swatch.setAttribute('aria-hidden','true');if(kind==='gap')item.title=t('Längere Lücken relativ zu den sichtbaren Messabständen, kein Nachweis eines Fehlers.','Longer gaps relative to visible reading intervals, not proof of a failure.');item.append(swatch,dom('span',null,label));legend.append(item);
   }
   header.append(controls);element.append(header,plot,legend,coverage,detail,status);
   const fullTime=new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'medium'}),shortDate=new Intl.DateTimeFormat(locale,{month:'short',day:'numeric'}),yearDate=new Intl.DateTimeFormat(locale,{year:'numeric',month:'short',day:'numeric'}),shortTime=new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit'}),secondTime=new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit',second:'2-digit'}),offsetTime=new Intl.DateTimeFormat(locale,{timeZoneName:'shortOffset'});
@@ -181,7 +185,7 @@ export function readingChart({meterId,language='en',request,isCurrent=()=>true})
     }
     marker=svgNode('circle',{r:4,class:'reading-chart-selected'});plot.append(marker);
     const count=visible.length===1?t('1 bestätigte Messung','1 confirmed reading'):visible.length+' '+t('bestätigte Messungen','confirmed readings');
-    plot.setAttribute('aria-description',t('Grün verbindet nahe bestätigte Messungen. Rot markiert längere Lücken ohne bestätigte Messung, nicht zwingend einen Fehler.','Green connects nearby confirmed readings. Red marks longer gaps without confirmed readings, not necessarily a failure.'));
+    plot.setAttribute('aria-description',t('Grün hinterlegt nahe bestätigte Messungen. Rot markiert längere Lücken relativ zu den sichtbaren Messabständen, nicht zwingend einen Fehler.','Green shades nearby confirmed readings. Red marks longer gaps relative to visible reading intervals, not necessarily a failure.'));
     const extent=fullTime.format(first.observed_at_ms)+(first.observed_at_ms===last.observed_at_ms?'':' – '+fullTime.format(last.observed_at_ms));
     updateText(coverage,count+(all.length!==visible.length?t(' von ',' of ')+all.length+t(' gespeichert',' retained'):'')+' · '+extent);
     const restored=selectedKey===null?-1:visible.findIndex(p=>key(p)===selectedKey);if(restored<0)selectedKey=null;select(restored>=0?restored:visible.length-1);

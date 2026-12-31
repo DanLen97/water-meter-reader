@@ -56,3 +56,12 @@ test('local-time ticks are regular, within observed extent, and adapt to mobile 
   for(const g of [wide,narrow])for(const tick of g.timeTicks){assert(tick.time>=from&&tick.time<=to);assert(tick.x>=g.left&&tick.x<=g.right);}
   const single=chartGeometry(data.slice(0,1),280);assert.deepEqual(single.timeTicks.map(t=>t.time),[from]);
 });
+
+test('regular five-minute accepted series highlights one missing confirmation but tolerates ordinary jitter',()=>{
+  const data=parseSeries(series([0,5,10,16.5,26.5,31.5,36.5].map((minute,i)=>point(now+minute*60000,String(i+1)))),meter);
+  const g=chartGeometry(data,720);
+  assert.deepEqual(g.gapBands,[{from:g.points[3].x,to:g.points[4].x}]);
+  assert.equal(g.line.match(/M/g).length,2);
+  // Two gaps provide too little evidence for a historical cadence inference.
+  const sparse=chartGeometry(data.slice(2,5),720);assert.deepEqual(sparse.gapBands,[]);
+});

@@ -406,9 +406,9 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 .reading-chart-axis-line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}
 .reading-chart-axis{font-size:10px;fill:var(--muted);font-variant-numeric:tabular-nums}
 .reading-chart-empty{font-size:12px;fill:var(--muted)}
-.reading-chart-line{stroke:var(--good);stroke-width:1.6;fill:none;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
-.reading-chart-dots{stroke:var(--good);stroke-width:3;fill:none;stroke-linecap:round;vector-effect:non-scaling-stroke}
-.reading-chart-selected{fill:var(--panel);stroke:var(--good);stroke-width:2;vector-effect:non-scaling-stroke;pointer-events:none}
+.reading-chart-line{stroke:var(--accent);stroke-width:1.6;fill:none;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.reading-chart-dots{stroke:var(--accent);stroke-width:3;fill:none;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.reading-chart-selected{fill:var(--panel);stroke:var(--accent);stroke-width:2;vector-effect:non-scaling-stroke;pointer-events:none}
 .reading-chart-coverage{min-height:2.4em;font-size:11px;overflow-wrap:anywhere;margin:0}
 .reading-chart-detail{min-height:1.5em;margin:2px 0;font-weight:600;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .reading-chart-status{margin:2px 0 0;overflow-wrap:anywhere}.reading-chart-status:empty{display:none}

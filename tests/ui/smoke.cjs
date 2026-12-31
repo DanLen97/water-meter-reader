@@ -1912,7 +1912,7 @@ test('History diagnostic graph uses exact retained totals, local ranges, actual 
     assert.match(await coverage.innerText(),/6 .*8/);assert(await chart.locator('.reading-chart-line').isVisible());
     await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));
     assert.equal((await chart.locator('.reading-chart-line').getAttribute('d')).match(/M/g).length,2,'long actual gap must break the line');
-    assert.equal(await chart.locator('.reading-chart-line').evaluate(el=>getComputedStyle(el).stroke),dark?'rgb(133, 215, 164)':'rgb(31, 105, 66)');
+    assert.equal(await chart.locator('.reading-chart-line').evaluate(el=>getComputedStyle(el).stroke),dark?'rgb(128, 180, 244)':'rgb(36, 86, 154)');
     const legend=chart.getByRole('group',{name:de?'Legende':'Legend'});assert(await legend.getByText(de?'Bestätigte Messungen':'Confirmed readings',{exact:true}).isVisible());assert(await legend.getByText(de?'Lücke ohne bestätigte Messung':'Gap without confirmed readings',{exact:true}).isVisible());
     assert(await chart.locator('.reading-chart-measured-band').isVisible());assert(await chart.locator('.reading-chart-gap-band').isVisible());
     assert.equal(await chart.locator('.reading-chart-measured-band').evaluate(el=>getComputedStyle(el).fill),dark?'rgb(133, 215, 164)':'rgb(31, 105, 66)');
