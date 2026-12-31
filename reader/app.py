@@ -262,7 +262,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                 def currently_qualified(config):
                     return (operational_model_supported(model) and approved_operational_identity(model.verified_spec)==identity
                             and clock.ready is True and operational_layout_supported(config))
-                mqtt_runtime=MqttRuntime(mqtt_settings,qualified=currently_qualified,operational_identity=identity)
+                mqtt_runtime=MqttRuntime(mqtt_settings,qualified=currently_qualified,operational_identity=identity,
+                                         qualification_lease=clock.qualification_lease)
             mqtt_task=asyncio.create_task(mqtt_runtime.run())
             yield
         finally:

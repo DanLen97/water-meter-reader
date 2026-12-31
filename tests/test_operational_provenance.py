@@ -3,6 +3,7 @@ from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from threading import RLock
 from unittest.mock import patch
 
 from fastapi.testclient import TestClient
@@ -14,6 +15,7 @@ from reader.mqtt_settings import MqttSettingsStore
 from reader.operational_identity import V2_OPERATIONAL_POLICY as IDENTITY,V2_OPERATIONAL_SPEC,approved_operational_identity,operational_layout_supported
 from reader.reading_store import DiagnosticPair,ReadingStore
 from reader.store import Store
+from reader.scheduler import GuardedLease
 from test_calibration_api import OPERATION,BASE_ORIENTATION,reference
 from test_reading_store import METER,SOURCE,POLICY
 
@@ -22,11 +24,15 @@ DIGITS=[{"id":f"roller-{i}","rect":{"x":50_000+i*112_000,"y":250_000,"width":95_
 
 
 class MockTransport:
-    def __init__(self):self.broker_key=None;self.messages=[];self.connections=0
+    def __init__(self):self.broker_key=None;self.messages=[];self.connections=0;self.gate=None;self.before_send=None
     def connect(self):self.connections+=1;return True
     def publish(self,topic,payload,*,qos,retain):
         assert qos==1 and retain is True
-        self.messages.append((topic,payload));return True
+        if self.before_send is not None:self.before_send()
+        with self.gate() as authorized:
+            if authorized is not True:return False
+            self.messages.append((topic,payload))
+        return True
 
 
 class OperationalStoreTests(unittest.TestCase):
@@ -149,10 +155,15 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertIsNone(self.readings.last_accepted(METER))
 
     def test_mock_mqtt_publishes_only_fresh_current_exact_operational_events(self):
-        transport=MockTransport();model_ready=True
-        runtime=MqttRuntime(self.settings,qualified=lambda config:model_ready,operational_identity=IDENTITY)
-        def reconcile(settings,reconciler,load,**_kwargs):
-            transport.broker_key=load().authorized_broker
+        transport=MockTransport();model_ready=True;clock_ready=True;clock_epoch=0;lock=RLock()
+        def lease_factory():
+            epoch=clock_epoch;permitted=clock_ready
+            return GuardedLease(lambda:permitted and clock_ready and clock_epoch==epoch,lock)
+        runtime=MqttRuntime(self.settings,qualified=lambda config:model_ready and clock_ready,
+                            operational_identity=IDENTITY,qualification_lease=lease_factory)
+        def reconcile(settings,reconciler,load,**kwargs):
+            snapshot=load();transport.broker_key=snapshot.authorized_broker
+            transport.gate=lambda:kwargs["send_gate"](snapshot)
             return reconciler.reconcile(transport,load)
         with patch("reader.mqtt_runtime.reconcile_local",side_effect=reconcile):
             first=self.accepted()
@@ -166,7 +177,18 @@ class OperationalStoreTests(unittest.TestCase):
             old=self.accepted(readings=legacy,operational=False)
             self.assertIsNone(old.provenance);runtime.tick();self.assertEqual(transport.messages,[])
             self.assertEqual(transport.connections,0)
-            event=self.accepted();self.assertEqual(runtime.tick().status,"ready")
+            event=self.accepted()
+            def revoke_between_load_and_send():
+                nonlocal clock_ready,clock_epoch
+                # Detect ABA readiness loss immediately before the send gate;
+                # the durable valid event itself remains unchanged.
+                with lock:clock_ready=False;clock_epoch+=1;clock_ready=True
+                transport.before_send=None
+            transport.before_send=revoke_between_load_and_send
+            self.assertEqual(runtime.tick().status,"superseded")
+            self.assertEqual(transport.messages,[],"revoked clock epoch cannot start a send")
+            self.assertEqual(self.readings.last_accepted(METER),event)
+            self.assertEqual(runtime.tick().status,"ready")
             installation=self.settings.private_snapshot().installation_id
             water=f"water_meter_reader/{installation}/{METER}/water"
             self.assertIn((water,f"{event.total_ml//1_000_000}.{event.total_ml%1_000_000:06d}"),transport.messages)

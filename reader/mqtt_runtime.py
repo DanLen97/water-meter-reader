@@ -128,14 +128,17 @@ class MqttRuntime:
     """
     def __init__(self,settings:MqttSettingsStore,*,qualified:Callable[[dict],bool]=_not_qualified,
                  interval:float=5,refresh_interval:float=300,timeout:float=3,budget:float=15,
-                 operational_identity:OperationalIdentity|None=None):
+                 operational_identity:OperationalIdentity|None=None,qualification_lease=None):
         if not .05<=interval<=300 or not interval<=refresh_interval<=86400:
             raise ValueError("Invalid MQTT worker schedule")
         self.settings=settings
         self.qualified=qualified
         if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY:
             raise ValueError("Unreviewed operational publication policy")
+        if operational_identity is not None and not callable(qualification_lease):
+            raise ValueError("Operational publication requires a revocable clock lease")
         self.operational_identity=operational_identity
+        self.qualification_lease=qualification_lease
         self.interval=interval
         self.refresh_interval=refresh_interval
         self.timeout=timeout
@@ -177,6 +180,14 @@ class MqttRuntime:
             if not snapshot.enabled and not snapshot.cleanup_authorized:
                 result=ReconcileResult("disabled",cleanup_pending=self.settings.public()["cleanup_pending"])
             else:
+                def needs_clock(value):
+                    return self.operational_identity is not None and any(m.publication_allowed and m.latest_accepted is not None
+                                                                        for m in value.meters)
+                # Bind readiness epoch before network work, without holding
+                # its lock. An ABA recovery cannot resurrect this send batch.
+                clock_lease=self.qualification_lease() if needs_clock(snapshot) else None
+                def clock_current(value):
+                    return not needs_clock(value) or (clock_lease is not None and callable(getattr(clock_lease,"guard",None)) and clock_lease())
                 journal=OutputJournal(str(self.settings.path))
                 reconciler=MqttReconciler(private.installation_id,journal)
                 def load():
@@ -185,7 +196,7 @@ class MqttRuntime:
                     current,value=publication_snapshot(self.settings,self.qualified,operational_identity=self.operational_identity)
                     # Credentials/authority/revision must match the private
                     # settings passed to the transport, not just endpoint key.
-                    if current!=private:
+                    if current!=private or not clock_current(value):
                         raise _Superseded
                     return value
                 @contextmanager
@@ -196,10 +207,16 @@ class MqttRuntime:
                     # No journal writes, connect, network wait or ACK wait here.
                     with self.settings.connect() as db:
                         db.execute("BEGIN IMMEDIATE")
-                        current,value=publication_snapshot(self.settings,self.qualified,connection=db,operational_identity=self.operational_identity)
-                        if self._stop.is_set() or current!=private or value!=expected:
+                        # Writer lock first, clock guard second, matching the
+                        # acceptance transaction. No clock lock while acquiring
+                        # SQLite, connecting, waiting for PUBACK or doing I/O.
+                        if needs_clock(expected) and (clock_lease is None or not callable(getattr(clock_lease,"guard",None))):
                             raise _Superseded
-                        yield True
+                        with clock_lease.guard() if needs_clock(expected) else nullcontext():
+                            current,value=publication_snapshot(self.settings,self.qualified,connection=db,operational_identity=self.operational_identity)
+                            if self._stop.is_set() or current!=private or value!=expected or not clock_current(expected):
+                                raise _Superseded
+                            yield True
                 broker_revision=(private.broker_key,private.revision)
                 if self._broker_revision!=broker_revision:
                     self._broker_revision=broker_revision
