@@ -10,7 +10,7 @@ from .calibration import (confirmed_display_bounds_ml, format_m3, orientation_fr
                           validate_geometry, validate_orientation)
 from .images import MAX_IMAGE_BYTES, VerifiedJpeg, verify_jpeg
 from .consensus import Reason
-from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY, V2_ROLLER_POLICY
 from .volume import MAX_VOLUME_ML, parse_m3
 
 MAX_METER_COUNT = 200
@@ -30,7 +30,7 @@ LEARNING_REASONS = frozenset(r.value for r in Reason) | frozenset((
     "camera_timeout","camera_connection","camera_busy","image_type","image_invalid","image_size",
     "image_dimensions",
 ))
-POLICIES = (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY)
+POLICIES = (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY)
 
 
 class LearningConflict(ValueError):
@@ -316,14 +316,14 @@ class LearningStore:
                     if (event is None or event.calibration_revision!=fence.snapshot.calibration_revision
                             or event.acquisition_revision!=fence.snapshot.acquisition_revision):return False
                     policy=next((p.policy_id for p in POLICIES if event.provenance==p.serialized),None)
-                    if policy not in (V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id):
+                    if policy not in (V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id):
                         normal=event.total_ml
                         count,duplicate=db.execute("""SELECT count(*),coalesce(sum(normal_total_ml=?),0)
                             FROM learning_examples WHERE meter_id=? AND normal_total_ml IS NOT NULL""",
                             (normal,meter)).fetchone()
                         if count>=MAX_NORMAL_COUNT or duplicate:return False
                     # Exact native complete reading from the actual retained
-                    # frame only. Context-assisted/partial frames never suggest.
+                    # frame only. Context-assisted/partial/per-roller frames never suggest.
                     if (policy==V2_OPERATIONAL_POLICY.policy_id and sequence==fence.last_sequence
                             and event.capture_sequence==sequence and event.observed_at_ms==captured_at_ms and event.accepted_digests
                             and event.accepted_digests[-1]==original.digest):

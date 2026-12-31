@@ -14,9 +14,10 @@ import time
 from PIL import Image, ImageOps
 
 from .images import ImageError, VerifiedJpeg, verify_jpeg
-from .operational_identity import V2_OPERATIONAL_POLICY as IDENTITY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY as IDENTITY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY
 from .physics_context import context_proof
 from .last_center import last_center_proof
+from .roller_corroboration import roller_proof
 from .region_crop import confirmed_geometry, crop_region
 from .window_model import WindowDiagnosticObservation
 
@@ -32,7 +33,7 @@ TILE=(80,96)
 SHEET=(640,96)
 DIGIT_REASONS={
     "raw_digit","context_supported","low_raw_score","unknown_class","tied_class","center_unmatched",
-    "center_ambiguous","window_geometry_invalid","inference_unavailable",
+    "center_ambiguous","center_offset_invalid","roller_single_source","window_geometry_invalid","inference_unavailable",
     "alignment_failed","observation_unavailable",
 }
 FRAME_REASONS={"complete","alignment_failed","incomplete","inference_unavailable"}
@@ -144,6 +145,7 @@ def capture_digit_evidence(fence,config,pending,deadline):
                 reason={
                     "window_center_unmatched":"center_unmatched",
                     "window_center_ambiguous":"center_ambiguous",
+                    "window_center_offset_invalid":"center_offset_invalid",
                     "window_geometry_invalid":"window_geometry_invalid",
                     "phase_engine_unavailable":"inference_unavailable",
                 }.get(item.evidence.reason,"observation_unavailable")
@@ -179,7 +181,7 @@ def parse_frame(encoded):
                        "calibration_revision","acquisition_revision","frame"}:
             return None
         if (not _matches(_UUID,data["meter_id"]) or not _matches(_UUID,data["observation_id"])
-                or data["policy_id"] not in (IDENTITY.policy_id,V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id) or data["model_id"]!=IDENTITY.model_id or data["model_sha256"]!=IDENTITY.model_sha256
+                or data["policy_id"] not in (IDENTITY.policy_id,V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id) or data["model_id"]!=IDENTITY.model_id or data["model_sha256"]!=IDENTITY.model_sha256
                 or data["manifest_sha256"]!=IDENTITY.manifest_sha256
                 or not _matches(_HASH,data["calibration_revision"]) or not _matches(_HASH,data["acquisition_revision"])):
             return None
@@ -212,10 +214,11 @@ def parse_frame(encoded):
                 return None
             ids.add(d["region_id"]);exponents.append(d["exponent"])
             r=d["reason"];score=d["raw_score_ppm"];presence=d["center_presence_ppm"];index=d["center_index"]
-            if r in {"raw_digit","context_supported","low_raw_score","unknown_class","tied_class"}:
+            if r in {"raw_digit","context_supported","roller_single_source","low_raw_score","unknown_class","tied_class"}:
                 if presence is None or index is None or not f["aligned"]:return None
                 centers.append(index)
                 if r=="context_supported" and (data["policy_id"]!=V2_CONTEXT_POLICY.policy_id or d["candidate"] is None or not _integer(score,500_001,899_999)):return None
+                if r=="roller_single_source" and (data["policy_id"]!=V2_ROLLER_POLICY.policy_id or d["candidate"] is None or not _integer(score,950_000,1_000_000)):return None
                 if r=="raw_digit" and (d["candidate"] is None or not _integer(score,900_000,1_000_000)):return None
                 if r=="low_raw_score" and (d["candidate"] is None or not _integer(score,0,899_999)):return None
                 if r=="unknown_class" and (d["candidate"] is not None or score is None):return None
@@ -224,7 +227,7 @@ def parse_frame(encoded):
                 return None
             if (r=="alignment_failed")!= (not f["aligned"]):return None
         if any(a-b!=1 for a,b in zip(exponents,exponents[1:])):return None
-        complete=f["aligned"] and f["center_count"]==8 and len(set(centers))==8 and all(d["reason"] in {"raw_digit","context_supported"} for d in f["digits"])
+        complete=f["aligned"] and f["center_count"]==8 and len(set(centers))==8 and all(d["reason"] in {"raw_digit","context_supported","roller_single_source"} for d in f["digits"])
         if (f["frame_reason"]=="complete")!=complete:return None
         if data["policy_id"]==V2_CONTEXT_POLICY.policy_id and not complete:return None
         if data["policy_id"]==V2_LAST_CENTER_POLICY.policy_id:
@@ -233,6 +236,16 @@ def parse_frame(encoded):
             elif (not f["aligned"] or f["frame_reason"]!="incomplete" or f["center_count"]!=7
                     or len(set(centers))!=7 or any(d["reason"]!="raw_digit" for d in f["digits"][:7])
                     or f["digits"][-1]["reason"]!="center_unmatched"):
+                return None
+        if data["policy_id"]==V2_ROLLER_POLICY.policy_id:
+            reasons=[d["reason"] for d in f["digits"]]
+            missing=reasons.count("center_unmatched")
+            invalid=reasons.count("center_offset_invalid")
+            weak=reasons.count("low_raw_score")
+            if (not f["aligned"] or f["center_count"] not in (7,8)
+                    or missing+invalid+weak>1 or len(centers)!=len(set(centers))
+                    or len(centers)+invalid!=f["center_count"] or missing!=8-f["center_count"]
+                    or any(r not in {"raw_digit","roller_single_source","low_raw_score","center_unmatched","center_offset_invalid"} for r in reasons)):
                 return None
         return data
     except (ValueError,TypeError,KeyError,AttributeError,OverflowError,RecursionError):
@@ -306,6 +319,16 @@ def evidence_envelope(rows,meter_id,observation_id):
     if expected["policy_id"]==V2_LAST_CENTER_POLICY.policy_id:
         if len(frames)!=2 or {f["frame_reason"] for f in frames}!={"complete","incomplete"}:return None
         if [d["candidate"] for d in frames[0]["digits"][:7]]!=[d["candidate"] for d in frames[1]["digits"][:7]]:return None
+    if expected["policy_id"]==V2_ROLLER_POLICY.policy_id:
+        if len(frames)!=2:return None
+        shared=0;single=0
+        for a,b in zip(frames[0]["digits"],frames[1]["digits"]):
+            if a["candidate"] is not None and b["candidate"] is not None and a["candidate"]!=b["candidate"]:return None
+            if a["reason"]==b["reason"]=="raw_digit":shared+=1
+            elif (a["reason"]=="roller_single_source" and b["reason"] in {"low_raw_score","center_unmatched","center_offset_invalid"}
+                  or b["reason"]=="roller_single_source" and a["reason"] in {"low_raw_score","center_unmatched","center_offset_invalid"}):single+=1
+            else:return None
+        if shared<6 or single not in (1,2):return None
     return {**expected,"frames":frames}
 
 
@@ -359,6 +382,34 @@ def label_last_center_frames(rows,evidence):
             if missing["reason"]!="center_unmatched" or any(missing[k] is not None for k in (
                 "candidate","raw_score_ppm","center_presence_ppm","center_index")):return ()
         doc["policy_id"]=V2_LAST_CENTER_POLICY.policy_id
+        encoded=_canonical(doc)
+        if parse_frame(encoded) is None:return ()
+        result.append((oid,index,encoded,sheet,len(encoded)+(len(sheet) if sheet else 0)))
+    return tuple(result)
+
+def label_roller_frames(rows,evidence):
+    """Match actual detail to independently validated durable proof; no fill."""
+    proof=roller_proof(evidence)
+    if proof is None or len(rows)!=2:return ()
+    result=[]
+    for row,observed in zip(rows,evidence.frames):
+        oid,index,metadata,sheet,size=row
+        doc=parse_frame(metadata)
+        if doc is None or doc["policy_id"]!=IDENTITY.policy_id:return ()
+        frame=doc["frame"]
+        if (frame["capture_digest"]!=observed.digest or frame["capture_sequence"]!=str(observed.sequence)
+                or frame["center_count"]!=observed.center_count or frame["aligned"] is not True):
+            return ()
+        for d,w,source in zip(frame["digits"],observed.wheels,proof.sources):
+            if w.reason=="matched":
+                reason="raw_digit" if w.raw_score_ppm>=900_000 else "low_raw_score"
+                if (d["reason"],d["candidate"],d["raw_score_ppm"],d["center_presence_ppm"],d["center_index"])!=(
+                        reason,w.raw_class,w.raw_score_ppm,w.presence_ppm,w.center_index):return ()
+                if source==(1<<index):d["reason"]="roller_single_source"
+            else:
+                reason="center_unmatched" if w.reason=="absent" else "center_offset_invalid"
+                if d["reason"]!=reason or any(d[k] is not None for k in ("candidate","raw_score_ppm","center_presence_ppm","center_index")):return ()
+        doc["policy_id"]=V2_ROLLER_POLICY.policy_id
         encoded=_canonical(doc)
         if parse_frame(encoded) is None:return ()
         result.append((oid,index,encoded,sheet,len(encoded)+(len(sheet) if sheet else 0)))

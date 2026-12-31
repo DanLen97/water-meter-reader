@@ -9,9 +9,10 @@ from enum import StrEnum
 from typing import Literal
 
 from .volume import MAX_VOLUME_ML
-from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY
 from .physics_context import bound_proof
 from .last_center import bound_proof as bound_last_center_proof
+from .roller_corroboration import bound_proof as bound_roller_proof
 
 _MS_PER_HOUR = 3_600_000
 _PPM_MAX = 1_000_000
@@ -33,6 +34,7 @@ class Status(StrEnum):
 
 class Reason(StrEnum):
     COHERENT = "coherent_complete_burst"
+    ROLLER_CORROBORATED = "roller_corroborated_burst"
     BASELINE_REQUIRED = "manual_baseline_required"
     INVALID_BASELINE = "invalid_baseline"
     CONFIGURATION_CHANGED = "configuration_changed"
@@ -189,7 +191,7 @@ class Policy:
             raise ValueError("Policy requires explicit positive quality thresholds")
         if self.min_spacing_ms * (self.frame_count - 1) > self.max_burst_span_ms:
             raise ValueError("Burst timing policy cannot permit the required captures")
-        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id):
+        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id):
             raise ValueError("Unknown operational evidence policy")
 
 
@@ -248,7 +250,7 @@ def _valid_observed_time(value: object) -> bool:
 
 
 def _compose_frame(layout: Layout, frame: Frame, policy: Policy, assisted_places=()) -> CompleteCandidate | Reason:
-    operational = policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id)
+    operational = policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id)
     if operational:
         # Narrow static raw-digit contract: no dials, guessed carry, wrap,
         # calibrated alignment score or calibrated digit confidence. Static
@@ -380,7 +382,7 @@ def _corroborates(provisional: Provisional | None, snapshot: Snapshot, layout: L
 
 
 def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy: Policy,
-                   provisional: Provisional | None = None, *, physics_context=None,last_center_context=None) -> Decision:
+                   provisional: Provisional | None = None, *, physics_context=None,last_center_context=None,roller_context=None) -> Decision:
     """Evaluate complete coherent captures against the prior confirmed value.
 
     The acquisition seam supplies fresh, independently captured IDs/timestamps.
@@ -409,6 +411,22 @@ def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy:
     if _same_provisional_context(provisional, snapshot, layout, policy) and any(
             frame.capture_id in provisional.capture_ids for frame in attempt.frames):
         return reject(Reason.REPLAY)
+    if policy.adapter_policy_id==V2_ROLLER_POLICY.policy_id:
+        if physics_context is not None or last_center_context is not None or provisional is not None:
+            return reject(Reason.REGION_UNRESOLVED)
+        proof=bound_roller_proof(roller_context,snapshot,layout,attempt,policy)
+        if proof is None:return reject(Reason.REGION_UNRESOLVED)
+        frame=attempt.frames[proof.observation_index]
+        delta=proof.raw_ml-prior.raw_ml
+        if not _within_flow(delta,frame.observed_at_ms-prior.observed_at_ms,policy):
+            return reject(Reason.BACKWARD if delta<0 else Reason.FLOW)
+        if prior.total_ml+delta>MAX_VOLUME_ML:return reject(Reason.OVERFLOW)
+        # No complete optical candidate: accepted timestamp is the actual
+        # last-wheel capture, with separately observed invariant places.
+        accepted=AcceptedReading(snapshot.meter_id,snapshot.calibration_revision,snapshot.acquisition_revision,
+            proof.raw_ml,prior.total_ml+delta,frame.observed_at_ms,frame.capture_id,frame.capture_sequence)
+        return Decision(Status.ACCEPTED,Reason.ROLLER_CORROBORATED,watermark,accepted)
+    if roller_context is not None:return reject(Reason.REGION_UNRESOLVED)
     if policy.adapter_policy_id==V2_LAST_CENTER_POLICY.policy_id:
         if physics_context is not None or provisional is not None:return reject(Reason.REGION_UNRESOLVED)
         partial=bound_last_center_proof(last_center_context,snapshot,layout,attempt,policy)

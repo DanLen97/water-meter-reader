@@ -146,3 +146,71 @@ One actual high-confidence full image and seven matching leading classes
 provide less least-place corroboration than ordinary v1, hence the independent
 prior and narrow no-chaining policy. Correlated optical errors, incorrect
 independent anchors and wrong physical assumptions remain possible.
+
+## Per-roller corroboration (#49)
+
+The independent own-window-rollover-v2-static-burst-roller-corroboration-v1
+policy is considered only after ordinary V1, context-assisted and last-center
+absent policies abstain. It requires exactly two independent registered fresh
+captures of the same pinned eight-roller model and configuration and an actual
+latest same-session independent V1 accepted anchor. Old, contextual and any
+corroborated events cannot authorize it; another fully qualified V1 reading
+must establish a new anchor first.
+
+The optical adapter preserves valid matched regions in the presence of one
+slightly invalid center offset, only when there are exactly eight accounted-for
+peaks and the invalid peak belongs uniquely to the same calibrated region by
+both nominal and actual coordinates in the normal central band. The narrow
+limit is 0.5 < absolute offset <= 0.51; no clamping. Other seven peaks must
+all be independently valid one-to-one matches. Larger invalid offsets,
+extra/duplicate/unassigned or cross-boundary/ambiguous centers reject the whole
+frame. The invalid peak is not matched or assigned a digit. Its actual unique
+visible raw logits can veto a conflicting peer, never provide the accepted
+class. A truly absent center requires exactly seven other accounted-for
+matches. Legitimate matched weak visible classes remain their own real
+evidence, not a substituted higher score. Unknown, tied or non-majority
+classes are unsupported in this initial narrow policy.
+
+At most one unresolved/weak place per capture; at least six shared, normal
+qualified matching places. Each sole-source place must be a real matched
+unique visible digit scored >=950000 ppm and presence >=750000 ppm. Both
+normal matches require >=900000 ppm. Any differing visible class is a veto,
+even weak or from the locally invalid peak. No place may be unresolved in
+both captures. For any singly qualified higher place, the full reachable
+interval from the prior through the later actual capture, including the
+same conservative one-resolution margin as #35, must prove that place
+invariant with its observed class. This is not guessing a place from the
+prior. Long gap, any reachable wrap, configured rollover, replay, reset,
+clock/identity changes or physically impossible raw/total values abstain.
+
+If both captures securely see the last place, they must agree and the later
+actual capture determines observation time; exact flow must also allow the
+same value at the earlier time. If only one securely sees it, that actual
+capture determines the accepted time and capture sequence. The other actual
+observed leading prefix must admit a reachable resolution-aligned volume
+compatible with the selected reading and inter-capture rate; existence only,
+never selecting its missing last digit. The native decision has no complete
+candidate, explicitly uses reason roller_corroborated_burst, and consumes
+both capture sequences and both original digests. Neither incomplete frame
+is relabeled complete; no synthetic image, candidate, or raw score enters
+history. The actual minimum raw score is over actual valid matched evidence
+only (including visible weak matches); invalid peak logits are only conflict
+vetoes. Last-wheel score reports the actual selected observation. A separate
+per-place source mask identifies first/second/both qualified observations.
+
+A distinct bounded canonical evidence table stores original per-frame raw
+evidence, exact matched center index and offset, invalid peak locality,
+calibrated strip bounds, source masks, independent prior, capture metadata and
+proof hash. The transactional writer rereads current geometry and anchor,
+recomputes native proof and checks CAS/qualification/clock lease; MQTT
+independently revalidates the retained proof, actual event time/sequence and
+exact current identity. Optional diagnostic detail remains independent of
+mandatory acceptance: missing/invalid matched digit fields are null, while
+the observed sole source is explicitly marked, including the raw score.
+No historical event is requalified. Ordinary acceptance, flow, clock,
+registration and separate diagnostic retention remain unchanged.
+
+Synthetic tests prove the chosen narrow conditions and adversarial abstention,
+not real-world meter accuracy. A wrong independent anchor, correlated model
+errors, unmodeled meter transition or violated monotonic/flow assumptions
+remain limitations.

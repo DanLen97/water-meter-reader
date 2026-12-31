@@ -120,3 +120,69 @@ def last_center_observations(observations,configuration,layout):
         seen.add(item.center_index)
         digits.append(Digit(i,item.raw_candidate,score,math.floor(item.center_presence*1_000_000),item.center_index,count))
     return LastCenterObservation(tuple(digits),count,count==7,ordered[-1].evidence.reason if count==7 else None) if len(digits)==count else None
+
+def roller_bounds(configuration):
+    """Reconstruct exact strip horizontal pixel edge bounds from calibration.
+
+    No pixels are needed; formula equals the covering crop in region_crop.
+    """
+    from .calibration import NORMALIZED
+    from .region_crop import confirmed_geometry
+    if not operational_layout_supported(configuration):return None
+    frame,geometry=confirmed_geometry(configuration)
+    edges=tuple((d["rect"]["x"]*frame.width//NORMALIZED,
+                 ((d["rect"]["x"]+d["rect"]["width"])*frame.width+NORMALIZED-1)//NORMALIZED)
+                for d in geometry["digits"])
+    left=edges[0][0];width=edges[-1][1]-left
+    if width<=0:return None
+    return tuple(((a-left)*384/width,(b-left)*384/width) for a,b in edges)
+
+
+@dataclass(frozen=True)
+class RollerObservation:
+    wheels: tuple
+    center_count:int
+
+
+def roller_observations(observations,configuration,layout):
+    """Retain actual raw optical observations, never resolve an invalid peak."""
+    from .roller_corroboration import Wheel
+    from .window_model import InvalidPeak
+    if not operational_layout_supported(configuration) or not isinstance(layout,Layout):return None
+    configured=configuration["digits"]
+    if tuple((r.id,r.weight_ml,r.kind) for r in layout.regions)!=tuple(
+            (r["id"],10**(r["exponent"]+6),"roller") for r in configured):return None
+    if type(observations) is not tuple or len(observations)!=8:return None
+    by_id={}
+    for item in observations:
+        if type(item) is not WindowDiagnosticObservation or type(item.region_id) is not str or item.region_id in by_id:return None
+        by_id[item.region_id]=item
+    if set(by_id)!={r["id"] for r in configured}:return None
+    ordered=tuple(by_id[r["id"]] for r in configured)
+    count=ordered[0].center_count
+    if type(count) is not int or count not in (7,8):return None
+    wheels=[]
+    for i,(item,region) in enumerate(zip(ordered,configured)):
+        if (type(item.exponent) is not int or item.exponent!=region["exponent"] or type(item.center_count) is not int
+                or item.center_count!=count):return None
+        if item.raw_candidate is None:
+            if any(v is not None for v in (item.raw_confidence,item.raw_top_score,item.raw_reason,item.center_presence,item.center_index,item.center_offset)):
+                return None
+            if (not isinstance(item.evidence,WheelPhaseEvidence) or item.evidence.status!="unreadable"):return None
+            if item.evidence.reason=="window_center_unmatched" and item.invalid_peak is None and count==7:
+                wheels.append(Wheel(i,"absent",None,None,None,None,None))
+            elif item.evidence.reason=="window_center_offset_invalid" and type(item.invalid_peak) is InvalidPeak and count==8:
+                p=item.invalid_peak
+                if (p.raw_reason!="visible_digit" or type(p.raw_class) is not int or not 0<=p.raw_class<=9
+                        or not _score(p.raw_score,.5) or not _score(p.presence,.75)):return None
+                wheels.append(Wheel(i,"invalid_offset",p.raw_class,math.floor(p.raw_score*1_000_000),
+                    math.floor(p.presence*1_000_000),p.index,p.offset))
+            else:return None
+        elif (item.invalid_peak is not None or type(item.raw_candidate) is not int or not 0<=item.raw_candidate<=9
+                or item.raw_reason!="visible_digit" or item.raw_top_score!=item.raw_confidence
+                or not _score(item.raw_confidence,.5) or not _score(item.center_presence,.75)):
+            return None
+        else:
+            wheels.append(Wheel(i,"matched",item.raw_candidate,math.floor(item.raw_confidence*1_000_000),
+                math.floor(item.center_presence*1_000_000),item.center_index,item.center_offset))
+    return RollerObservation(tuple(wheels),count)
