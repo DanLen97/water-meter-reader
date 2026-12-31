@@ -10,8 +10,9 @@ A process restart creates a new scheduler from current *persisted* configuration
 and baseline. Due times and provisional corroboration are volatile: eligible
 meters start at the next UTC epoch interval boundary. Manual requests and
 bounded retries/corroboration retain relative monotonic timing; neither shifts
-the regular grid. No missed work or retry queue is replayed. Each meter has one due timestamp and
-at most one running attempt, including a canceled attempt that has not exited.
+the regular grid. No missed work or retry queue is replayed. Each meter has
+one due timestamp and at most one running attempt, including a canceled
+attempt that has not exited.
 """
 from __future__ import annotations
 
@@ -28,9 +29,17 @@ _REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
 _FRAME_LIMIT = 5 * 1024 * 1024
 _NS = 1_000_000_000
 _GRID_RECHECK_SECONDS = 5.0
+_GRID_MIN_SLEEP_SECONDS = 0.001
 _GRID_DISCONTINUITY_NS = 250_000_000
 _GRID_LATE_NS = _NS
 _MAX_GRID_WALL_NS = 253_402_300_800 * _NS - 1  # dashboard-supported UTC range
+
+
+def _grid_deadline(now: float, wall: int, target: int) -> float:
+    delta=(target-wall)/_NS
+    # A stopped/low-resolution wall clock just before a boundary must not
+    # cause repeated zero-duration wakeups. Never start early.
+    return now+(max(_GRID_MIN_SLEEP_SECONDS,delta) if delta>0 else delta)
 
 
 def _integer(value: int, low: int, high: int, name: str) -> None:
@@ -229,7 +238,7 @@ class ScheduleStatus:
         projected=None
         # A host wall clock can be unverified or invalid. Never use the
         # projection as evidence; preserve the monotonic duration separately.
-        if remaining is not None and type(host_utc_ms) is int and 0<=host_utc_ms<=8_640_000_000_000_000-remaining:
+        if remaining is not None and type(host_utc_ms) is int and 0<=host_utc_ms<=_MAX_GRID_WALL_NS//1_000_000-remaining:
             projected=host_utc_ms+remaining
             # A stable regular slot has an exact wall-grid label. Keep the
             # minute boundary despite sampling/rounding jitter. If the wall
@@ -386,7 +395,7 @@ class Scheduler:
             slot.due_at = None
             return
         slot.grid_at_ns = target
-        slot.due_at = now + (target - wall) / _NS
+        slot.due_at = _grid_deadline(now,wall,target)
 
     def _schedule_override(self, slot: _Slot, due: float,
                            kind: Literal["manual", "retry", "corroboration"]) -> None:
@@ -566,7 +575,7 @@ class Scheduler:
             # not lose capacity just because their earlier samples differed
             # by a few ms. Small clock slew adjusts monotonic projections;
             # discontinuities are handled separately by _sync_grid.
-            slot.due_at=now+(target-wall)/_NS
+            slot.due_at=_grid_deadline(now,wall,target)
             if wall < target:
                 continue  # never start before the wall grid boundary
             if wall-target > _GRID_LATE_NS or now-previous_due > _GRID_LATE_NS/_NS:

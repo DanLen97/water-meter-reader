@@ -3,7 +3,7 @@ import asyncio
 import unittest
 from datetime import datetime, timezone, timedelta
 
-from reader.scheduler import CapturedFrame, Evaluation, PreparedAttempt, Scheduler, SchedulerLimits
+from reader.scheduler import CapturedFrame, Evaluation, PreparedAttempt, ScheduleStatus, Scheduler, SchedulerLimits
 from test_scheduler import ManualClock, plan
 
 NS = 1_000_000_000
@@ -235,6 +235,38 @@ class GridTests(unittest.IsolatedAsyncioTestCase):
         restarted=self.scheduler();restarted.configure([plan("a",interval_seconds=60,generation=2)])
         self.assertEqual(restarted.status()["a"].due_at,self.next_grid(60))
         await self.dispatch(restarted,0)
+
+    async def test_stalled_wall_one_nanosecond_before_boundary_has_bounded_positive_wake(self):
+        target=13*3600*NS+300*NS;wall=[target-1]
+        self.clock.wall_ns=lambda:wall[0]
+        scheduler=self.scheduler();scheduler.configure([plan("a",interval_seconds=300)])
+        self.assertEqual(scheduler.status()["a"].due_at,.001)
+        runner=asyncio.create_task(scheduler.run())
+        try:
+            async with asyncio.timeout(2):
+                while not self.clock.sleepers:await asyncio.sleep(0)
+            self.clock.advance(.001)
+            async with asyncio.timeout(2):
+                while len(self.clock.sleeps)<2:await asyncio.sleep(0)
+            self.assertTrue(all(delay>=.001 for delay in self.clock.sleeps))
+            self.assertEqual(self.outcomes,[])
+            wall[0]=target;self.clock.advance(.001)
+            async with asyncio.timeout(2):
+                while len(self.outcomes)<1:await asyncio.sleep(0)
+                await scheduler.wait_idle()
+            self.assertEqual(len(self.outcomes),1)
+        finally:await scheduler.close();await runner
+
+    async def test_display_rejects_projection_outside_existing_dashboard_epoch_range(self):
+        status=ScheduleStatus("retry_wait",1)
+        self.assertIsNone(status.display(253402300800000)["next_attempt_at_ms"])
+        self.assertIsNone(status.display(253402300799999)["next_attempt_at_ms"])
+        self.assertEqual(status.display(253402300799998)["next_attempt_at_ms"],253402300799999)
+        self.clock.wall_ns=lambda:253402300800000*1_000_000
+        scheduler=self.scheduler()
+        scheduler.configure([plan("a",interval_seconds=300)])
+        self.assertIsNone(scheduler.status()["a"].due_at)
+        await self.dispatch(scheduler,0)
 
     async def test_invalid_wall_unavailable_then_bounded_recovery_and_read_only_status(self):
         scheduler=self.scheduler();self.clock.valid=False
