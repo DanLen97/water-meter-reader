@@ -91,7 +91,7 @@ async function fixture(options={}) {
       const id=url.pathname.split('/')[4],record=meterRecords.get(id);if(!record)return reply(404,{detail:'missing meter'});
       const data=options.readingData&&id===initial.id?options.readingData:options.resumeData&&id==='22222222-2222-4222-8222-222222222222'?options.resumeData:null;
       if(data&&options.readingDelay)await new Promise(resolve=>setTimeout(resolve,options.readingDelay));
-      if(url.pathname.endsWith('/history'))return reply(200,{meter_id:id,readings:data?[data.accepted]:[],attempts:data?[data.attempt]:[]});
+      if(url.pathname.endsWith('/history'))return reply(200,{meter_id:id,readings:data?.accepted?[data.accepted]:[],attempts:data?.attempt?[data.attempt]:[]});
       return reply(200,{meter_id:id,last_accepted:data?.accepted??null,latest_attempt:data?.attempt??null,manual_baseline_m3:record.baseline_m3,manual_baseline_confirmed:!!(options.resumeData&&data===options.resumeData),manual_event_id:options.resumeData&&data===options.resumeData?12:null,resume_required:!!(resumePending&&data===options.resumeData)});
     }
     if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/attempts\/[^/]+\/diagnostic\/(original|overlay)$/.test(url.pathname)){
@@ -1046,16 +1046,19 @@ test('configuration operation step explicitly tests saved recognition without ac
 });
 test('reading overview separates exact raw and cumulative accepted data from rejected candidate; history and images stay meter scoped',async()=>{
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
-  const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
+  const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',optical_hint_m3:'501',quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
   await withPage(320,'en-US',async({page,calls})=>{
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
     await page.getByText('Raw meter display: 0.000035 m³',{exact:true}).waitFor();
     await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
+    await page.getByText('Optical hint (not confirmed): 501 m³',{exact:true}).waitFor();
+    assert.equal(await page.locator('.readout').filter({hasText:'501 m³'}).count(),0);
     await page.getByText('Reason: Maximum flow exceeded',{exact:true}).waitFor();
     await page.getByText('Consecutive failures: 2',{exact:true}).waitFor();
     assert.match(await page.getByText(/Last valid reading time:/).innerText(),/Last valid reading time: /);
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+    await page.getByText('Optical hint (not confirmed): 501 m³',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Show diagnostic images'}).click();
     for(const label of ['Original image','Recognition overlay']){
       const image=page.getByRole('img',{name:label});
@@ -1391,4 +1394,29 @@ test('guided rotation after digit mapping reorders physical positions and requir
     assert.deepEqual(calls[0].body.digits.map(x=>x.exponent),[1,0]);
     assert(calls[0].body.digits[0].rect.x<calls[0].body.digits[1].rect.x);
   });
+});
+
+test('latest rejected optical hint and diagnostic images are visible in overview and history without accepted promotion',async()=>{
+  const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'clock_unverified',candidate_raw_m3:null,optical_hint_m3:'12.345678',quality_ppm:null,consecutive_failures:1,completed_at_ms:1798636805000,has_diagnostic:true};
+  await withPage(320,'de-DE',async({page,calls})=>{
+    await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
+    await page.getByText('Optischer Vorschlag (nicht bestätigt): 12,345678 m³',{exact:true}).waitFor();
+    await page.getByText('Grund: Zeitbasis nicht für bestätigte Messungen qualifiziert',{exact:true}).waitFor();
+    await page.getByText('Das ist eine Sicherheitsvoraussetzung, kein Hinweis auf eine falsch eingestellte Uhr.',{exact:true}).waitFor();
+    assert.equal(await page.locator('.readout').filter({hasText:'12,345678 m³'}).count(),0);
+    await page.getByRole('button',{name:'Diagnosebilder anzeigen',exact:true}).click();
+    for(const label of ['Originalbild','Erkennungs-Markierungen']){
+      const image=page.getByRole('img',{name:label,exact:true});
+      await image.scrollIntoViewIfNeeded();
+      assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight];}),[4,3]);
+      assert((await image.getAttribute('src')).endsWith('/diagnostic/'+(label==='Originalbild'?'original':'overlay')));
+    }
+    await page.getByRole('tab',{name:'Verlauf',exact:true}).click();
+    await page.getByText('Keine Messungen vorhanden.',{exact:true}).waitFor();
+    await page.getByText('Optischer Vorschlag (nicht bestätigt): 12,345678 m³',{exact:true}).waitFor();
+    await page.getByLabel('Sprache',{exact:true}).selectOption('en');
+    await page.getByText('No readings available.',{exact:true}).waitFor();
+    await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).waitFor();
+    assert.equal(calls.length,0);
+  },{readingData:{accepted:null,attempt}});
 });
