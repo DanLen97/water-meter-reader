@@ -82,10 +82,14 @@ class WindowSchedulerTests(unittest.TestCase):
             async def capture(source):
                 calls.append(source["id"])
                 return captures[len(calls)-1]
-            with TestClient(create_app(db,window_model=model(session),digit_engine=stock,
-                                    scheduled_capture=capture,scheduled_sample=lambda:ClockSample(
-                                        time.time_ns()//1_000_000+10000,time.monotonic(),True)),
-                            base_url="http://localhost") as client:
+            selected=model(session)
+            with patch("reader.app.configured_window_model",return_value=selected) as configure, TestClient(
+                    create_app(db,digit_engine=stock,scheduled_capture=capture,scheduled_sample=lambda:ClockSample(
+                        time.time_ns()//1_000_000+10000,time.monotonic(),True)),
+                    base_url="http://localhost") as client:
+                configure.assert_called_once()
+                self.assertEqual(client.get("/api/v1/recognition-engine").json()["phase"],
+                                 {"available":True,"model_id":selected.model_id,"diagnostic_only":True})
                 source=client.post("/api/v1/sources",json={"name":"Synthetic source","url":"http://192.168.10.2/image"}).json()
                 setup=three_digits();setup.update(source_id=source["id"],source_revision=source["revision"],
                         digits=DIGITS,reference_jpeg_base64=base64.b64encode(captures[0].data).decode(),
@@ -111,6 +115,7 @@ class WindowSchedulerTests(unittest.TestCase):
                 self.assertEqual(result.headers["content-type"],"image/jpeg")
                 with Image.open(io.BytesIO(result.content)) as overlay:
                     self.assertEqual(overlay.format,"JPEG")
+            self.assertFalse(selected.available)
             # Even a hypothetical external qualification cannot manufacture a
             # publication from the rejected diagnostics: no durable accepted row.
             self.assertEqual(ReadingStore(Store(db)).history(meter_id),[])

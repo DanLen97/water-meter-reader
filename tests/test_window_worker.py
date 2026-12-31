@@ -137,6 +137,9 @@ class WorkerTests(unittest.TestCase):
             with TestClient(app, base_url="http://localhost") as client:
                 self.assertTrue(client.get("/api/v1/recognition-engine").json()["phase"]["available"])
                 configure.assert_called_once()
+                w.close()
+                self.assertEqual(client.get("/api/v1/recognition-engine").json()["phase"],
+                                 {"available":False,"model_id":None,"diagnostic_only":True})
             self.assertFalse(w.available)
             self.assertIsNotNone(w._process.poll())
 
