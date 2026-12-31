@@ -121,3 +121,29 @@ or a consumption calculation. Chart readback refreshes with visible History,
 has an independent 12-second readback deadline, is cancellable on navigation,
 and never changes measurement
 acceptance, retention, or Home Assistant output.
+
+### Last-center absent corroboration (#42)
+
+Schema v11 adds `reading_last_center_evidence`: bounded canonical proof,
+proof digest, actual minimum raw score across **15 observed digits**, actual
+complete last roller score and complete capture index (0/1). It is retained
+independently of optional diagnostics and pruned only when both the accepted
+history and attempt rows are gone. No previous row receives new metadata.
+The accepted observation time and capture sequence belong to the actual
+complete image; watermark consumes both original captures and digests. The
+clock-session metadata uses that complete capture's actual monotonic time.
+Only a latest independently qualified v1 anchor can authorize this exception;
+neither #35 nor #42 events may become the independent prior for #42.
+
+Accepted event DTO: explicit `partial_corroboration:true` and policy ID
+`own-window-rollover-v2-static-burst-last-center-absent-v1`. Its matching
+attempt DTO: `partial_corroboration:true`, `partial_raw_score_ppm`
+(900000..1000000, true observed minimum), `complete_last_score_ppm`
+(950000..1000000), `complete_capture_index` (0/1), `model_score_ppm:null`.
+The native accepted candidate is only the complete frame; no partial candidate
+or missing raw score is emitted. Optional retained evidence uses the new exact
+policy ID, one complete 8-center frame and one incomplete 7-center frame;
+the latter's final digit has `center_unmatched` and null raw fields. The
+postcommit writer annotates this provenance only after re-reading and validating
+the actual durable proof. The latest failed attempt is not relabeled as
+accepted or assigned the previous attempt's raw score.

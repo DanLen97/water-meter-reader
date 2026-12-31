@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {parseAttemptEvidence,validatedSheet} from '../web/attempt-evidence.mjs';
 import fixture from './attempt-evidence-fixture.cjs';
-const {meter,observation,other,calibration,acquisition,evidence,sheet,contextPolicy}=fixture;
+const {meter,observation,other,calibration,acquisition,evidence,sheet,contextPolicy,partialPolicy}=fixture;
 const context={meterId:meter,observationId:observation,calibrationRevision:calibration,acquisitionRevision:acquisition};
 
 test('exact retained V2 identity, ordered frames and eight distinct regions',()=>{
@@ -65,4 +65,33 @@ test('contextual retained evidence must match the accepted policy and actual raw
     d=>d.frames[1].digits[2].reason='low_raw_score',
     d=>d.frames[1].frame_reason='incomplete'
   ]){const copy=evidence('context');mutation(copy);assert.throws(()=>parseAttemptEvidence(copy,{...ctx,contextRawScore:null}));}
+});
+
+test('partial corroboration requires exact two-capture provenance and never fills the missing last class',()=>{
+  for(const [mode,completeIndex] of [['partial-first',1],['partial-second',0]]){
+    const data=evidence(mode),proof={partial_raw_score_ppm:921234,complete_last_score_ppm:970001,complete_capture_index:completeIndex};
+    const ctx={...context,expectedPolicy:partialPolicy,partialProof:proof};
+    const parsed=parseAttemptEvidence(data,ctx);
+    assert.equal(parsed.frames[completeIndex].digits[7].candidate,7);
+    assert.deepEqual(parsed.frames[1-completeIndex].digits[7],{position:7,region_id:'digit-7',exponent:-3,candidate:null,raw_score_ppm:null,center_presence_ppm:null,center_index:null,reason:'center_unmatched'});
+    assert.throws(()=>parseAttemptEvidence(data,context));
+    for(const [key,value] of [['partial_raw_score_ppm',921235],['complete_last_score_ppm',970000],['complete_capture_index',1-completeIndex]])assert.throws(()=>parseAttemptEvidence(data,{...ctx,partialProof:{...proof,[key]:value}}));
+    const mutations=[
+      d=>d.frames.pop(),
+      d=>d.frames[1].frame_index=2,
+      d=>d.frames[1].capture_digest=d.frames[0].capture_digest,
+      d=>d.frames[1-completeIndex].center_count=8,
+      d=>d.frames[1-completeIndex].digits[7].raw_score_ppm=950000,
+      d=>d.frames[1-completeIndex].digits[7].candidate=7,
+      d=>d.frames[1-completeIndex].digits[7].center_index=74,
+      d=>d.frames[1-completeIndex].digits[7].reason='center_ambiguous',
+      d=>d.frames[1-completeIndex].digits[2].candidate=8,
+      d=>d.frames[1-completeIndex].digits[2].center_presence_ppm=749999,
+      d=>d.frames[1-completeIndex].digits[2].raw_score_ppm=899999,
+      d=>d.frames[completeIndex].digits[7].raw_score_ppm=949999,
+      d=>d.frames[1-completeIndex].digits[2].center_index=d.frames[1-completeIndex].digits[0].center_index,
+      d=>d.model_sha256='0'.repeat(64)
+    ];
+    for(const mutate of mutations){const wrong=evidence(mode);mutate(wrong);assert.throws(()=>parseAttemptEvidence(wrong,{...ctx,partialProof:null}));}
+  }
 });

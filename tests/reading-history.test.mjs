@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY} from '../web/recognition-diagnostic.mjs';
+import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
 import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -144,4 +144,27 @@ test('context provenance and lower actual scores require explicit matching polic
   assert.equal(attemptEvent({...attempt,context_assisted:false}).context_raw_score_ppm,undefined);
   for(const event of [{...proven,context_assisted:false},{...proven,operational_policy_id:'unknown'},{...proven,operational_policy_id:V2_OPERATIONAL_POLICY}])
     assert.deepEqual(readingSnapshot({...snapshot,last_accepted:event},meter).last_accepted,accepted);
+});
+
+test('partial provenance is exact and actual observed scores stay distinct from full-burst model score',()=>{
+  const proven={...accepted,operational_policy_id:V2_PARTIAL_POLICY,partial_corroboration:true};
+  const attempt={...rejected,observation_id:observation,status:'accepted',reason:'coherent_complete_burst',quality_ppm:null,model_score_ppm:null,partial_corroboration:true,partial_raw_score_ppm:921234,complete_last_score_ppm:970001,complete_capture_index:1};
+  const result=readingSnapshot({...snapshot,last_accepted:proven,latest_attempt:attempt},meter);
+  assert.deepEqual(result.last_accepted,proven);
+  assert.equal(result.latest_attempt.partial_raw_score_ppm,921234);
+  assert.equal(result.latest_attempt.complete_last_score_ppm,970001);
+  assert.equal(result.latest_attempt.complete_capture_index,1);
+  assert.equal(result.latest_attempt.model_score_ppm,null);
+  assert.equal(attemptEvent({...attempt,complete_capture_index:0}).complete_capture_index,0);
+  for(const [key,value] of [['partial_raw_score_ppm',899999],['partial_raw_score_ppm',990001],['complete_last_score_ppm',949999],['complete_last_score_ppm',1000001],['complete_capture_index',2],['complete_capture_index','1'],['model_score_ppm',990000],['context_raw_score_ppm',731058]]){
+    const parsed=attemptEvent({...attempt,[key]:value});
+    assert.equal(parsed.partial_raw_score_ppm,undefined);
+    assert.equal(parsed.complete_last_score_ppm,undefined);
+    assert.equal(parsed.complete_capture_index,undefined);
+    assert.equal(parsed.model_score_ppm,null);
+  }
+  for(const v of [{...proven,partial_corroboration:false},{...proven,operational_policy_id:'unknown'},{...proven,operational_policy_id:V2_OPERATIONAL_POLICY},{...proven,context_assisted:true}])
+    assert.deepEqual(readingSnapshot({...snapshot,last_accepted:v},meter).last_accepted,accepted);
+  for(const v of [{...attempt,status:'rejected'},{...attempt,reason:'invalid_attempt'},{...attempt,context_assisted:true},{...attempt,partial_corroboration:false}])
+    assert.equal(attemptEvent(v).partial_corroboration,undefined);
 });

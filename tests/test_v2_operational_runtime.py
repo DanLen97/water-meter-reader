@@ -18,7 +18,7 @@ from reader.consensus import Reason,Status
 from reader.host_clock import HostClockSampler
 from reader.images import verify_jpeg
 from reader.model_package import OUTPUT_SHAPES,WindowModelSpec
-from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY
+from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY
 from reader.reading_store import AttemptFence,ReadingStore
 from reader.scheduler_runtime import AcquisitionRuntime,WindowOperationalVision
 from reader.scheduler import SchedulerLimits
@@ -42,16 +42,16 @@ def synthetic(n):
 
 
 class EightDigitSession(SyntheticSession):
-    def __init__(self,*,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,weak_place=7):
+    def __init__(self,*,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,weak_place=7,missing_call=3,missing_place=7,disagree_place=7):
         super().__init__();self.disagree,self.transition,self.low=disagree,transition,low
         self.unknown,self.missing,self.ambiguous=unknown,missing,ambiguous
-        self.weak_place=weak_place
+        self.weak_place=weak_place;self.missing_call=missing_call;self.missing_place=missing_place;self.disagree_place=disagree_place
     def run(self,names,inputs):
         self.calls+=1
         outputs={name:np.full((1,*shape[1:]),-20,dtype=np.float32) for name,shape in OUTPUT_SHAPES.items()}
         outputs['center_offset'].fill(0)
         for i,center in enumerate((5,17,29,41,54,66,78,90)):
-            digit=0 if i<7 else 2 if self.disagree and self.calls==3 else 1
+            digit=2 if self.disagree and self.calls==3 and i==self.disagree_place else 0 if i<7 else 1
             outputs['presence'][0,center]=20
             outputs['digit'][0,digit,center]=20
             if self.low and self.calls==3 and i==self.weak_place:
@@ -61,8 +61,8 @@ class EightDigitSession(SyntheticSession):
                 if self.unknown:
                     outputs['digit'][0,digit,center]=-20
                     outputs['digit'][0,10,center]=20
-                if self.missing:outputs['presence'][0,center]=-20
                 if self.ambiguous:outputs['presence'][0,center+2]=20
+            if self.missing and self.calls==self.missing_call and i==self.missing_place:outputs['presence'][0,center]=-20
             # Phase head deliberately diffuse; raw class alone can be used by
             # the reviewed exact static burst policy only, not phase carry.
             if self.transition and self.calls==3 and i==7:
@@ -131,8 +131,8 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
         self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
 
-    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10):
-        session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous,weak_place=weak_place)
+    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10,missing_call=3,missing_place=7,disagree_place=7):
+        session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous,weak_place=weak_place,missing_call=missing_call,missing_place=missing_place,disagree_place=disagree_place)
         artifact=b'synthetic-test-no-real-weights';spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
         model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
         with self.assertRaises(ValueError):WindowOperationalVision(model)
@@ -216,6 +216,83 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_large_rotated_reference_over_cap_keeps_metadata_and_acceptance(self):
         await self.rotated_reference_sheet_case(3,[True,True,False])
+
+    async def test_last_center_actual_model_rejects_initial_and_nonqualifying_partial(self):
+        self.readings=CommittingStore(self.store)
+        cfg=self.store.get_configuration(METER)
+        op={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**op,"frames_per_attempt":2},"confirm_baseline":False})
+        self.images.extend([synthetic(i) for i in range(7,21)])
+        fence,decision,allowed,record=await self.execute(missing=True,frame_indexes=(1,2))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED,decision)
+        self.assertIsNone(self.readings.last_accepted(METER))
+        self.clock.advance(5)
+        fence,decision,allowed,_=await self.execute(frame_indexes=(3,4))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        anchor=self.readings.last_accepted(METER)
+        variants=({"missing":True,"missing_place":0},  # missing significant place
+                  {"missing":True,"ambiguous":True},  # extra/ambiguous detection
+                  {"missing":True,"disagree":True,"disagree_place":0},  # conflicting leading raw digit
+                  {"missing":True,"low":True,"weak_place":0},  # partially observed leading low score
+                  {"missing":True,"missing_call":2,"low":True},  # complete last score below .95
+                  {"missing":True,"missing_call":2,"unknown":True},  # unknown complete last
+                  {"missing":True,"duplicate":True})
+        for i,changes in enumerate(variants):
+            self.clock.advance(5)
+            fence,decision,allowed,record=await self.execute(frame_indexes=(5+2*i,6+2*i),**changes)
+            self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED,(changes,decision))
+            self.assertNotIn("last_center_context",record)
+            self.assertEqual(self.readings.last_accepted(METER),anchor)
+
+    async def test_last_center_both_orders_actual_model_and_durable_no_chaining(self):
+        self.readings=CommittingStore(self.store)
+        cfg=self.store.get_configuration(METER)
+        op={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**op,"frames_per_attempt":2},"confirm_baseline":False})
+        self.images.extend([synthetic(i) for i in range(7,13)])
+        fence,decision,allowed,_=await self.execute(frame_indexes=(1,2))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        anchor=self.readings.last_accepted(METER);self.assertEqual(anchor.provenance,V2_OPERATIONAL_POLICY.serialized)
+        for complete_index,missing_call,frames in ((0,3,(3,4)),(1,2,(11,12))):
+            self.clock.advance(10)
+            fence,decision,allowed,record=await self.execute(missing=True,missing_call=missing_call,frame_indexes=frames)
+            self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+            event=self.readings.last_accepted(METER)
+            self.assertEqual(event.provenance,V2_LAST_CENTER_POLICY.serialized)
+            self.assertEqual(event.capture_sequence,fence.first_sequence+complete_index)
+            self.assertEqual(event.observed_at_ms,record["last_center_context"].frames[complete_index].time_ms)
+            self.assertEqual(decision.watermark.sequence,fence.last_sequence)
+            self.assertEqual(len(decision.candidates),1)
+            dto=self.readings.overview(METER)
+            self.assertTrue(dto["last_accepted"]["partial_corroboration"])
+            self.assertEqual(dto["latest_attempt"]["complete_capture_index"],complete_index)
+            detail=self.readings.digit_evidence(METER,event.observation_id)
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["policy_id"],V2_LAST_CENTER_POLICY.policy_id)
+            full,partial=detail["frames"][complete_index],detail["frames"][1-complete_index]
+            self.assertEqual(full["frame_reason"],"complete")
+            self.assertEqual(partial["frame_reason"],"incomplete")
+            self.assertEqual(partial["center_count"],7)
+            missing=partial["digits"][-1]
+            self.assertEqual(missing["reason"],"center_unmatched")
+            self.assertTrue(all(missing[k] is None for k in ("candidate","raw_score_ppm","center_presence_ppm","center_index")))
+            if complete_index==0:
+                self.clock.advance(10)
+                fence,decision,allowed,record=await self.execute(missing=True,frame_indexes=(5,6))
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED,decision)
+                self.assertIsNone(fence.context_latest);self.assertIsNone(fence.context_anchor)
+                self.assertNotIn("last_center_context",record)
+                self.clock.advance(10)
+                # Even a complete burst with a physically invariant weak leading
+                # raw digit cannot use a partial corroboration event as context.
+                fence,decision,allowed,record=await self.execute(low=True,weak_place=0,frame_indexes=(7,8))
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED,decision)
+                self.assertIsNone(fence.context_latest);self.assertIsNone(fence.context_anchor)
+                self.assertNotIn("physics_context",record)
+                self.clock.advance(10)
+                fence,decision,allowed,record=await self.execute(frame_indexes=(9,10))
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+                self.assertEqual(self.readings.last_accepted(METER).provenance,V2_OPERATIONAL_POLICY.serialized)
 
     async def test_context_assisted_runtime_durable_evidence_and_no_anchor_renewal(self):
         self.readings=CommittingStore(self.store)

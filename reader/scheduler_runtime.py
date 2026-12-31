@@ -33,9 +33,10 @@ from .phase_runtime import PhaseVision, align_window_observation
 from .window_model import WindowDiagnosticObservation
 from .digit_evidence import (CapturedDigitEvidence, PendingDigitEvidence,
                              MAX_PENDING_ALIGNED_BYTES, capture_digit_evidence)
-from .window_operational import operational_model_supported, operational_regions,observed_digits
+from .window_operational import operational_model_supported, operational_regions,observed_digits,last_center_observations,LastCenterObservation
 from .physics_context import Context as PhysicsContext,Capture as ContextCapture,Digit as ContextDigit,operational_limits,native_attempt,context_proof
-from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY, operational_layout_supported
+from .last_center import LastCenterContext,Capture as LastCenterCapture,last_center_proof,native_attempt as last_center_attempt
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY, operational_layout_supported
 from .host_clock import HostClockSampler, HOST_CLOCK_POLICY_ID
 from .wheel_phase import WheelPhaseEvidence
 from .store import MAX_ENABLED_METERS
@@ -76,6 +77,7 @@ class WindowDiagnosticEvidence(FrameEvidence):
     optical_hint: OpticalDiagnosticHint | None = None
     digit_evidence: PendingDigitEvidence | None = None
     context_digits: tuple[ContextDigit,...] | None = None
+    last_center_evidence: LastCenterObservation | None = None
 
 
 @dataclass(frozen=True)
@@ -135,6 +137,7 @@ class _Evaluated:
     digit_pending: tuple[PendingDigitEvidence,...] = ()
     physics_context: PhysicsContext | None = None
     clock_monotonic_ms: int | None = None
+    last_center_context: LastCenterContext | None = None
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -281,6 +284,10 @@ class WindowDiagnosticVision:
                   and type(sequence) is int and fence.first_sequence<=sequence<=fence.last_sequence else None)
         raw_context=(observed_digits(observed,config,fence.layout) if operational and aligned is not None
                      and type(sequence) is int and fence.first_sequence<=sequence<=fence.last_sequence else None)
+        last_center=(last_center_observations(observed,config,fence.layout)
+                     if operational and aligned is not None and type(sequence) is int
+                     and fence.last_sequence-fence.first_sequence+1==2
+                     and fence.first_sequence<=sequence<=fence.last_sequence else None)
         if resolved is not None:
             # Use only the verified complete raw observations for the overlay.
             # The unqualified diagnostic phase head cannot hide or invent a
@@ -314,7 +321,7 @@ class WindowDiagnosticVision:
             detail=PendingDigitEvidence(observation.digest,sequence,aligned is not None,
                                         alignment.reason,aligned,observed,resolved is not None)
         return WindowDiagnosticEvidence(regions,None,False,overlay=overlay,optical_hint=hint,
-                                        registration_gate=operational and aligned is not None,digit_evidence=detail,context_digits=raw_context)
+                                        registration_gate=operational and aligned is not None,digit_evidence=detail,context_digits=raw_context,last_center_evidence=last_center)
 
 
 class WindowOperationalVision(WindowDiagnosticVision):
@@ -538,7 +545,7 @@ class AcquisitionRuntime:
             deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
             snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
             if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
-            reference=snapshot[0];converted=[];diagnostic=None;digit_evidence=[];aligned_bytes=0;context_digits=[]
+            reference=snapshot[0];converted=[];diagnostic=None;digit_evidence=[];aligned_bytes=0;context_digits=[];last_center_evidence=[]
             for index,observation in enumerate(observations):
                 if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
                 if phase_mode:
@@ -572,17 +579,18 @@ class AcquisitionRuntime:
                         else:aligned_bytes+=size
                     digit_evidence.append(detail)
                     context_digits.append(evidence.context_digits)
+                    last_center_evidence.append(evidence.last_center_evidence)
                 if evidence.overlay is not None:
                     hint=evidence.optical_hint if window_identity_valid and isinstance(evidence,WindowDiagnosticEvidence) else None
                     diagnostic=DiagnosticPair(observation.image,evidence.overlay,hint)
             if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
             pending=tuple(digit_evidence) if all(type(item) is PendingDigitEvidence for item in digit_evidence) else ()
-            return tuple(converted),diagnostic,pending,tuple(context_digits)
+            return tuple(converted),diagnostic,pending,tuple(context_digits),tuple(last_center_evidence)
         async with self.vision_slots if self.vision_slots is not None else nullcontext():
             async with self.image_slots if self.image_slots is not None else nullcontext():
-                converted,diagnostic,digit_pending,context_digits=await _blocking(process)
+                converted,diagnostic,digit_pending,context_digits,last_center_evidence=await _blocking(process)
         completed=self.sample()
-        commit_lease=None;provenance=None;physics_context=None
+        commit_lease=None;provenance=None;physics_context=None;last_center_context=None
         digests=tuple(o.image.digest for o in observations)
         previous=provisional if isinstance(provisional,_BoundProvisional) else None
         prior=previous.evidence if previous is not None and previous.lease() else None
@@ -638,11 +646,36 @@ class AcquisitionRuntime:
                                 replace(policy,adapter_policy_id=V2_CONTEXT_POLICY.policy_id),physics_context=candidate)
                             if proposed.status==Status.ACCEPTED:
                                 decision=proposed;physics_context=candidate
+                    # A second, separate exception: one actual complete high-score
+                    # image + seven matching detected leading rollers in the other.
+                    # Never use an assisted reading as the independent prior or
+                    # treat the partial image as a second whole-reading candidate.
+                    if (decision.status==Status.REJECTED and decision.reason==Reason.REGION_UNRESOLVED
+                            and previous is None and window_identity_valid and clock_ok
+                            and prepared.policy.frame_count==2 and len(last_center_evidence)==2
+                            and fence.context_latest is not None and fence.context_latest==fence.context_anchor
+                            and fence.context_latest.policy_id==V2_OPERATIONAL_POLICY.policy_id
+                            and all(d is not None for d in last_center_evidence)):
+                        identity=fence.context_latest.identity
+                        candidate=LastCenterContext(identity,fence.context_latest,fence.snapshot.watermark.sequence,
+                            fence.snapshot.watermark.observed_at_ms,
+                            operational_limits(fence.layout,prepared.policy.frame_count,prepared.policy.max_ml_per_hour),
+                            clock_ok,prepared.started.utc_ms,completed.utc_ms,
+                            tuple(LastCenterCapture(identity,fence.capture_id(o.sequence),o.sequence,o.sample.utc_ms,o.image.digest,
+                                actual.registration_gate,digits.digits,math.floor(o.sample.monotonic*1000),
+                                digits.center_count,digits.absent_last_center,digits.absence_reason)
+                                for o,actual,digits in zip(observations,converted,last_center_evidence)),fence.clock_session)
+                        if last_center_proof(candidate) is not None:
+                            proposed=evaluate_burst(fence.snapshot,fence.layout,last_center_attempt(candidate,fence.layout),
+                                replace(policy,adapter_policy_id=V2_LAST_CENTER_POLICY.policy_id),last_center_context=candidate)
+                            if proposed.status==Status.ACCEPTED:
+                                decision=proposed;last_center_context=candidate
                     if decision.candidates:
                         # Complete raw candidates are understood only under
                         # this provenance, including rejected/provisional
                         # prefixes; durable accepted provenance is store-owned.
-                        provenance=V2_CONTEXT_POLICY if physics_context is not None else V2_OPERATIONAL_POLICY
+                        provenance=(V2_LAST_CENTER_POLICY if last_center_context is not None else
+                                    V2_CONTEXT_POLICY if physics_context is not None else V2_OPERATIONAL_POLICY)
                         commit_lease=_CompositeLease(runtime_lease,operational_lease,prepared.clock_lease,
                                                      checks=(clock_current,))
             else:
@@ -668,8 +701,8 @@ class AcquisitionRuntime:
         retained=diagnostic if decision.status!=Status.ACCEPTED or provenance is not None else None
         accepted_digests=digests if decision.status==Status.ACCEPTED and provenance is not None else ()
         result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests,digit_pending,
-                          physics_context,math.floor(observations[-1].sample.monotonic*1000)
-                          if observations and accepted_digests else None)
+                          physics_context,math.floor(observations[decision.accepted.capture_sequence-fence.first_sequence].sample.monotonic*1000)
+                          if observations and accepted_digests else None,last_center_context)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
@@ -715,11 +748,12 @@ class AcquisitionRuntime:
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
         evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
-        effective_lease=lease_check;provenance=None;accepted_digests=();digit_pending=();physics_context=None;clock_monotonic_ms=None
+        effective_lease=lease_check;provenance=None;accepted_digests=();digit_pending=();physics_context=None;clock_monotonic_ms=None;last_center_context=None
         if isinstance(evaluation,_Evaluated):
             completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None;provenance=evaluation.provenance
             accepted_digests=evaluation.accepted_digests;digit_pending=evaluation.digit_pending
             physics_context=evaluation.physics_context;clock_monotonic_ms=evaluation.clock_monotonic_ms
+            last_center_context=evaluation.last_center_context
             if evaluation.adapter_lease is not None:
                 # Lock order is scheduler lifetime -> runtime adapter -> phase
                 # qualification. ReadingStore holds these only for final SQLite
@@ -747,6 +781,7 @@ class AcquisitionRuntime:
                                    **({"provenance":provenance} if provenance is not None else {}),
                                    **({"accepted_digests":accepted_digests} if accepted_digests else {}),
                                    **({"physics_context":physics_context} if physics_context is not None else {}),
+                                   **({"last_center_context":last_center_context} if last_center_context is not None else {}),
                                    **({"clock_session":prepared.fence.clock_session,"clock_monotonic_ms":clock_monotonic_ms} if prepared.fence.clock_session is not None
                                       and provenance is not None and decision.status==Status.ACCEPTED else {}))
         # The mandatory attempt/reading/proof has already committed. No

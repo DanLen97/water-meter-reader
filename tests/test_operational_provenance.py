@@ -133,6 +133,126 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(evaluate_burst(fence.snapshot,fence.layout,attempt,replace(policy,adapter_policy_id=IDENTITY.policy_id)).status,Status.REJECTED)
         return fence,result,evidence,images
 
+    def _last_center_attempt(self,session,complete_index=0):
+        from reader.last_center import Capture as LastCapture,LastCenterContext,native_attempt as last_attempt
+        from reader.operational_identity import V2_LAST_CENTER_POLICY
+        cfg=self.store.get_configuration(METER)
+        fence=self.readings.prepare(METER,cfg["revision"],2,clock_session=session)
+        self.assertIsNotNone(fence.context_latest);self.assertEqual(fence.context_latest,fence.context_anchor)
+        prior=fence.context_latest
+        images=self.burst(fence)
+        started=max(prior.time_ms,fence.snapshot.watermark.observed_at_ms)+1000
+        captures=tuple(LastCapture(prior.identity,fence.capture_id(seq),seq,started+i*1000,image.digest,True,
+            tuple(Digit(j,prior.raw_ml//r.weight_ml%10,960000 if j==7 else 900000,750000,j,8 if i==complete_index else 7)
+                  for j,r in enumerate(fence.layout.regions) if j<(8 if i==complete_index else 7)),
+            started+i*1000,8 if i==complete_index else 7,i!=complete_index,None if i==complete_index else "window_center_unmatched")
+            for i,(seq,image) in enumerate(zip(range(fence.first_sequence,fence.last_sequence+1),images)))
+        limits=operational_limits(fence.layout,2,360000000)
+        evidence=LastCenterContext(prior.identity,prior,fence.snapshot.watermark.sequence,fence.snapshot.watermark.observed_at_ms,
+            limits,True,started,captures[-1].time_ms+500,captures,session)
+        policy=Policy(limits.max_ml_per_hour,2,900000,900000,limits.min_spacing_ms,limits.max_span_ms,
+            limits.max_age_ms,limits.long_gap_ms,limits.resolution_ml*10,300000,limits.resolution_ml*2,V2_LAST_CENTER_POLICY.policy_id)
+        result=evaluate_burst(fence.snapshot,fence.layout,last_attempt(evidence,fence.layout),policy,last_center_context=evidence)
+        self.assertEqual(result.status,Status.ACCEPTED,result)
+        return fence,result,evidence,images
+
+    def test_last_center_writer_proves_actual_capture_and_consumes_both(self):
+        from reader.operational_identity import V2_LAST_CENTER_POLICY
+        session="00000000-0000-4000-8000-000000000001:0"
+        cfg=self.store.get_configuration(METER)
+        fields={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**fields,"frames_per_attempt":2,"ha_included":True},"confirm_baseline":False})
+        self.enable_global()
+        fence,decision,done=self.decision(clock_session=session)
+        self.assertTrue(self.commit(fence,decision,done,clock_session=session,clock_monotonic_ms=decision.accepted.observed_at_ms))
+        anchor=self.readings.last_accepted(METER)
+        fence,decision,evidence,images=self._last_center_attempt(session)
+        self.assertEqual(decision.accepted.capture_sequence,fence.first_sequence)
+        def record(proof=evidence,decision=decision,**kwargs):
+            fields={"clock_session":session,"clock_monotonic_ms":evidence.frames[0].monotonic_ms,
+                "last_center_context":proof,"provenance":V2_LAST_CENTER_POLICY,"images":images,**kwargs}
+            return self.commit(fence,decision,evidence.completed_ms,**fields)
+        self.assertFalse(record(None))
+        self.assertFalse(record(replace(evidence,prior=replace(evidence.prior,observation_id="wrong"))))
+        f=evidence.frames[0];partial=evidence.frames[1]
+        for forged in (replace(evidence,clock_verified=False),
+                       replace(evidence,identity=replace(evidence.identity,source="other")),
+                       replace(evidence,watermark_sequence=evidence.watermark_sequence+1),
+                       replace(evidence,frames=(replace(f,digest="0"*64),partial)),
+                       replace(evidence,frames=(f,replace(partial,center_count=8))),
+                       replace(evidence,frames=(f,replace(partial,sequence=f.sequence))),
+                       replace(evidence,frames=(f,replace(partial,digits=(replace(partial.digits[0],raw_score_ppm=899999),*partial.digits[1:]))))):
+            self.assertFalse(record(forged))
+        self.assertFalse(record(clock_session=session[:-1]+"1"))
+        self.assertFalse(record(lease=lambda:False))
+        self.assertFalse(record(decision=replace(decision,accepted=replace(decision.accepted,capture_sequence=fence.last_sequence))))
+        self.assertFalse(record(clock_monotonic_ms=evidence.frames[1].monotonic_ms))
+        self.assertEqual(self.readings.last_accepted(METER),anchor)
+        self.assertTrue(record())
+        self.assertFalse(record())
+        event=self.readings.last_accepted(METER)
+        self.assertEqual(event.provenance,V2_LAST_CENTER_POLICY.serialized)
+        self.assertEqual(event.capture_sequence,fence.first_sequence)
+        self.assertEqual(event.observed_at_ms,evidence.frames[0].time_ms)
+        self.assertEqual(event.accepted_digests,tuple(f.digest for f in evidence.frames))
+        dto=self.readings.overview(METER)
+        self.assertTrue(dto["last_accepted"]["partial_corroboration"])
+        self.assertTrue(dto["latest_attempt"]["partial_corroboration"])
+        self.assertEqual(dto["latest_attempt"]["partial_raw_score_ppm"],900000)
+        self.assertEqual(dto["latest_attempt"]["complete_last_score_ppm"],960000)
+        self.assertEqual(dto["latest_attempt"]["complete_capture_index"],0)
+        self.assertIsNone(dto["latest_attempt"]["model_score_ppm"])
+        cfg=self.store.get_configuration(METER)
+        following=self.readings.prepare(METER,cfg["revision"],2,clock_session=session)
+        self.assertIsNone(following.context_latest)
+        self.assertIsNone(following.context_anchor)
+        self.assertEqual(following.snapshot.watermark.sequence,fence.last_sequence)
+        self.assertEqual(following.snapshot.watermark.observed_at_ms,evidence.frames[1].time_ms)
+        _,snapshot=publication_snapshot(self.settings,lambda _:True,operational_identity=IDENTITY)
+        output=next(m for m in snapshot.meters if m.meter_id==METER)
+        self.assertTrue(output.publication_allowed)
+        from datetime import datetime,timezone,timedelta
+        self.assertEqual(output.latest_accepted.event_sequence,fence.first_sequence)
+        self.assertEqual(output.latest_accepted.observed_at,datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(milliseconds=evidence.frames[0].time_ms))
+        # History chart shares the real accepted event time, not the later
+        # consumed partial capture or a fabricated second measurement.
+        series=self.readings.reading_series(METER)
+        self.assertEqual(len(series["points"]),2)
+        self.assertEqual(series["points"][-1],{"observed_at_ms":evidence.frames[0].time_ms,
+                                               "total_m3":dto["last_accepted"]["total_m3"]})
+        # Publication rechecks original complete index, proof hash and actual
+        # scores. Optional diagnostic pruning cannot invalidate the proof.
+        def allowed_output():
+            _,snapshot=publication_snapshot(self.settings,lambda _:True,operational_identity=IDENTITY)
+            return next(m for m in snapshot.meters if m.meter_id==METER).publication_allowed
+        ReadingStore(self.store,Retention(diagnostic_count=0)).apply_retention()
+        self.assertTrue(allowed_output())
+        for field,bad,good in (("complete_capture_index",1,0),("raw_score_ppm",910000,900000),
+                               ("complete_last_score_ppm",970000,960000)):
+            with self.store.connect() as db:
+                db.execute(f"UPDATE reading_last_center_evidence SET {field}=? WHERE observation_id=?",(bad,event.observation_id))
+            self.assertFalse(allowed_output())
+            with self.store.connect() as db:
+                db.execute(f"UPDATE reading_last_center_evidence SET {field}=? WHERE observation_id=?",(good,event.observation_id))
+            self.assertTrue(allowed_output())
+        with self.store.connect() as db:
+            db.execute("DELETE FROM reading_last_center_evidence WHERE observation_id=?",(event.observation_id,))
+        self.assertFalse(allowed_output())
+
+    def test_v10_upgrade_never_invents_partial_proof(self):
+        old=self.accepted()
+        with self.store.connect() as db:
+            db.execute("DROP TABLE reading_last_center_evidence")
+            db.execute("PRAGMA user_version=10")
+        self.store.initialize()
+        self.assertEqual(self.readings.last_accepted(METER),old)
+        dto=self.readings.overview(METER)
+        self.assertNotIn("partial_corroboration",dto["last_accepted"])
+        self.assertNotIn("partial_corroboration",dto["latest_attempt"])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],11)
+            self.assertEqual(db.execute("SELECT COUNT(*) FROM reading_last_center_evidence").fetchone()[0],0)
+
     def test_context_writer_rederives_bound_proof_and_mqtt_revalidates(self):
         session="00000000-0000-4000-8000-000000000001:0"
         self.include();self.enable_global()
@@ -251,7 +371,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],10)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],11)
             self.assertEqual(tuple(db.execute("SELECT duration_ms,model_score_ppm FROM reading_attempts").fetchone()),(None,None))
 
     def test_exact_registry_and_confirmed_physical_scope(self):
@@ -278,7 +398,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],10)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],11)
             self.assertEqual(tuple(db.execute("SELECT provenance,accepted_digests FROM last_accepted").fetchone()),(None,None))
 
     def test_provenance_required_raw_gates_static_burst_and_accepted_pair(self):

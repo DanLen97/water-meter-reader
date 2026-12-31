@@ -1,4 +1,4 @@
-import {V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY} from "./recognition-diagnostic.mjs";
+import {V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from "./recognition-diagnostic.mjs";
 import {readingChart} from "./reading-chart.mjs";
 // Read-only presentation: never promote candidate values or manual baselines to accepted history.
 const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -31,9 +31,10 @@ export function acceptedEvent(value){
   const {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision}=value;
   // Older durable events remain valid but must never acquire a fabricated
   // operational provenance tag from model status or a malformed field.
-  const contextual=value.operational_policy_id===V2_CONTEXT_POLICY&&value.context_assisted===true;
-  const operational_policy_id=value.operational_policy_id===V2_OPERATIONAL_POLICY&&value.context_assisted!==true?V2_OPERATIONAL_POLICY:contextual?V2_CONTEXT_POLICY:null;
-  return {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision,...(operational_policy_id?{operational_policy_id}:{}),...(contextual?{context_assisted:true}:{})};
+  const contextual=value.operational_policy_id===V2_CONTEXT_POLICY&&value.context_assisted===true&&value.partial_corroboration!==true;
+  const partial=value.operational_policy_id===V2_PARTIAL_POLICY&&value.partial_corroboration===true&&value.context_assisted!==true;
+  const operational_policy_id=value.operational_policy_id===V2_OPERATIONAL_POLICY&&value.context_assisted!==true&&value.partial_corroboration!==true?V2_OPERATIONAL_POLICY:contextual?V2_CONTEXT_POLICY:partial?V2_PARTIAL_POLICY:null;
+  return {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision,...(operational_policy_id?{operational_policy_id}:{}),...(contextual?{context_assisted:true}:{}),...(partial?{partial_corroboration:true}:{})};
 }
 export function attemptEvent(value){
   if(!identity(value)||!epoch(value.completed_at_ms)||!['accepted','rejected','provisional','failed'].includes(value.status)||typeof value.reason!=='string'||! /^[a-z0-9_]{1,64}$/.test(value.reason)||
@@ -45,10 +46,18 @@ export function attemptEvent(value){
   const {observation_id,status,reason,candidate_raw_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic}=value;
   // These additive presentation fields are optional, not acceptance gates.
   const duration_ms=integer(value.duration_ms)?value.duration_ms:null;
-  const context_assisted=status==='accepted'&&reason==='coherent_complete_burst'&&value.context_assisted===true;
+  const context_assisted=status==='accepted'&&reason==='coherent_complete_burst'&&value.context_assisted===true&&value.partial_corroboration!==true;
+  const partial_corroboration=status==='accepted'&&reason==='coherent_complete_burst'&&value.partial_corroboration===true&&value.context_assisted!==true;
+  // All three values are one optional proof summary. Never substitute a full
+  // burst score or infer the missing class from the complete capture.
+  const validPartialProof=partial_corroboration&&value.model_score_ppm==null&&value.context_raw_score_ppm==null&&
+    integer(value.partial_raw_score_ppm,1000000)&&value.partial_raw_score_ppm>=900000&&
+    integer(value.complete_last_score_ppm,1000000)&&value.complete_last_score_ppm>=950000&&value.complete_last_score_ppm>=value.partial_raw_score_ppm&&
+    integer(value.complete_capture_index,1);
+  const partialProof=validPartialProof?{partial_raw_score_ppm:value.partial_raw_score_ppm,complete_last_score_ppm:value.complete_last_score_ppm,complete_capture_index:value.complete_capture_index}:null;
   const context_raw_score_ppm=context_assisted&&value.model_score_ppm==null&&integer(value.context_raw_score_ppm,899999)&&value.context_raw_score_ppm>500000?value.context_raw_score_ppm:null;
-  const model_score_ppm=!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
-  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
+  const model_score_ppm=value.partial_corroboration!==true&&!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
+  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
 }
 function envelope(value,meter){if(!object(value)||typeof meter!=='string'||!idPattern.test(meter)||value.meter_id!==meter)throw new Error('mismatched meter history');}
 const futureScheduleStates=new Set(['scheduled','retry_wait','corroboration_wait']);
@@ -138,6 +147,14 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const contextMarker=(label=contextLabel)=>{const el=node('span',label,'context-assisted-marker');el.title=contextExplanation;return el;};
   const contextMatches=(r,a)=>r?.operational_policy_id===V2_CONTEXT_POLICY&&r.context_assisted===true&&a?.status==='accepted'&&a.context_assisted===true&&a.observation_id===r.observation_id;
   const contextScore=(r,a)=>contextMatches(r,a)?a.context_raw_score_ppm??null:null;
+  const partialLabel=t('Teilbestätigung','Partial corroboration');
+  const partialExplanation=t('Eine vollständige Aufnahme und eine zweite mit sieben erkannten Walzen bestätigen den Stand. Die letzte Ziffer wurde in der zweiten Aufnahme nicht erkannt. Rohscores sind keine kalibrierten Wahrscheinlichkeiten.','One complete capture and a second with seven observed rollers corroborate the reading. The last digit was not observed in the partial capture. Raw scores are not calibrated probabilities.');
+  const partialMarker=(label=partialLabel)=>{const el=node('span',label,'partial-corroboration-marker');el.title=partialExplanation;return el;};
+  const isPartial=r=>r?.operational_policy_id===V2_PARTIAL_POLICY&&r.partial_corroboration===true;
+  const partialMatches=(r,a)=>isPartial(r)&&a?.status==='accepted'&&a.partial_corroboration===true&&a.observation_id===r.observation_id;
+  const partialProof=(r,a)=>partialMatches(r,a)&&integer(a.partial_raw_score_ppm,1000000)?{partial_raw_score_ppm:a.partial_raw_score_ppm,complete_last_score_ppm:a.complete_last_score_ppm,complete_capture_index:a.complete_capture_index}:null;
+  const partialScoreText=p=>t('Min. Rohscore (15 Ziffern): ','Min. raw score (15 digits): ')+formattedRawScore(p.partial_raw_score_ppm);
+  const partialCaptureText=p=>t('Vollständige Aufnahme ','Complete capture ')+(p.complete_capture_index+1)+t(' · letzte Walze: ',' · last roller: ')+formattedRawScore(p.complete_last_score_ppm);
   const formattedRawScore=score=>new Intl.NumberFormat(locale,{maximumFractionDigits:4}).format(score/10000)+' / 100';
   function updateManualButton(){
     if(!manualButton)return;
@@ -256,6 +273,12 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       const raw=contextScore(r,a);if(raw!==null)provenance.append(node('span',t('Niedrigster Rohscore: ','Minimum raw score: ')+formattedRawScore(raw),'small'));
       last.append(provenance);
     }
+    if(isPartial(r)){
+      const provenance=node('p',undefined,'partial-corroboration-summary');
+      provenance.append(partialMarker(partialMatches(r,a)?partialLabel:t('Letzte bestätigte Messung: ','Last confirmed: ')+partialLabel));
+      const proof=partialProof(r,a);if(proof)provenance.append(node('span',partialScoreText(proof),'small'),node('span',partialCaptureText(proof),'small'));
+      last.append(provenance);
+    }
     // The total/time above comes only from the last accepted event. The
     // status and actual elapsed duration always describe the newest attempt,
     // including failed attempts after a valid reading. Never reuse an earlier
@@ -306,7 +329,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
         if(!live())return;
         await showAttemptEvidence({target:destination,meterId,observationId:attempt.observation_id,resourceUrl,language,
           calibrationRevision:reading?.calibration_revision??null,acquisitionRevision:reading?.acquisition_revision??null,
-          expectedPolicy:reading?.operational_policy_id??null,contextRawScore:contextScore(reading,attempt),
+          expectedPolicy:reading?.operational_policy_id??null,contextRawScore:contextScore(reading,attempt),partialProof:partialProof(reading,attempt),
           attemptReason:attempt.reason,attemptReasonLabel:reasonText(attempt.reason,language),isCurrent:live,signal:session.signal});
       }catch{if(live())destination.replaceChildren(node('p',unavailable,'muted small'));}
     });
@@ -325,6 +348,8 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     const reason=a&&(!r||a.status==='accepted')?reasonText(a.reason,language):'';
     header.append(eventBadge,node('span',reason,'history-reason muted'));
     if(r?.context_assisted)header.append(contextMarker());
+    if(isPartial(r))header.append(partialMarker());
+    const partial=partialProof(r,a);if(partial){const label=node('span',partialScoreText(partial),'history-model-score partial-corroboration-marker');label.title=partialExplanation;header.append(label);}
     const assistedScore=contextScore(r,a);
     if(assistedScore!==null){const label=node('span',t('Rohscore min. ','Min. raw score ')+formattedRawScore(assistedScore),'history-model-score context-assisted-marker');label.title=contextExplanation;header.append(label);}
     const modelScore=r&&a?.status==='accepted'&&a.model_score_ppm!==null&&r.operational_policy_id===V2_OPERATIONAL_POLICY;
@@ -337,7 +362,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     header.append(node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
     const chevron=node('span',undefined,'history-chevron');chevron.setAttribute('aria-hidden','true');header.append(chevron);
     row.append(header);
-    if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if([V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY].includes(r.operational_policy_id))detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));if(r.context_assisted)detail.append(node('p',contextExplanation,'muted small'));row.append(detail);}
+    if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if([V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY].includes(r.operational_policy_id))detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));if(r.context_assisted)detail.append(node('p',contextExplanation,'muted small'));if(isPartial(r)){if(partial)detail.append(node('p',partialCaptureText(partial),'small'));detail.append(node('p',partialExplanation,'muted small'));}row.append(detail);}
     if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a,previous?.querySelector('.attempt-images')?.dataset.imagesOpen==='true'));}
     row.append(digitEvidenceDetails(row,a,r));
     return row;

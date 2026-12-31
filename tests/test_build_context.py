@@ -22,6 +22,7 @@ PUBLIC_BUILD_FILES = {
     "reader/reading_store.py",
     "reader/digit_evidence.py",
     "reader/physics_context.py",
+    "reader/last_center.py",
     "reader/mqtt_output.py",
     "reader/mqtt_transport.py",
     "reader/mqtt_settings.py",

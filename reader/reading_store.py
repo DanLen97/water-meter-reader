@@ -27,10 +27,12 @@ from .consensus import (
 from .images import VerifiedJpeg, verify_jpeg
 from .digit_evidence import (CapturedDigitEvidence, MAX_FRAMES, MAX_SHEET_BYTES,
                              prepare_retained_frames, evidence_envelope, verified_sheet)
-from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY, operational_layout_supported
-from .digit_evidence import contextualize_retained_frames
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY, operational_layout_supported
+from .digit_evidence import contextualize_retained_frames,label_last_center_frames
 from .physics_context import (Identity as ContextIdentity,Prior as ContextPrior,Context as PhysicsContext,
     operational_limits,context_proof,native_attempt,serialize_context,deserialize_context)
+from .last_center import (LastCenterContext,last_center_proof,native_attempt as last_center_attempt,
+    serialize_context as serialize_last_center,deserialize_context as deserialize_last_center)
 from .consensus import Policy,evaluate_burst
 from .store import Store
 from .volume import MAX_VOLUME_ML
@@ -263,6 +265,19 @@ def create_reading_tables(db):
         db.execute(statement)
     create_digit_evidence_table(db)
     create_context_evidence_table(db)
+    create_last_center_evidence_table(db)
+
+
+def create_last_center_evidence_table(db):
+    """v10 -> v11; distinct proof, no existing row requalification."""
+    db.execute("""CREATE TABLE IF NOT EXISTS reading_last_center_evidence(
+        observation_id TEXT PRIMARY KEY, meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+        proof TEXT NOT NULL CHECK(length(proof) BETWEEN 1 AND 32768),
+        proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256)=64),
+        raw_score_ppm INTEGER NOT NULL CHECK(typeof(raw_score_ppm)='integer' AND raw_score_ppm BETWEEN 900000 AND 1000000),
+        complete_last_score_ppm INTEGER NOT NULL CHECK(typeof(complete_last_score_ppm)='integer' AND complete_last_score_ppm BETWEEN 950000 AND 1000000),
+        complete_capture_index INTEGER NOT NULL CHECK(typeof(complete_capture_index)='integer' AND complete_capture_index IN (0,1)))""")
+    db.execute("CREATE INDEX IF NOT EXISTS last_center_by_meter ON reading_last_center_evidence(meter_id)")
 
 
 def create_context_evidence_table(db):
@@ -556,6 +571,67 @@ def _verify_context(db,fence,context,row,decision,evidence,completed,digests):
                                physics_context=evidence)==decision)
 
 
+def _verify_last_center(db,fence,context,row,decision,evidence,completed,digests):
+    """Derive exact candidate/accepted time from durable independent prior and original frames."""
+    latest,anchor=_physics_priors(db,context,row,fence.clock_session)
+    if (type(evidence) is not LastCenterContext or latest is None or latest!=anchor
+            or latest!=fence.context_latest or anchor!=fence.context_anchor
+            or latest.policy_id!=V2_OPERATIONAL_POLICY.policy_id or evidence.prior!=latest
+            or evidence.identity!=_physics_identity(context) or evidence.clock_session!=fence.clock_session
+            or evidence.limits!=operational_limits(context.layout,context.frame_count,context.max_ml_per_hour)
+            or evidence.completed_ms!=completed):
+        return None
+    proof=last_center_proof(evidence)
+    if (proof is None or tuple(f.digest for f in evidence.frames)!=digests
+            or tuple(f.sequence for f in evidence.frames)!=tuple(range(fence.first_sequence,fence.last_sequence+1))
+            or any(f.capture_id!=fence.capture_id(f.sequence) for f in evidence.frames)):
+        return None
+    p=evidence.limits
+    policy=Policy(p.max_ml_per_hour,p.frame_count,900_000,900_000,p.min_spacing_ms,p.max_span_ms,p.max_age_ms,
+        p.long_gap_ms,min(MAX_VOLUME_ML,max(1,p.resolution_ml*10)),300_000,
+        min(MAX_VOLUME_ML,max(1,p.resolution_ml*2)),V2_LAST_CENTER_POLICY.policy_id)
+    if (not isinstance(decision,Decision) or decision.status!=Status.ACCEPTED or
+            evaluate_burst(fence.snapshot,fence.layout,last_center_attempt(evidence,fence.layout),policy,
+                           last_center_context=evidence)!=decision):return None
+    return proof
+
+
+def last_center_event_valid(db,event,context):
+    """Revalidate the original bounded accepted proof for current publication or detail."""
+    if (event is None or event.provenance!=V2_LAST_CENTER_POLICY.serialized
+            or event.meter_id!=context.meter_id or event.calibration_revision!=context.layout.calibration_revision
+            or event.acquisition_revision!=context.acquisition_revision or not _valid_digests(event.accepted_digests,2)):
+        return False
+    stored=db.execute("""SELECT proof,proof_sha256,raw_score_ppm,complete_last_score_ppm,complete_capture_index
+        FROM reading_last_center_evidence WHERE meter_id=? AND observation_id=?""",(event.meter_id,event.observation_id)).fetchone()
+    if stored is None or type(stored["proof"]) is not str or hashlib.sha256(stored["proof"].encode()).hexdigest()!=stored["proof_sha256"]:
+        return False
+    evidence=deserialize_last_center(stored["proof"])
+    if (evidence is None or evidence.identity!=_physics_identity(context) or not _clock_session(evidence.clock_session)
+            or evidence.limits!=operational_limits(context.layout,context.frame_count,context.max_ml_per_hour)):
+        return False
+    proof=last_center_proof(evidence)
+    full=evidence.frames[proof.complete_index]
+    marker=db.execute("SELECT session,monotonic_ms FROM reading_context_clock WHERE observation_id=?",(event.observation_id,)).fetchone()
+    if (marker is None or marker["session"]!=evidence.clock_session or marker["monotonic_ms"]!=full.monotonic_ms
+            or proof.raw_ml!=event.raw_ml or evidence.prior.total_ml+event.raw_ml-evidence.prior.raw_ml!=event.total_ml
+            or (full.time_ms,full.sequence)!=(event.observed_at_ms,event.capture_sequence)
+            or tuple(f.digest for f in evidence.frames)!=event.accepted_digests
+            or tuple(f.sequence for f in evidence.frames)!=tuple(range(full.sequence-proof.complete_index,full.sequence-proof.complete_index+2))
+            or any(f.capture_id!=f"{event.observation_id}:{f.sequence}" for f in evidence.frames)
+            or (stored["raw_score_ppm"],stored["complete_last_score_ppm"],stored["complete_capture_index"])!=
+               (proof.minimum_raw_score_ppm,proof.complete_last_score_ppm,proof.complete_index)):
+        return False
+    prior=evidence.prior
+    row=db.execute("SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?",
+                   (event.meter_id,prior.observation_id)).fetchone()
+    if row is not None:
+        mark=db.execute("SELECT session,monotonic_ms FROM reading_context_clock WHERE observation_id=?",(prior.observation_id,)).fetchone()
+        if mark is None or mark["session"]!=evidence.clock_session or _physics_prior(_event(row),context,mark["monotonic_ms"])!=prior:
+            return False
+    return True
+
+
 def _check_bound(fence,context,row):
     return (row is not None and row["active_attempt_id"]==fence.observation_id
             and row["active_acquisition"]==context.acquisition_revision
@@ -613,13 +689,14 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason,proven
         return ("provisional" if decision.status==Status.CORROBORATION_REQUIRED else "rejected",
                 decision.reason.value,watermark,None,candidate_raw,quality)
     reading=decision.accepted
-    if (not isinstance(reading,AcceptedReading) or last is None or len(decision.candidates)!=context.frame_count
+    partial=provenance==V2_LAST_CENTER_POLICY
+    if (not isinstance(reading,AcceptedReading) or last is None or len(decision.candidates)!=(1 if partial else context.frame_count)
             or decision.reason!=Reason.COHERENT or decision.provisional is not None
             or reading.meter_id!=context.meter_id or reading.calibration_revision!=context.layout.calibration_revision
             or reading.acquisition_revision!=context.acquisition_revision
             or (reading.raw_ml,reading.observed_at_ms,reading.capture_sequence,reading.capture_id)!=
                (last.raw_ml,last.observed_at_ms,last.capture_sequence,last.capture_id)
-            or watermark!=Watermark(last.capture_sequence,last.observed_at_ms)
+            or (watermark.sequence!=fence.last_sequence if partial else watermark!=Watermark(last.capture_sequence,last.observed_at_ms))
             or not _integer(reading.total_ml)):
         raise ValueError("Accepted measurement does not match final coherent capture")
     prior=fence.snapshot.confirmed
@@ -667,6 +744,7 @@ class ReadingStore:
             migrate_operational_provenance(db)
             migrate_attempt_metadata(db)
             create_context_evidence_table(db)
+            create_last_center_evidence_table(db)
 
     def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None,clock_session=None)->AttemptFence:
         """Reserve never-reused capture sequences and snapshot current eligibility.
@@ -740,7 +818,8 @@ class ReadingStore:
     def record(self,fence:AttemptFence,decision:Decision|None,*,completed_at_ms:int,failed_reason=None,
                lease_check:Callable[[],bool],diagnostic:DiagnosticPair|None=None,
                provenance:OperationalIdentity|None=None,accepted_digests:tuple[str,...]=(),
-               duration_ms:int|None=None,physics_context:PhysicsContext|None=None,clock_session=None,clock_monotonic_ms=None)->bool:
+               duration_ms:int|None=None,physics_context:PhysicsContext|None=None,clock_session=None,clock_monotonic_ms=None,
+               last_center_context:LastCenterContext|None=None)->bool:
         """Atomically consume an outcome. False means stale/already committed.
 
         Accepted history, durable last event, accepted baseline and watermark
@@ -776,13 +855,13 @@ class ReadingStore:
             # persisted layout and never accept with missing or foreign metadata.
             if provenance is not None and (type(provenance) is not OperationalIdentity
                     or self._operational_identity!=V2_OPERATIONAL_POLICY
-                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY) or not context.operational_layout):
+                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY) or not context.operational_layout):
                 return False
             if (isinstance(decision,Decision) and decision.status==Status.ACCEPTED
-                    and self._operational_identity is not None and provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY)):
+                    and self._operational_identity is not None and provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY)):
                 return False
             if clock_session is not None and (not _clock_session(clock_session) or clock_session!=fence.clock_session
-                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY) or not _integer(clock_monotonic_ms)):
+                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY) or not _integer(clock_monotonic_ms)):
                 return False
             if clock_monotonic_ms is not None and clock_session is None:return False
             if provenance==V2_CONTEXT_POLICY:
@@ -791,6 +870,13 @@ class ReadingStore:
                     return False
                 if physics_context.frames[-1].monotonic_ms!=clock_monotonic_ms:return False
             elif physics_context is not None:return False
+            partial_proof=None
+            if provenance==V2_LAST_CENTER_POLICY:
+                if clock_session is None:return False
+                partial_proof=_verify_last_center(db,fence,context,row,decision,last_center_context,completed_at_ms,accepted_digests)
+                if partial_proof is None or last_center_context.frames[partial_proof.complete_index].monotonic_ms!=clock_monotonic_ms:
+                    return False
+            elif last_center_context is not None:return False
             status,reason,watermark,event,candidate_raw,quality=_decision_fields(
                 fence,context,decision,completed_at_ms,failed_reason,provenance)
             # Real native acceptance must bind one distinct verified capture
@@ -838,6 +924,11 @@ class ReadingStore:
                 db.execute("INSERT INTO reading_context_evidence VALUES(?,?,?,?,?)",(event.observation_id,event.meter_id,
                     encoded_context,hashlib.sha256(encoded_context.encode()).hexdigest(),
                     min(d.raw_score_ppm for f in physics_context.frames for d in f.digits)))
+            if event is not None and provenance==V2_LAST_CENTER_POLICY:
+                encoded_partial=serialize_last_center(last_center_context)
+                db.execute("INSERT INTO reading_last_center_evidence VALUES(?,?,?,?,?,?,?)",(event.observation_id,event.meter_id,
+                    encoded_partial,hashlib.sha256(encoded_partial.encode()).hexdigest(),partial_proof.minimum_raw_score_ppm,
+                    partial_proof.complete_last_score_ppm,partial_proof.complete_index))
             db.execute("""UPDATE reading_state SET raw_ml=?,total_ml=?,observed_at_ms=?,watermark_sequence=?,
                           watermark_at_ms=?,active_attempt_id=NULL,active_acquisition=NULL,consecutive_failures=?
                           WHERE meter_id=?""",
@@ -907,10 +998,11 @@ class ReadingStore:
                 event=_event(db.execute("SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?",
                                         (meter_id,observation_id)).fetchone())
                 if attempt["status"]=="accepted":
-                    if (event is None or event.provenance not in (V2_OPERATIONAL_POLICY.serialized,V2_CONTEXT_POLICY.serialized)
+                    if (event is None or event.provenance not in (V2_OPERATIONAL_POLICY.serialized,V2_CONTEXT_POLICY.serialized,V2_LAST_CENTER_POLICY.serialized)
                             or event.calibration_revision!=fence.snapshot.calibration_revision
                             or event.acquisition_revision!=fence.snapshot.acquisition_revision
-                            or event.capture_sequence!=fence.last_sequence or event.raw_ml!=attempt["candidate_raw_ml"]
+                            or (not fence.first_sequence<=event.capture_sequence<=fence.last_sequence if event.provenance==V2_LAST_CENTER_POLICY.serialized
+                                else event.capture_sequence!=fence.last_sequence) or event.raw_ml!=attempt["candidate_raw_ml"]
                             or event.accepted_digests!=accepted_digests):
                         return False
                     if event.provenance==V2_CONTEXT_POLICY.serialized:
@@ -922,6 +1014,15 @@ class ReadingStore:
                         evidence=deserialize_context(stored["proof"]) if stored is not None else None
                         if evidence is None:return False
                         rows=contextualize_retained_frames(rows,evidence)
+                        if not rows:return False
+                    elif event.provenance==V2_LAST_CENTER_POLICY.serialized:
+                        if not last_center_event_valid(db,event,context):return False
+                        stored=db.execute("SELECT proof FROM reading_last_center_evidence WHERE meter_id=? AND observation_id=?",
+                            (meter_id,observation_id)).fetchone()
+                        evidence=deserialize_last_center(stored["proof"]) if stored is not None else None
+                        if evidence is None or tuple(f.sequence for f in evidence.frames)!=tuple(range(fence.first_sequence,fence.last_sequence+1)):
+                            return False
+                        rows=label_last_center_frames(rows,evidence)
                         if not rows:return False
                 elif event is not None or accepted_digests:
                     return False
@@ -965,6 +1066,9 @@ class ReadingStore:
         db.execute("""DELETE FROM reading_context_evidence WHERE meter_id=?
             AND observation_id NOT IN (SELECT observation_id FROM accepted_history WHERE meter_id=?)
             AND observation_id NOT IN (SELECT observation_id FROM reading_attempts WHERE meter_id=?)""",(meter_id,meter_id,meter_id))
+        db.execute("""DELETE FROM reading_last_center_evidence WHERE meter_id=?
+            AND observation_id NOT IN (SELECT observation_id FROM accepted_history WHERE meter_id=?)
+            AND observation_id NOT IN (SELECT observation_id FROM reading_attempts WHERE meter_id=?)""",(meter_id,meter_id,meter_id))
         db.execute("""DELETE FROM reading_diagnostics WHERE observation_id IN
                     (SELECT d.observation_id FROM reading_diagnostics d JOIN reading_attempts a USING(observation_id)
                      WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT -1 OFFSET ?)""",
@@ -998,13 +1102,17 @@ class ReadingStore:
         elif event.provenance==V2_CONTEXT_POLICY.serialized and _valid_digests(event.accepted_digests):
             result["operational_policy_id"]=V2_CONTEXT_POLICY.policy_id
             result["context_assisted"]=True
+        elif event.provenance==V2_LAST_CENTER_POLICY.serialized and _valid_digests(event.accepted_digests,2):
+            result["operational_policy_id"]=V2_LAST_CENTER_POLICY.policy_id
+            result["partial_corroboration"]=True
         return result
 
     @staticmethod
     def _attempt_rows(db,meter_id,limit):
-        return db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,(d.observation_id IS NOT NULL) AS has_diagnostic,
+        return db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,(d.observation_id IS NOT NULL) AS has_diagnostic,
                     EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence
                     FROM reading_attempts a LEFT JOIN reading_diagnostics d USING(observation_id)
+                    LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
                     WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT ?""",(meter_id,limit)).fetchall()
 
     @staticmethod
@@ -1019,6 +1127,11 @@ class ReadingStore:
         if row["context_score_ppm"] is not None:
             result["context_assisted"]=True
             result["context_raw_score_ppm"]=row["context_score_ppm"]
+        if row["partial_raw_score_ppm"] is not None:
+            result["partial_corroboration"]=True
+            result["partial_raw_score_ppm"]=row["partial_raw_score_ppm"]
+            result["complete_last_score_ppm"]=row["complete_last_score_ppm"]
+            result["complete_capture_index"]=row["complete_capture_index"]
         return result
 
     def request_anchor(self,meter_id,expected_revision):
@@ -1066,9 +1179,10 @@ class ReadingStore:
             manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
                               (meter_id,)).fetchone()
             recent=self._attempt_rows(db,meter_id,1)
-            diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,1 AS has_diagnostic,
+            diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,1 AS has_diagnostic,
                 EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence
                 FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
+                LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
                 WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT 1""",(meter_id,)).fetchone()
             result={"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
                     "latest_attempt":self._attempt_dto(recent[0]) if recent else None,
