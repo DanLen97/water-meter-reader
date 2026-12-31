@@ -22,6 +22,7 @@
 !reader/roller_corroboration.py
 !reader/scheduler.py
 !reader/scheduler_runtime.py
+!reader/attempt_timing.py
 !reader/volume.py
 !web/index.html
 !web/app.js

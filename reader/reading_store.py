@@ -38,9 +38,11 @@ from .roller_corroboration import RollerContext,roller_proof,native_attempt as r
 from .window_operational import roller_bounds
 from .store import Store
 from .volume import MAX_VOLUME_ML
+from .attempt_timing import MAX_ATTEMPT_DURATION_MS, STAGES, normalize_stages
 
 _MAX_MS = MAX_VOLUME_ML
-MAX_ATTEMPT_DURATION_MS = (1 << 53) - 1  # exact public JSON integer
+
+_STAGE_COLUMNS = {stage: stage+"_duration_ms" for stage in STAGES}
 _REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
 _EPOCH = datetime(1970,1,1,tzinfo=timezone.utc)
 
@@ -158,6 +160,9 @@ class AttemptRecord:
     duration_ms: int | None = None
     model_score_ppm: int | None = None
     has_digit_evidence: bool = False
+    camera_duration_ms: int | None = None
+    preparation_duration_ms: int | None = None
+    recognition_duration_ms: int | None = None
 
 
 @dataclass(frozen=True)
@@ -244,6 +249,12 @@ def create_reading_tables(db):
             consecutive_failures INTEGER NOT NULL CHECK(consecutive_failures>=0),
             duration_ms INTEGER CHECK(duration_ms IS NULL OR
                 (typeof(duration_ms)='integer' AND duration_ms BETWEEN 0 AND 9007199254740991)),
+            camera_duration_ms INTEGER CHECK(camera_duration_ms IS NULL OR
+                (typeof(camera_duration_ms)='integer' AND camera_duration_ms BETWEEN 0 AND 9007199254740991)),
+            preparation_duration_ms INTEGER CHECK(preparation_duration_ms IS NULL OR
+                (typeof(preparation_duration_ms)='integer' AND preparation_duration_ms BETWEEN 0 AND 9007199254740991)),
+            recognition_duration_ms INTEGER CHECK(recognition_duration_ms IS NULL OR
+                (typeof(recognition_duration_ms)='integer' AND recognition_duration_ms BETWEEN 0 AND 9007199254740991)),
             model_score_ppm INTEGER CHECK(model_score_ppm IS NULL OR
                 (typeof(model_score_ppm)='integer' AND model_score_ppm BETWEEN 900000 AND 1000000
                  AND status='accepted' AND quality_ppm IS NULL)))""",
@@ -356,6 +367,17 @@ def migrate_attempt_metadata(db):
                    CHECK(model_score_ppm IS NULL OR
                          (typeof(model_score_ppm)='integer' AND model_score_ppm BETWEEN 900000 AND 1000000
                           AND status='accepted' AND quality_ppm IS NULL))""")
+
+
+def migrate_attempt_stage_timings(db):
+    """v14 -> v15: optional measured stage time, never backfill history."""
+    columns={row[1] for row in db.execute("PRAGMA table_info(reading_attempts)")}
+    for name in _STAGE_COLUMNS.values():
+        if name not in columns:
+            # The column names come only from the fixed internal vocabulary.
+            db.execute(f"""ALTER TABLE reading_attempts ADD COLUMN {name} INTEGER
+                       CHECK({name} IS NULL OR
+                             (typeof({name})='integer' AND {name} BETWEEN 0 AND 9007199254740991))""")
 
 
 def _optical_hint_value(hint, fence, original, overlay):
@@ -835,6 +857,7 @@ class ReadingStore:
             migrate_optical_hints(db)
             migrate_operational_provenance(db)
             migrate_attempt_metadata(db)
+            migrate_attempt_stage_timings(db)
             create_context_evidence_table(db)
             create_last_center_evidence_table(db)
             create_roller_evidence_table(db)
@@ -912,7 +935,8 @@ class ReadingStore:
                lease_check:Callable[[],bool],diagnostic:DiagnosticPair|None=None,
                provenance:OperationalIdentity|None=None,accepted_digests:tuple[str,...]=(),
                duration_ms:int|None=None,physics_context:PhysicsContext|None=None,clock_session=None,clock_monotonic_ms=None,
-               last_center_context:LastCenterContext|None=None,roller_context:RollerContext|None=None)->bool:
+               last_center_context:LastCenterContext|None=None,roller_context:RollerContext|None=None,
+               stage_timings_ms:dict|None=None)->bool:
         """Atomically consume an outcome. False means stale/already committed.
 
         Accepted history, durable last event, accepted baseline and watermark
@@ -923,6 +947,7 @@ class ReadingStore:
             raise ValueError("Invalid attempt completion")
         # Optional display metadata must never change a consensus outcome.
         if not _integer(duration_ms,0,MAX_ATTEMPT_DURATION_MS):duration_ms=None
+        measured=normalize_stages(stage_timings_ms,duration_ms)
         pair=None;hint_ml=None
         if diagnostic is not None:
             if not isinstance(diagnostic,DiagnosticPair):
@@ -1001,10 +1026,11 @@ class ReadingStore:
             model_score=(min(c.minimum_raw_score_ppm for c in decision.candidates)
                          if event is not None and provenance==V2_OPERATIONAL_POLICY else None)
             db.execute("""INSERT INTO reading_attempts(observation_id,meter_id,completed_at_ms,status,reason,
-                           candidate_raw_ml,quality_ppm,consecutive_failures,duration_ms,model_score_ppm)
-                           VALUES(?,?,?,?,?,?,?,?,?,?)""",
+                           candidate_raw_ml,quality_ppm,consecutive_failures,duration_ms,model_score_ppm,
+                           camera_duration_ms,preparation_duration_ms,recognition_duration_ms)
+                           VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                        (fence.observation_id,context.meter_id,completed_at_ms,status,reason,candidate_raw,quality,
-                        failures,duration_ms,model_score))
+                        failures,duration_ms,model_score,*(measured.get(stage) for stage in STAGES)))
             if event:
                 fields=(event.observation_id,event.meter_id,event.raw_ml,event.total_ml,event.observed_at_ms,
                         event.calibration_revision,event.acquisition_revision,event.capture_sequence,event.provenance,encoded_digests)
@@ -1241,6 +1267,9 @@ class ReadingStore:
                 "optical_hint_m3":format_m3(row["optical_hint_ml"]),
                 "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"]),
                 "has_digit_evidence":bool(row["has_diagnostic"] and row["has_digit_evidence"])}
+        measured=normalize_stages({stage:row[name] for stage,name in _STAGE_COLUMNS.items() if row[name] is not None},row["duration_ms"])
+        if measured:
+            result["stage_timings_ms"]={**measured,"unmeasured":row["duration_ms"]-sum(measured.values())}
         if row["context_score_ppm"] is not None:
             result["context_assisted"]=True
             result["context_raw_score_ppm"]=row["context_score_ppm"]

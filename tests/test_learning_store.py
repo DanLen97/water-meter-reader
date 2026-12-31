@@ -228,7 +228,7 @@ class LearningStoreTests(unittest.TestCase):
         self.assertEqual(self.fixture.readings.overview(METER),old)
         self.assertFalse(self.learning.snapshot(METER)["enabled"])
         self.assertEqual(self.learning.snapshot(METER)["examples"],[])
-        with self.store.connect() as db:self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],14)
+        with self.store.connect() as db:self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],15)
 
     def test_bulk_cleanup_exact_confirmed_snapshot_and_setting_cas(self):
         token=self.learning.configure(METER,0,True)["revision"]

@@ -37,7 +37,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.readings=ReadingStore(self.store);self.readings.initialize()
         self.clock=VirtualUtcClock();self.calls=0
         self.reject=False;self.fail=False;self.duplicate=False;self.allowed_sources={SOURCE}
-    def runtime(self):
+    def runtime(self,limits=None):
         async def capture(source):
             self.assertIn(source["id"],self.allowed_sources);self.calls+=1
             if self.fail: raise RuntimeError("synthetic transport failure; never expose text")
@@ -53,7 +53,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             return FrameEvidence((RegionEvidence("digit-one",2_000_000,confidence,"resolved"),
               RegionEvidence("dial-tenth",400_000,confidence,"unknown" if self.reject else "resolved")),990_000,True)
         return AcquisitionRuntime(self.store,self.readings,capture=capture,recognize=recognize,
-            clock=self.clock,sample=self.clock.sample,grid_wall_ns=None)
+            clock=self.clock,sample=self.clock.sample,grid_wall_ns=None,limits=limits)
     def enable(self,meter_id=METER):
         config=self.store.get_configuration(meter_id)
         op={**OPERATION,"max_rate_m3_per_hour":"360","enabled":True}
@@ -91,6 +91,67 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(failed.duration_ms,250)
         self.assertIsNone(failed.model_score_ppm)
         self.assertEqual(self.readings.history_snapshot(METER)["attempts"][0]["duration_ms"],250)
+        await runtime.scheduler.close()
+
+
+    async def test_stage_timings_aggregate_frames_and_never_changing_duration_on_retry(self):
+        self.enable();runtime=self.runtime();original=runtime.capture_adapter
+        async def slower(source):
+            self.clock.advance(.25)
+            return await original(source)
+        runtime.capture_adapter=slower
+        await self.once(runtime)
+        attempt=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(attempt["duration_ms"],2790)
+        self.assertEqual(attempt["stage_timings_ms"],{"camera":750,"preparation":0,"unmeasured":2040})
+        first=attempt["observation_id"]
+        self.clock.advance(300);self.fail=True
+        await self.once(runtime)
+        failed=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(failed["status"],"failed")
+        self.assertEqual(failed["duration_ms"],250)
+        self.assertEqual(failed["stage_timings_ms"],{"camera":250,"preparation":0,"unmeasured":0})
+        self.assertNotEqual(first,failed["observation_id"])
+        self.clock.advance(5)
+        await self.once(runtime)
+        retry=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(retry["stage_timings_ms"],failed["stage_timings_ms"])
+        self.assertNotEqual(retry["observation_id"],failed["observation_id"])
+        await runtime.scheduler.close()
+
+
+    async def test_capture_timeout_retains_partial_stage_and_never_uses_previous_retry(self):
+        from reader.scheduler import SchedulerLimits
+        self.enable();runtime=self.runtime(limits=SchedulerLimits(capture_timeout_seconds=1))
+        elapsed=[.125,.25]
+        async def timed_out(source):
+            self.clock.advance(elapsed.pop(0))
+            await asyncio.Event().wait()
+        runtime.capture_adapter=timed_out
+        await self.once(runtime)
+        first=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(first["reason"],"capture_timeout")
+        self.assertEqual(first["stage_timings_ms"],{"camera":125,"preparation":0,"unmeasured":0})
+        self.clock.advance(5)
+        await self.once(runtime)
+        second=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(second["reason"],"capture_timeout")
+        self.assertEqual(second["stage_timings_ms"],{"camera":250,"preparation":0,"unmeasured":0})
+        self.assertIsNone(self.readings.last_accepted(METER))
+        await runtime.scheduler.close()
+
+    async def test_failed_profiling_clock_is_not_a_measurement_failure(self):
+        from unittest.mock import patch
+        from reader.attempt_timing import AttemptStageTimer
+        def unavailable():
+            raise ValueError("synthetic sampling failure")
+        self.enable();runtime=self.runtime()
+        with patch("reader.scheduler_runtime.AttemptStageTimer",side_effect=lambda _:AttemptStageTimer(unavailable)):
+            await self.once(runtime)
+        event=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(event["status"],"accepted")
+        self.assertNotIn("stage_timings_ms",event)
+        self.assertEqual(self.readings.last_accepted(METER).total_ml,2_400_000)
         await runtime.scheduler.close()
 
     async def test_early_timer_wake_does_not_shorten_physical_burst_spacing(self):

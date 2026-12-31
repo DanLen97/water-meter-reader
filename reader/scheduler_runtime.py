@@ -20,6 +20,7 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageOps
 
+from .attempt_timing import AttemptStageTimer, attempt_profile, profile_stage
 from .camera import CameraError, CameraPolicy, fetch_jpeg
 from .consensus import Attempt, Decision, Frame, Policy, Provisional, Reason, RegionEvidence, Status, evaluate_burst
 from .dial_calibration import recognize_calibrated_dials
@@ -89,6 +90,7 @@ class _Prepared:
     config_json: str
     policy: Policy
     started: ClockSample
+    timings: AttemptStageTimer
     clock_provider: object = None
     clock_epoch: int = 0
     clock_lease: Callable[[],bool] | None = None
@@ -210,9 +212,11 @@ class LocalVision:
 
     def __call__(self, reference, observation, config, *, deadline=None):
         deadline=time.monotonic()+15 if deadline is None else deadline
-        alignment,aligned=align_observation(reference,observation,config)
-        digits=recognize_calibrated_digits(aligned,config,_DeadlineEngine(self.engine,deadline),RollerPolicy())
-        dials=recognize_calibrated_dials(aligned,config)
+        with profile_stage("preparation"):
+            alignment,aligned=align_observation(reference,observation,config)
+        with profile_stage("recognition"):
+            digits=recognize_calibrated_digits(aligned,config,_DeadlineEngine(self.engine,deadline),RollerPolicy())
+            dials=recognize_calibrated_dials(aligned,config)
         items=digits.regions+dials.regions
         observed={i.region_id:i.contribution_ml for i in items}
         evidence=FrameEvidence(tuple(RegionEvidence(i.region_id,i.contribution_ml,None,"unknown") for i in items),None,False)
@@ -247,10 +251,11 @@ class WindowDiagnosticVision:
     def _observe(self,reference,observation,config,*,fence,deadline,make_overlay,sequence,operational):
         if time.monotonic()>=deadline:
             raise AttemptFailure("evaluation_timeout")
-        PhaseVision._check_fence(reference,config,fence)
-        if verify_jpeg(observation.data)!=observation:
-            raise AttemptFailure("image_invalid")
-        alignment,aligned,_=align_window_observation(reference,observation,config)
+        with profile_stage("preparation"):
+            PhaseVision._check_fence(reference,config,fence)
+            if verify_jpeg(observation.data)!=observation:
+                raise AttemptFailure("image_invalid")
+            alignment,aligned,_=align_window_observation(reference,observation,config)
         if time.monotonic()>=deadline:
             raise AttemptFailure("evaluation_timeout")
         expected={region["id"]:region["exponent"] for region in config["digits"]}
@@ -258,7 +263,8 @@ class WindowDiagnosticVision:
         reason=alignment.reason;complete=False;observed=()
         if alignment.accepted is not True:aligned=None
         if aligned is not None:
-            observed=self.model.recognize_reference(aligned,config,deadline)
+            with profile_stage("recognition"):
+                observed=self.model.recognize_reference(aligned,config,deadline)
             if time.monotonic()>=deadline:
                 raise AttemptFailure("evaluation_timeout")
             seen=set();valid=isinstance(observed,tuple)
@@ -500,7 +506,8 @@ class AcquisitionRuntime:
                     or fence.source_revision!=config["source_revision"]):
                 raise AttemptFailure("snapshot_stale",retryable=False)
             return _Prepared(fence,json.dumps(config,sort_keys=True,separators=(",",":")),_policy(config,fence),started,
-                             sample_provider,sample_epoch,clock_lease,self.learning.opt_in(context.plan.meter_id))
+                             AttemptStageTimer(self.clock.now),sample_provider,sample_epoch,clock_lease,
+                             self.learning.opt_in(context.plan.meter_id))
         value=await _blocking(reserve)
         return PreparedAttempt(context.plan.generation,value)
 
@@ -522,12 +529,15 @@ class AcquisitionRuntime:
         try:
             async with self.image_slots if self.image_slots is not None else nullcontext():
                 # Revalidate after waiting for a shared transport slot.
-                source=await _blocking(self._check,prepared)
-                received=await self.capture_adapter(source)
+                with prepared.timings.measure("preparation"):
+                    source=await _blocking(self._check,prepared)
+                with prepared.timings.measure("camera"):
+                    received=await self.capture_adapter(source)
                 sample=self.sample()
-                if not isinstance(received,VerifiedJpeg):raise AttemptFailure("image_invalid")
-                verified=await _blocking(verify_jpeg,received.data)
-                if verified!=received:raise AttemptFailure("image_invalid")
+                with prepared.timings.measure("preparation"):
+                    if not isinstance(received,VerifiedJpeg):raise AttemptFailure("image_invalid")
+                    verified=await _blocking(verify_jpeg,received.data)
+                    if verified!=received:raise AttemptFailure("image_invalid")
         except (CameraError,ImageError) as error:
             code=error.code if isinstance(error.code,str) and error.code.isascii() and error.code.replace('_','').isalnum() and len(error.code)<=64 else "capture_error"
             raise AttemptFailure(code) from None
@@ -552,11 +562,13 @@ class AcquisitionRuntime:
                                        and item.sequence==fence.first_sequence+i
                                        for i,item in enumerate(observations)))
         def process():
-            self._check(prepared,read_source=False)
-            deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
-            snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
-            if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
-            reference=snapshot[0];converted=[];diagnostic=None;digit_evidence=[];aligned_bytes=0;context_digits=[];last_center_evidence=[];roller_evidence=[]
+            with prepared.timings.measure("preparation"):
+                self._check(prepared,read_source=False)
+                deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
+                snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
+                if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
+                reference=snapshot[0]
+            converted=[];diagnostic=None;digit_evidence=[];aligned_bytes=0;context_digits=[];last_center_evidence=[];roller_evidence=[]
             for index,observation in enumerate(observations):
                 if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
                 if phase_mode:
@@ -598,9 +610,12 @@ class AcquisitionRuntime:
             if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
             pending=tuple(digit_evidence) if all(type(item) is PendingDigitEvidence for item in digit_evidence) else ()
             return tuple(converted),diagnostic,pending,tuple(context_digits),tuple(last_center_evidence),tuple(roller_evidence)
+        def profiled_process():
+            with attempt_profile(prepared.timings):
+                return process()
         async with self.vision_slots if self.vision_slots is not None else nullcontext():
             async with self.image_slots if self.image_slots is not None else nullcontext():
-                converted,diagnostic,digit_pending,context_digits,last_center_evidence,roller_evidence=await _blocking(process)
+                converted,diagnostic,digit_pending,context_digits,last_center_evidence,roller_evidence=await _blocking(profiled_process)
         completed=self.sample()
         commit_lease=None;provenance=None;physics_context=None;last_center_context=None;roller_context=None
         digests=tuple(o.image.digest for o in observations)
@@ -847,9 +862,12 @@ class AcquisitionRuntime:
         # derived from UTC samples or an estimate based on frame count.
         elapsed_ms=(outcome.finished_at-outcome.context.started_at)*1000
         duration_ms=round(elapsed_ms) if math.isfinite(elapsed_ms) and 0<=elapsed_ms<=MAX_ATTEMPT_DURATION_MS else None
+        # Stage spans end before outcome.finished_at. The original duration
+        # does not include SQLite commit or later diagnostic workers.
+        stage_timings_ms=prepared.timings.measured_ms(duration_ms)
         async with self.image_slots if diagnostic is not None and self.image_slots is not None else nullcontext():
             recorded=await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
-                                   duration_ms=duration_ms,
+                                   duration_ms=duration_ms,stage_timings_ms=stage_timings_ms,
                                    failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic,
                                    **({"provenance":provenance} if provenance is not None else {}),
                                    **({"accepted_digests":accepted_digests} if accepted_digests else {}),

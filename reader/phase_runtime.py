@@ -18,6 +18,7 @@ from typing import Callable
 from PIL import Image, ImageDraw, ImageOps
 
 from .alignment import AlignmentResult, align_reference
+from .attempt_timing import profile_stage
 from .calibration import CalibrationError, NORMALIZED, OrientationFrame
 from .consensus import Decision, Policy, Provisional, Reason, RegionEvidence, Status
 from .dial_calibration import CalibratedDialEvidence, recognize_calibrated_dials
@@ -317,13 +318,14 @@ class PhaseVision:
                 *,sequence:int,observed_at_ms:int,deadline:float|None=None,make_overlay:bool=True)->PhaseObservedFrame:
         deadline=time.monotonic()+15 if deadline is None else deadline
         _deadline(deadline)
-        self._check_fence(reference,config,fence)
-        capture_id=fence.capture_id(sequence)
-        if type(observed_at_ms) is not int or not 0<=observed_at_ms<=MAX_VOLUME_ML:
-            raise PhaseAdapterConflict("Invalid capture timestamp")
-        if verify_jpeg(observation.data)!=observation:
-            raise PhaseAdapterConflict("Observation identity changed")
-        alignment,aligned,plan=align_phase_observation(reference,observation,config)
+        with profile_stage("preparation"):
+            self._check_fence(reference,config,fence)
+            capture_id=fence.capture_id(sequence)
+            if type(observed_at_ms) is not int or not 0<=observed_at_ms<=MAX_VOLUME_ML:
+                raise PhaseAdapterConflict("Invalid capture timestamp")
+            if verify_jpeg(observation.data)!=observation:
+                raise PhaseAdapterConflict("Observation identity changed")
+            alignment,aligned,plan=align_phase_observation(reference,observation,config)
         _deadline(deadline)
         qualification,phase_engine,epoch=self._qualification_snapshot()
         qualified=self._qualified(fence,qualification,phase_engine)
@@ -335,15 +337,17 @@ class PhaseVision:
                 if not item.wheel:
                     continue
                 _deadline(deadline)
-                cell=aligned.crop(item.cell)
-                context=aligned.crop(item.context)
-                evidence=recognize_wheel_phase(cell,context,engine,PhasePolicy(),alignment_valid=True)
+                with profile_stage("recognition"):
+                    cell=aligned.crop(item.cell)
+                    context=aligned.crop(item.context)
+                    evidence=recognize_wheel_phase(cell,context,engine,PhasePolicy(),alignment_valid=True)
                 wheels.append(WheelObservation(item.id,evidence))
         else:
             wheels.extend(WheelObservation(r["id"],WheelPhaseEvidence("unreadable",alignment.reason))
                           for r in config["digits"])
         _deadline(deadline)
-        dials=recognize_calibrated_dials(aligned,config)
+        with profile_stage("recognition"):
+            dials=recognize_calibrated_dials(aligned,config)
         settled=[]
         for dial in dials.regions:
             known=dial.status=="candidate" and dial.contribution_ml is not None

@@ -65,6 +65,23 @@ class ReadingStoreTests(unittest.TestCase):
         self.assertIsNone(attempt.model_score_ppm)
         self.assertEqual(self.readings.last_accepted(METER).raw_ml,2_400_000)
 
+
+    def test_stage_timings_partial_exact_and_invalid_optional_data(self):
+        fence=self.prepare();decision,done=self.evaluate(fence,[2_400_000]*3)
+        self.assertTrue(self.commit(fence,decision,done,duration_ms=1000,
+                                    stage_timings_ms={"camera":100,"preparation":200,"recognition":300}))
+        first=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(first["stage_timings_ms"],{"camera":100,"preparation":200,"recognition":300,"unmeasured":400})
+        for invalid in ({"camera":True},{"camera":-1},{"camera":1001},{"camera":900,"recognition":200},
+                        {"unknown":100},{"camera":"100"},{"camera":1.1}):
+            fence=self.prepare();decision,done=self.evaluate(fence,[2_400_000]*3)
+            self.assertTrue(self.commit(fence,decision,done,duration_ms=1000,stage_timings_ms=invalid))
+            self.assertNotIn("stage_timings_ms",self.readings.history_snapshot(METER)["attempts"][0])
+            self.assertEqual(self.readings.last_accepted(METER).raw_ml,2_400_000)
+        fence=self.prepare();decision,done=self.evaluate(fence,[2_400_000]*3)
+        self.assertTrue(self.commit(fence,decision,done,duration_ms=1000,stage_timings_ms={"camera":0}))
+        self.assertEqual(self.readings.history_snapshot(METER)["attempts"][0]["stage_timings_ms"],{"camera":0,"unmeasured":1000})
+
     def test_real_sqlite_commit_is_inside_lease_guard(self):
         import threading
         from contextlib import contextmanager
