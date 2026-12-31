@@ -196,8 +196,8 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
       const complete=frame.frame_reason==='complete',assisted=frame.digits.some(contextPass),partialPolicy=value.policy_id===PARTIAL_POLICY;
       section.append(partialPolicy?node('p',complete?t('Vollständige Aufnahme · alle acht Walzen erkannt','Complete capture · all eight rollers observed'):t('Teilaufnahme zur Bestätigung · letzte Walzenmitte fehlt','Partial corroborating capture · last wheel center absent'),complete?'digit-evidence-complete':'partial-corroboration-marker'):assisted?node('p',t('Aufnahme mit Kontextunterstützung vollständig','Frame completed with contextual support'),'context-assisted-marker'):node('p',(complete?'✓ ':'! ')+translated(framesReasons,frame.frame_reason),complete?'digit-evidence-complete':'digit-evidence-failed'));
       section.append(node('p',t('Ausrichtung: ','Registration: ')+translated(alignmentReasons,frame.alignment_reason),'small'),
-        node('p',t('Erkannte Walzenmitten: ','Detected wheel centers: ')+(frame.center_count===null?'—':frame.center_count)+' / 8 '+t('erforderlich','required'),
-          frame.center_count!==null&&frame.center_count!==8?'digit-evidence-failed small':'muted small'));
+        node('p',t('Erkannte Walzenmitten: ','Detected wheel centers: ')+(frame.center_count===null?'\u2014':frame.center_count)+' / 8 '+(partialPolicy&&!complete?t('\u00b7 Teilbest\u00e4tigung','\u00b7 partial corroboration'):t('erforderlich','required')),
+          partialPolicy&&!complete?'partial-corroboration-marker small':frame.center_count!==null&&frame.center_count!==8?'digit-evidence-failed small':'muted small'));
       const duplicate=value.frames.some(other=>other!==frame&&other.capture_digest===frame.capture_digest);
       if(duplicate)section.append(node('p',t('Identische Bildbytes innerhalb der Serie.','Identical image bytes within the burst.'),'digit-evidence-failed small'));
       const grid=node('div',undefined,'digit-evidence-grid'),crops=[];

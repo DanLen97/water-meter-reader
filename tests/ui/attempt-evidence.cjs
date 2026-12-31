@@ -94,7 +94,7 @@ test('incomplete frame shows actual low score, ambiguous center and below-gate c
     assert(await frame.getByText('Raw score below threshold',{exact:false}).isVisible());
     assert(await frame.getByText('Wheel center ambiguous',{exact:false}).isVisible());
     assert(await frame.getByText('Center score below threshold.',{exact:true}).isVisible());
-    assert(await frame.getByText('Detected wheel centers: 7 / 8 required',{exact:true}).isVisible());
+    const required=frame.getByText('Detected wheel centers: 7 / 8 required',{exact:true});assert(await required.isVisible());assert.match(await required.getAttribute('class'),/digit-evidence-failed/);
     await frame.getByText('Crop unavailable.',{exact:true}).last().waitFor();
     assert.equal(await frame.locator('.digit-evidence-card-failed').count(),3);
     assert.equal(await frame.locator('.digit-evidence-crop img').count(),0);
@@ -197,6 +197,11 @@ test('partial history distinguishes full and partial captures and shows no missi
     await row.locator('.digit-evidence-disclosure summary').click();
     const card=row.locator('.digit-evidence-frame').nth(1-completeIndex).locator('.digit-evidence-card').nth(7);
     await card.waitFor();
+    const partialFrame=row.locator('.digit-evidence-frame').nth(1-completeIndex);
+    const count=partialFrame.getByText(de?'Erkannte Walzenmitten: 7 / 8 \u00b7 Teilbest\u00e4tigung':'Detected wheel centers: 7 / 8 \u00b7 partial corroboration',{exact:true});
+    assert(await count.isVisible());assert.match(await count.getAttribute('class'),/partial-corroboration-marker/);
+    assert.equal(await partialFrame.locator('p.digit-evidence-failed').filter({hasText:'7 / 8'}).count(),0);
+    assert(await row.locator('.digit-evidence-frame').nth(completeIndex).getByText(de?'Erkannte Walzenmitten: 8 / 8 erforderlich':'Detected wheel centers: 8 / 8 required',{exact:true}).isVisible());
     assert.equal(await card.locator('.digit-evidence-value').textContent(),'—');
     assert(await card.getByText(de?'Walzenmitte fehlt · Ziffer nicht beobachtet':'Wheel center absent · digit not observed',{exact:true}).isVisible());
     assert(await card.getByText(de?'Rohscore: —':'Raw score: —',{exact:true}).isVisible());
