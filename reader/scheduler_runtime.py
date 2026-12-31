@@ -276,7 +276,7 @@ class WindowDiagnosticVision:
             # digit in this policy's observed candidate image.
             raw_digits={item.region_id:item.raw_candidate for item in observed}
             complete=True
-            reason="raw digits, pending burst decision"
+            reason="raw visible digits"
         elif operational and aligned is not None:
             reason="V2 evidence incomplete or uncertain"
         if make_overlay:
