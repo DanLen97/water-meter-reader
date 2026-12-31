@@ -21,6 +21,7 @@ panel_icon: mdi:water-pump
 host_network: false
 homeassistant_api: false
 hassio_api: false
+supervisor_api_tcp: false
 auth_api: false
 docker_api: false
 full_access: false
