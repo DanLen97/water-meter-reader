@@ -116,6 +116,11 @@ inspection shows the actual local timestamp and exact cumulative m³ value.
 Line segments link only adjacent observations no more than one hour apart and
 not separated by a long gap relative to the visible median positive spacing
 (the visual gap threshold is clamped between 15 minutes and one hour).
+Green bands and lines connect those same close observations; red hatched bands
+mark only the actual long intervals between retained confirmed readings. No
+historical scheduling or failure cause is inferred, and no band extends beyond
+the observed extent. Natural local-time axis ticks are visual labels, not
+measurements; clock-offset changes distinguish repeated daylight-saving times.
 Connecting lines are a diagnostic visual aid, not interpolated measurements
 or a consumption calculation. Chart readback refreshes with visible History,
 has an independent 12-second readback deadline, is cancellable on navigation,

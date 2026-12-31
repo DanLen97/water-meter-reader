@@ -36,10 +36,41 @@ function gapLimit(points){
   intervals.sort((a,b)=>a-b);
   return Math.min(3600000,Math.max(900000,3*intervals[Math.floor((intervals.length-1)/2)]));
 }
+const MINUTE=60000,DAY=86400000;
+// Natural local wall-clock ticks, independent of the actual observations.
+// Walk actual elapsed minutes (seconds for tiny ranges) below a day so a
+// skipped/repeated DST hour is never invented. Calendar steps above a day
+// stay on local midnight even when a day lasts 23 or 25 hours.
+function localTimeTicks(from,to,left,right){
+  if(from===to)return [{time:from,x:decimal((left+right)/2)}];
+  const first=new Date(from),last=new Date(to),span=to-from;
+  const crossesDay=first.toDateString()!==last.toDateString(),offsetChange=first.getTimezoneOffset()!==last.getTimezoneOffset();
+  const spacing=offsetChange?100:crossesDay?90:72;
+  const target=span/Math.max(1,Math.min(11,Math.floor((right-left)/spacing)));
+  const intervals=[1000,5000,10000,15000,30000,MINUTE,2*MINUTE,5*MINUTE,10*MINUTE,15*MINUTE,30*MINUTE,60*MINUTE,2*60*MINUTE,3*60*MINUTE,6*60*MINUTE,12*60*MINUTE];
+  const step=intervals.find(v=>v>=target),times=[];
+  if(step){
+    const unit=step<MINUTE?1000:MINUTE;
+    for(let time=Math.ceil(from/unit)*unit;time<=to;time+=unit){
+      const date=new Date(time),local=time-date.getTimezoneOffset()*MINUTE;
+      if(local%step===0)times.push(time);
+    }
+  }else{
+    const days=target/DAY,magnitude=10**Math.max(0,Math.floor(Math.log10(days))),stride=[1,2,5,10].map(v=>v*magnitude).find(v=>v>=days);
+    const date=new Date(from);date.setHours(0,0,0,0);
+    const calendarDay=Date.UTC(date.getFullYear(),date.getMonth(),date.getDate())/DAY;
+    date.setDate(date.getDate()+((stride-calendarDay%stride)%stride));
+    if(date.getTime()<from)date.setDate(date.getDate()+stride);
+    for(;date.getTime()<=to;date.setDate(date.getDate()+stride))times.push(date.getTime());
+  }
+  // Extremely short/narrow ranges may have no round tick; use a real endpoint.
+  if(!times.length)times.push(from);
+  return times.map(time=>({time,x:decimal(left+(time-from)/span*(right-left))}));
+}
 export function chartGeometry(points,width=360,language='en'){
   width=Math.max(240,Math.round(width)||360);
   const top=20,bottom=HEIGHT-37,right=width-9;
-  if(!points.length)return {width,height:HEIGHT,left:36,right,top,bottom,points:[],ticks:[],line:'',dots:'',minMl:null};
+  if(!points.length)return {width,height:HEIGHT,left:36,right,top,bottom,points:[],ticks:[],timeTicks:[],measuredBands:[],gapBands:[],line:'',dots:'',minMl:null};
   let low=points[0].ml,high=low;
   for(const point of points){if(point.ml<low)low=point.ml;if(point.ml>high)high=point.ml;}
   // Pad only the observed interval, never force a nonzero meter to a zero
@@ -51,16 +82,16 @@ export function chartGeometry(points,width=360,language='en'){
   const from=points[0].observed_at_ms,to=points.at(-1).observed_at_ms,span=to-from;
   const y=value=>maxMl===minMl?(top+bottom)/2:bottom-Number((value-minMl)*1000000n/(maxMl-minMl))/1000000*(bottom-top);
   const projected=points.map(point=>({point,x:decimal(span===0?(left+right)/2:left+(point.observed_at_ms-from)/span*(right-left)),y:decimal(y(point.ml))}));
-  const gap=gapLimit(points),segments=[];let segment=[];
+  const gap=gapLimit(points),segments=[],gapBands=[];let segment=[];
   for(let i=0;i<projected.length;i++){
     const p=projected[i],dt=i?p.point.observed_at_ms-projected[i-1].point.observed_at_ms:0;
-    if(i&&!(dt>0&&dt<=gap)){if(segment.length>1)segments.push(segment);segment=[];}
+    if(i&&!(dt>0&&dt<=gap)){if(segment.length>1)segments.push(segment);if(dt>gap)gapBands.push({from:projected[i-1].x,to:p.x});segment=[];}
     segment.push(p);
   }
   if(segment.length>1)segments.push(segment);
   const line=segments.map(segment=>segment.map((p,i)=>(i?'L':'M')+p.x+' '+p.y).join(' ')).join(' ');
   const dots=projected.map(p=>`M${p.x} ${p.y}h.01`).join(' ');
-  return {width,height:HEIGHT,left,right,top,bottom,minMl,maxMl,points:projected,ticks:tickValues.map((v,i)=>({ml:v,label:labels[i],y:decimal(y(v))})),line,dots};
+  return {width,height:HEIGHT,left,right,top,bottom,minMl,maxMl,points:projected,ticks:tickValues.map((v,i)=>({ml:v,label:labels[i],y:decimal(y(v))})),timeTicks:localTimeTicks(from,to,left,right),measuredBands:segments.map(segment=>({from:segment[0].x,to:segment.at(-1).x})),gapBands,line,dots};
 }
 export function nearestPoint(geometry,x,y){
   const points=geometry.points;if(!points.length)return -1;
@@ -88,13 +119,18 @@ export function readingChart({meterId,language='en',request,isCurrent=()=>true})
   for(const [id,label] of [['6h','6 h'],['24h','24 h'],['7d',t('7 Tage','7 d')],['all',t('Alle','All')]]){
     const button=dom('button',null,label);button.type='button';button.setAttribute('aria-pressed',String(id===range));button.addEventListener('click',()=>{if(disposed||id===range)return;range=id;selectedKey=null;render();});options.set(id,button);controls.append(button);
   }
-  header.append(controls);element.append(header,plot,coverage,detail,status);
-  const fullTime=new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'medium'}),shortDate=new Intl.DateTimeFormat(locale,{month:'short',day:'numeric'}),shortTime=new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit'});
+  const legend=dom('div','reading-chart-legend');legend.setAttribute('role','group');legend.setAttribute('aria-label',t('Legende','Legend'));
+  for(const [kind,label] of [['measured',t('Bestätigte Messungen','Confirmed readings')],['gap',t('Lücke ohne bestätigte Messung','Gap without confirmed readings')]]){
+    const item=dom('span','reading-chart-legend-item'),swatch=dom('span','reading-chart-swatch '+kind);swatch.setAttribute('aria-hidden','true');item.append(swatch,dom('span',null,label));legend.append(item);
+  }
+  header.append(controls);element.append(header,plot,legend,coverage,detail,status);
+  const fullTime=new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'medium'}),shortDate=new Intl.DateTimeFormat(locale,{month:'short',day:'numeric'}),yearDate=new Intl.DateTimeFormat(locale,{year:'numeric',month:'short',day:'numeric'}),shortTime=new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit'}),secondTime=new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit',second:'2-digit'}),offsetTime=new Intl.DateTimeFormat(locale,{timeZoneName:'shortOffset'});
+  const offsetText=time=>offsetTime.formatToParts(time).find(p=>p.type==='timeZoneName')?.value??'';
   let width=360,all=[],visible=[],geometry=chartGeometry([],width,language),selected=-1,selectedKey=null,marker=null;
   let loaded=false,failed=false,pending=false,queued=false,disposed=false,controller=null;
   const current=()=>!disposed&&element.isConnected&&isCurrent();
   const updateText=(el,value)=>{if(el.textContent!==value)el.textContent=value;};
-  const pointText=p=>`${fullTime.format(p.observed_at_ms)} · ${formatMl(p.ml,language)} m³`;
+  const pointText=p=>`${fullTime.format(p.observed_at_ms)} ${offsetText(p.observed_at_ms)} · ${formatMl(p.ml,language)} m³`;
   function select(index,pin=false){
     selected=index;
     if(index<0||index>=geometry.points.length){selectedKey=null;updateText(detail,'');return;}
@@ -114,19 +150,38 @@ export function readingChart({meterId,language='en',request,isCurrent=()=>true})
       updateText(coverage,all.length?t('Gespeichert: ','Retained: ')+fullTime.format(all[0].observed_at_ms)+' – '+fullTime.format(all.at(-1).observed_at_ms):'');select(-1);return;
     }
     plot.append(svgNode('text',{x:4,y:10,class:'reading-chart-axis'},'m³'));
+    // The bands and line are built from the same exact adjacent observations.
+    // No band extends before/after recorded endpoints; zero-width ties are not gaps.
+    const bandPath=bands=>bands.filter(b=>b.to>b.from).map(b=>`M${b.from} ${top}H${b.to}V${bottom}H${b.from}Z`).join(' ');
+    const measured=bandPath(geometry.measuredBands),gaps=bandPath(geometry.gapBands);
+    if(measured)plot.append(svgNode('path',{d:measured,class:'reading-chart-measured-band','aria-hidden':'true'}));
+    if(gaps){
+      const patternId='reading-chart-gap-'+meterId,defs=svgNode('defs'),pattern=svgNode('pattern',{id:patternId,width:6,height:6,patternUnits:'userSpaceOnUse',patternTransform:'rotate(45)'});
+      pattern.append(svgNode('rect',{width:6,height:6,class:'reading-chart-gap-fill'}),svgNode('line',{x1:0,x2:0,y1:0,y2:6,class:'reading-chart-gap-hatch'}));defs.append(pattern);plot.append(defs,svgNode('path',{d:gaps,class:'reading-chart-gap-band',fill:`url(#${patternId})`,'aria-hidden':'true'}));
+    }
     for(const tick of geometry.ticks){plot.append(svgNode('line',{x1:left,x2:right,y1:tick.y,y2:tick.y,class:'reading-chart-grid'}),svgNode('text',{x:left-5,y:tick.y+3,'text-anchor':'end',class:'reading-chart-axis'},tick.label));}
     plot.append(svgNode('line',{x1:left,x2:right,y1:bottom,y2:bottom,class:'reading-chart-axis-line'}));
     if(geometry.line)plot.append(svgNode('path',{d:geometry.line,class:'reading-chart-line'}));
     plot.append(svgNode('path',{d:geometry.dots,class:'reading-chart-dots'}));
     const first=visible[0],last=visible.at(-1),firstDate=new Date(first.observed_at_ms),lastDate=new Date(last.observed_at_ms),oneDay=firstDate.toDateString()===lastDate.toDateString();
-    const xLabel=(point,x,align)=>{
-      const el=svgNode('text',{x,y:bottom+13,'text-anchor':align,class:'reading-chart-axis'},oneDay?shortTime.format(point.observed_at_ms):shortDate.format(point.observed_at_ms));
-      if(!oneDay)el.append(svgNode('tspan',{x,dy:12},shortTime.format(point.observed_at_ms)));plot.append(el);
-    };
-    if(first.observed_at_ms===last.observed_at_ms)xLabel(first,(left+right)/2,'middle');else{xLabel(first,left,'start');xLabel(last,right,'end');}
+    const includeOffset=firstDate.getTimezoneOffset()!==lastDate.getTimezoneOffset(),includeSeconds=last.observed_at_ms-first.observed_at_ms<MINUTE||geometry.timeTicks.some(tick=>tick.time%MINUTE!==0);
+    const dateFormat=firstDate.getFullYear()===lastDate.getFullYear()?shortDate:yearDate;
+    let labelRight=-Infinity;
+    for(const tick of geometry.timeTicks){
+      const time=(includeSeconds?secondTime:shortTime).format(tick.time)+(includeOffset?' '+offsetText(tick.time):'');
+      const label=svgNode('text',{x:tick.x,y:bottom+13,'text-anchor':'middle',class:'reading-chart-axis reading-chart-time-tick','data-time-ms':tick.time},oneDay?time:dateFormat.format(tick.time));
+      if(!oneDay)label.append(svgNode('tspan',{x:tick.x,dy:12},time));
+      plot.append(svgNode('line',{x1:tick.x,x2:tick.x,y1:bottom,y2:bottom+4,class:'reading-chart-axis-line'}),label);
+      // Actual font metrics avoid edge clipping/overlap under local fonts,
+      // translated dates and enlarged text. Keep the regular tick marks.
+      const box=label.getBBox(),padding=2,shift=Math.max(padding-box.x,Math.min(0,geometry.width-padding-box.x-box.width));
+      if(box.x+shift<labelRight+5){label.remove();continue;}
+      if(shift){label.setAttribute('x',String(tick.x+shift));label.querySelector('tspan')?.setAttribute('x',String(tick.x+shift));}
+      labelRight=box.x+shift+box.width;
+    }
     marker=svgNode('circle',{r:4,class:'reading-chart-selected'});plot.append(marker);
     const count=visible.length===1?t('1 bestätigte Messung','1 confirmed reading'):visible.length+' '+t('bestätigte Messungen','confirmed readings');
-    plot.setAttribute('aria-description',t('Linien verbinden nahe Messungen; längere Lücken bleiben offen.','Lines connect nearby readings; longer gaps remain open.'));
+    plot.setAttribute('aria-description',t('Grün verbindet nahe bestätigte Messungen. Rot markiert längere Lücken ohne bestätigte Messung, nicht zwingend einen Fehler.','Green connects nearby confirmed readings. Red marks longer gaps without confirmed readings, not necessarily a failure.'));
     const extent=fullTime.format(first.observed_at_ms)+(first.observed_at_ms===last.observed_at_ms?'':' – '+fullTime.format(last.observed_at_ms));
     updateText(coverage,count+(all.length!==visible.length?t(' von ',' of ')+all.length+t(' gespeichert',' retained'):'')+' · '+extent);
     const restored=selectedKey===null?-1:visible.findIndex(p=>key(p)===selectedKey);if(restored<0)selectedKey=null;select(restored>=0?restored:visible.length-1);

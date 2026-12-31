@@ -406,10 +406,20 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 .reading-chart-axis-line{stroke:var(--line);stroke-width:1;vector-effect:non-scaling-stroke}
 .reading-chart-axis{font-size:10px;fill:var(--muted);font-variant-numeric:tabular-nums}
 .reading-chart-empty{font-size:12px;fill:var(--muted)}
-.reading-chart-line{stroke:var(--accent);stroke-width:1.6;fill:none;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
-.reading-chart-dots{stroke:var(--accent);stroke-width:3;fill:none;stroke-linecap:round;vector-effect:non-scaling-stroke}
-.reading-chart-selected{fill:var(--panel);stroke:var(--accent);stroke-width:2;vector-effect:non-scaling-stroke;pointer-events:none}
+.reading-chart-line{stroke:var(--good);stroke-width:1.6;fill:none;stroke-linejoin:round;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.reading-chart-dots{stroke:var(--good);stroke-width:3;fill:none;stroke-linecap:round;vector-effect:non-scaling-stroke}
+.reading-chart-selected{fill:var(--panel);stroke:var(--good);stroke-width:2;vector-effect:non-scaling-stroke;pointer-events:none}
 .reading-chart-coverage{min-height:2.4em;font-size:11px;overflow-wrap:anywhere;margin:0}
 .reading-chart-detail{min-height:1.5em;margin:2px 0;font-weight:600;overflow-wrap:anywhere;font-variant-numeric:tabular-nums}
 .reading-chart-status{margin:2px 0 0;overflow-wrap:anywhere}.reading-chart-status:empty{display:none}
 @media(max-width:620px){.reading-chart-header{gap:4px 8px}.reading-chart-ranges button{padding:4px 7px}.reading-chart-coverage{min-height:3em}}
+
+/* Semantics of actual accepted history, not historical scheduler state. */
+.reading-chart-measured-band{fill:var(--good);fill-opacity:.09;pointer-events:none}
+.reading-chart-gap-band{pointer-events:none}.reading-chart-gap-fill{fill:var(--bad);fill-opacity:.08}
+.reading-chart-gap-hatch{stroke:var(--bad);stroke-width:1;stroke-opacity:.22}
+.reading-chart-legend{display:flex;flex-wrap:wrap;gap:3px 14px;align-items:center;font-size:11px;color:var(--muted);margin:0 0 3px}
+.reading-chart-legend-item{display:inline-flex;align-items:center;gap:5px}
+.reading-chart-swatch{display:inline-block;width:16px;height:9px;flex:none;border:1px solid currentColor;border-radius:1px}
+.reading-chart-swatch.measured{color:var(--good);background:color-mix(in srgb,var(--good) 12%,transparent)}
+.reading-chart-swatch.gap{color:var(--bad);background:repeating-linear-gradient(45deg,transparent 0 3px,color-mix(in srgb,var(--bad) 32%,transparent) 3px 4px)}
