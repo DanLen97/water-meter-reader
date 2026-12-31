@@ -129,9 +129,11 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((decision.status,decision.reason),(Status.REJECTED,Reason.BURST_DISAGREEMENT))
         self.assertEqual(record['provenance'],V2_OPERATIONAL_POLICY);self.assertIsNone(decision.accepted)
 
-    async def test_reliable_transition_abstains_instead_of_guessing_raw_value(self):
-        _,decision,_,record=await self.execute(transition=True)
-        self.assertEqual(decision.status,Status.REJECTED);self.assertIsNone(decision.accepted)
+    async def test_unqualified_phase_transition_does_not_override_consistent_raw_burst(self):
+        _,decision,allowed,record=await self.execute(transition=True)
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(decision.accepted.raw_ml,1000);self.assertEqual(record['provenance'],V2_OPERATIONAL_POLICY)
+        self.assertTrue(all(c.registration_gate and c.minimum_confidence_ppm is None and c.alignment_ppm is None for c in decision.candidates))
 
     async def test_post_evaluation_clock_discontinuity_revokes_operational_commit(self):
         _,decision,allowed,record=await self.execute(revoke=True)

@@ -1,4 +1,4 @@
-"""Full-window optical evidence adapter; diagnostic only, never acceptance."""
+"""Full-window optical evidence adapter; no acceptance or mechanical inference here."""
 from dataclasses import dataclass
 import math
 import os
@@ -25,7 +25,7 @@ class WindowRegion:
 
 @dataclass(frozen=True)
 class WindowDiagnosticObservation:
-    """Display-only optical evidence; raw digits never reach phase carry."""
+    """Optical observation, not a reading; raw digits never infer mechanical phase."""
     region_id: str
     exponent: int
     evidence: WheelPhaseEvidence
@@ -115,9 +115,9 @@ def _sigmoid(value):
 
 
 def _raw_digit(digit_logits):
-    """Standalone visible digit posterior, including the unknown class.
+    """Standalone raw softmax score, including the unknown class.
 
-    This is not a mechanical phase decision. A tied or unknown top class
+    This is not a calibrated probability or mechanical phase decision. A tied or unknown top class
     is not a unique visible digit and must not be presented as one.
     """
     digit = _softmax(digit_logits)

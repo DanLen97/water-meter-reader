@@ -271,6 +271,11 @@ class WindowDiagnosticVision:
         resolved=(operational_regions(observed,config,fence.layout) if operational and aligned is not None
                   and type(sequence) is int and fence.first_sequence<=sequence<=fence.last_sequence else None)
         if resolved is not None:
+            # Use only the verified complete raw observations for the overlay.
+            # The unqualified diagnostic phase head cannot hide or invent a
+            # digit in this policy's observed candidate image.
+            raw_digits={item.region_id:item.raw_candidate for item in observed}
+            complete=True
             reason="raw digits, pending burst decision"
         elif operational and aligned is not None:
             reason="V2 evidence incomplete or uncertain"

@@ -47,23 +47,23 @@ class OpticalGateTests(unittest.TestCase):
         self.assertEqual(len(resolved),8)
         self.assertEqual([x.contribution_ml for x in resolved],[i*10**(10-i) for i in range(8)])
         self.assertTrue(all(x.status=='resolved' and x.confidence_ppm is None and x.raw_score_ppm==950000 for x in resolved))
-        # Diffuse/unqualified phase argmax is not evidence of an actual transition.
+        # The phase head is unqualified for this model; even its confident
+        # suggestions are not evidence of mechanical transition/disagreement.
         variants=(WheelPhaseEvidence('uncertain','near_transition_boundary',group_mass=.81),
                   WheelPhaseEvidence('uncertain','low_phase_mass',group_mass=.85,experimental_adjacent=(0,1)),
-                  WheelPhaseEvidence('uncertain','window_digit_phase_disagree',group_mass=.81))
+                  WheelPhaseEvidence('uncertain','window_digit_phase_disagree',group_mass=.97),
+                  WheelPhaseEvidence('transition_candidate','observed_adjacent_transition',adjacent=(9,0),group_mass=.97),
+                  WheelPhaseEvidence('settled_candidate','observed_settled',candidate=7,group_mass=.97))
         for phase in variants:
             evidence=observations();self.assertIsNotNone(operational_regions((replace(evidence[0],evidence=phase),*evidence[1:]),self.configuration,self.layout))
 
-    def test_no_guess_low_unknown_tied_center_missing_duplicate_foreign_disagreement_or_transition(self):
+    def test_no_guess_low_unknown_tied_center_missing_duplicate_foreign_raw_evidence(self):
         evidence=observations();first=evidence[0]
         variants=(replace(first,raw_confidence=.899999),replace(first,raw_candidate=None),replace(first,raw_confidence=float('nan')),
                   replace(first,raw_candidate=True),replace(first,center_presence=.749999),replace(first,center_presence=None),
                   replace(first,center_index=evidence[1].center_index),replace(first,center_count=9),
                   replace(first,region_id='foreign'),replace(first,region_id=evidence[1].region_id),replace(first,exponent=-6),
-                  replace(first,evidence=WheelPhaseEvidence('transition_candidate','observed_adjacent_transition',adjacent=(9,0),group_mass=.97)),
-                  replace(first,evidence=WheelPhaseEvidence('settled_candidate','observed_settled',candidate=7,group_mass=.97)),
-                  replace(first,evidence=WheelPhaseEvidence('uncertain','window_digit_phase_disagree',group_mass=.97)),
-                  replace(first,evidence=WheelPhaseEvidence('unreadable','window_center_unmatched')))
+                  replace(first,raw_candidate=None,center_index=None,center_presence=None,evidence=WheelPhaseEvidence('unreadable','window_center_unmatched')))
         for invalid in variants:
             with self.subTest(invalid=invalid):self.assertIsNone(operational_regions((invalid,*evidence[1:]),self.configuration,self.layout))
         self.assertIsNone(operational_regions(evidence[:-1],self.configuration,self.layout))
