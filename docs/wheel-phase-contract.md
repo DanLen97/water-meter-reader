@@ -1,8 +1,9 @@
 # Generic wheel phase optical evidence contract
 
-No AI model is selected, bundled, downloaded or used in the deployed app while
-model comparison is in progress. No model weights, provider-specific runtime,
-model-specific notices or attribution are part of the production image.
+No AI model weights are bundled or downloaded. The separately installed exact
+V2 package has its own restricted full-window operational policy (see
+[model card](model-card.md)); this generic per-wheel phase interface remains
+independent and does not qualify physical readings.
 
 The `WheelPhaseEngine` protocol is a testable optical seam, independent of the
 user interface, region configuration, reading validation, persistence and MQTT.
@@ -17,7 +18,6 @@ Tests use deterministic fake optical evidence only. Default deployment uses
 `UnavailableWheelPhaseEngine`: the explicit phase diagnostic returns an
 unavailable result with null evidence and candidate, not an automatic OCR
 fallback. Stock classical OCR is available independently as an explicit
-saved-reference diagnostic. A future compatible package may be considered
-only after separate model provenance/licensing, held-out target-meter testing,
-resource measurements and review. No automatic production publication is
-qualified by this interface.
+saved-reference diagnostic. Other compatible packages remain diagnostic until their specific operational
+policy is independently reviewed. This generic interface alone never qualifies
+HA publication.

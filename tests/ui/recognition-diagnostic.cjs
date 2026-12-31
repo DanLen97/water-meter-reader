@@ -157,7 +157,7 @@ test('available own local phase model status and exact result identity are visib
   await fixture(async(page,calls,metadataCalls)=>{
     await page.getByText('Local phase model available',{exact:true}).waitFor();
     await page.getByText('Model: '+modelId,{exact:true}).waitFor();
-    await page.getByText('Diagnostic only. Not qualified for accepted readings or Home Assistant publication.',{exact:true}).waitFor();
+    await page.getByText('This saved-reference test is diagnostic only. It accepts no reading and publishes nothing to Home Assistant.',{exact:true}).waitFor();
     assert.deepEqual(metadataCalls,['GET']);assert.deepEqual(calls,[]);
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Result model: '+modelId,{exact:true}).waitFor();

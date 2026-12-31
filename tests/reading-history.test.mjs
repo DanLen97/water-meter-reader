@@ -1,5 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
+import {operationalMetadata,V2_OPERATIONAL_POLICY} from '../web/recognition-diagnostic.mjs';
 import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -85,4 +86,24 @@ test('scheduler readback validates future/nonfuture states without invalidating 
     assert.equal(parsed.last_accepted.total_m3,accepted.total_m3);
     assert.deepEqual(parsed.schedule,unavailable);
   }
+});
+
+test('operational metadata accepts only the exact capability and never fabricates historical provenance',()=>{
+  const policy=V2_OPERATIONAL_POLICY;
+  const meta={phase:{available:true,model_id:'own-window-rollover-v2',diagnostic_only:true},
+    stock:{available:true,diagnostic_only:true},
+    operational:{available:true,model_id:'own-window-rollover-v2',policy_id:policy,clock_policy:'local-clock-continuity-v1',clock_ready:false,scope:'eight_confirmed_rollers'}};
+  assert.deepEqual(operationalMetadata(meta),meta.operational);
+  assert.equal(operationalMetadata({...meta,operational:{...meta.operational,clock_ready:true}}).clock_ready,true);
+  assert.equal(operationalMetadata({...meta,phase:{available:false,model_id:null,diagnostic_only:true},operational:{...meta.operational,available:false}}).available,false);
+  for(const entry of [undefined,null,{}, {...meta.operational,policy_id:'other'},{...meta.operational,scope:'all_meters'},
+      {...meta.operational,clock_ready:'true'},{...meta.operational,available:false},{...meta.operational,model_id:'wrong'}]){
+    assert.equal(operationalMetadata({...meta,operational:entry}),null);
+  }
+  assert.deepEqual(readingSnapshot(snapshot,meter).last_accepted,accepted);
+  const proven={...accepted,operational_policy_id:policy};
+  assert.deepEqual(readingSnapshot({...snapshot,last_accepted:proven},meter).last_accepted,proven);
+  assert.deepEqual(historySnapshot({meter_id:meter,readings:[proven],attempts:[rejected]},meter).readings,[proven]);
+  assert.deepEqual(readingSnapshot({...snapshot,last_accepted:{...accepted,operational_policy_id:'wrong'}},meter).last_accepted,accepted);
+  assert.equal(reasonText('burst_reading_disagreement','en'),'Burst shows different meter readings');
 });

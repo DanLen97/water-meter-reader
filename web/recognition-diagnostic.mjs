@@ -78,6 +78,19 @@ function safeCrop(value){
 }
 // Treat model identity as an opaque, bounded identifier; no provider/model-specific UI logic.
 const validModelId=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(value);
+// Only the documented exact reviewed V2 capability may be presented as
+// operational. This is read-only metadata, never client qualification.
+export const V2_OPERATIONAL_POLICY='own-window-rollover-v2-static-burst-v1';
+export function operationalMetadata(value){
+  if(!object(value)||!object(value.operational)||!object(value.phase)||!object(value.stock)||
+     value.stock.available!==true||value.stock.diagnostic_only!==true)return null;
+  const {available,model_id,policy_id,clock_policy,clock_ready,scope}=value.operational;
+  if(typeof available!=='boolean'||typeof clock_ready!=='boolean'||model_id!=='own-window-rollover-v2'||
+     policy_id!==V2_OPERATIONAL_POLICY||clock_policy!=='local-clock-continuity-v1'||scope!=='eight_confirmed_rollers'||
+     value.phase.diagnostic_only!==true||value.phase.available!==available||
+     value.phase.model_id!==(available?model_id:null))return null;
+  return {available,model_id,policy_id,clock_policy,clock_ready,scope};
+}
 function parseMetadata(value){
   if(!object(value)||!object(value.phase)||!object(value.stock)||typeof value.phase.available!=='boolean'||
      value.phase.diagnostic_only!==true||value.stock.available!==true||value.stock.diagnostic_only!==true||
@@ -157,7 +170,7 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
     [t('Lokales Phasenmodell verfügbar','Local phase model available'),t('Modell','Model')+': '+('W'.repeat(96))]
   ]){const reserve=node('div',undefined,'recognition-model-reserve');reserve.dataset.heading=heading;reserve.dataset.detail=detail;reserve.setAttribute('aria-hidden','true');statusFrame.append(reserve);}
   statusFrame.append(modelStatus);
-  panel.append(field,statusFrame,node('p',t('Nur Diagnose. Nicht für bestätigte Messwerte oder die Veröffentlichung an Home Assistant qualifiziert.','Diagnostic only. Not qualified for accepted readings or Home Assistant publication.'),'muted small'),button,outcome);
+  panel.append(field,statusFrame,node('p',t('Dieser Referenzbildtest ist nur eine Diagnose. Er übernimmt keine Messwerte und veröffentlicht nichts an Home Assistant.','This saved-reference test is diagnostic only. It accepts no reading and publishes nothing to Home Assistant.'),'muted small'),button,outcome);
   function opticalStatus(label,kind){
     const row=node('strong',undefined,'optical-'+kind);
     const icon=node('span',kind==='success'?'✓':kind==='uncertain'?'△':'×','optical-status-icon');

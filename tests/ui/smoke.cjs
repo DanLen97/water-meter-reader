@@ -1024,7 +1024,7 @@ test('configuration operation step explicitly tests saved recognition without ac
     const priorCalls=calls.length;
     await page.getByText('Local phase model available',{exact:true}).waitFor();
     await page.getByText('Model: own-window-rollover-v2',{exact:true}).waitFor();
-    await page.getByText('Diagnostic only. Not qualified for accepted readings or Home Assistant publication.',{exact:true}).waitFor();
+    await page.getByText('This saved-reference test is diagnostic only. It accepts no reading and publishes nothing to Home Assistant.',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Result model: own-window-rollover-v2',{exact:true}).waitFor();
     await page.locator('.recognition-details > summary').click();
@@ -1133,13 +1133,13 @@ test('manual resume confirms continuity independently, rollover is explicitly co
     assert.equal(await confirm.isEnabled(),false);assert.equal(resumeCalls.length,0);
     await page.getByLabel('I confirm manual resume without adding consumption.').check();
     await confirm.click();
-    await page.getByText('Resume confirmed. Enable and save scheduled diagnostics separately if desired.',{exact:true}).waitFor();
+    await page.getByText('Resume confirmed. Enable and save scheduled measurements separately if desired.',{exact:true}).waitFor();
     assert.equal(resumeCalls.length,1);assert.equal(resumeCalls[0].manual_event_id,12);assert.equal(resumeCalls[0].previous_observation_id,accepted.observation_id);
     assert.equal(calls.length,1);
-    assert.equal(await page.getByLabel('Enable scheduled diagnostics').isChecked(),false);
-    await page.getByText('Scheduled acquisition stores diagnostics only; no accepted readings.',{exact:true}).waitFor();
+    assert.equal(await page.getByLabel('Enable scheduled measurements').isChecked(),false);
+    await page.getByText('Readings are accepted only with confirmed geometry, a supported model, sufficient clock continuity and all checks passed. Uncertain attempts remain diagnostic.',{exact:true}).waitFor();
     await page.getByLabel('Rollover capacity (m³, empty = off)',{exact:true}).fill('0.00001');
-    await page.getByLabel('Enable scheduled diagnostics').check();
+    await page.getByLabel('Enable scheduled measurements').check();
     await page.getByRole('button',{name:'Save',exact:true}).click();
     await page.getByText('Changes saved.',{exact:true}).waitFor();
     assert.equal(calls[1].body.operation.enabled,true);assert.equal(calls[1].body.operation.rollover_capacity_m3,'0.00001');
@@ -1168,7 +1168,7 @@ test('global MQTT settings are off by default, validate private broker and requi
     await page.getByRole('button',{name:'Home Assistant Integration'}).click();
     const enable=page.getByLabel('Enable Home Assistant MQTT');
     await enable.waitFor();assert.equal(await enable.isChecked(),false);assert.equal(haCalls.length,0);
-    await page.getByText('No model has been selected and qualified on physical meters for automated readings yet. Enabling saves authorization only; it does not guarantee Home Assistant entities or new output.',{exact:true}).waitFor();
+    await page.getByText('Only the approved V2 measurement policy for eight confirmed rollers without dials can publish readings after all checks pass. Enabling saves authorization only; it does not guarantee Home Assistant entities or new output.',{exact:true}).waitFor();
     await page.getByLabel('MQTT broker URL').fill('mqtt://8.8.8.8');
     await page.getByRole('button',{name:'Save MQTT settings'}).click();
     await page.getByText('Enter a private MQTT broker IP address without credentials or path.',{exact:true}).waitFor();
@@ -1511,7 +1511,7 @@ test('meter menu never overwrites stale configuration or bypasses Home Assistant
     await remote().click();await page.getByRole('button',{name:'Resume',exact:true}).click();await dialog.getByRole('button',{name:'Resume',exact:true}).click();
     await page.locator('.detail-head').getByText('Scheduled active',{exact:true}).waitFor();
     await remote().click();await page.getByRole('button',{name:'Delete',exact:true}).click();
-    await dialog.getByText('Global Home Assistant output must be disabled and its cleanup for this meter finished. Scheduled diagnostics for this meter stop upon deletion.',{exact:true}).waitFor();
+    await dialog.getByText('Global Home Assistant output must be disabled and its cleanup for this meter finished. Scheduled measurement attempts for this meter stop upon deletion.',{exact:true}).waitFor();
     await dialog.getByRole('button',{name:'Delete permanently',exact:true}).click();
     await dialog.getByText('Deletion unavailable:',{exact:false}).waitFor();assert.equal(calls.length,3);assert.equal(haCalls.length,0);assert.deepEqual(calls[2].body,{expected_revision:2,confirm_delete:true});
     await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await page.getByRole('heading',{name:'Remote rename',exact:true}).waitFor();
@@ -1690,7 +1690,7 @@ test('overview has one explicit update action and displays only server-reported 
   await withPage(320,'de-DE',async({page,calls,manualCalls,requests})=>{
     await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
     const panel=page.getByRole('tabpanel');
-    await panel.getByRole('heading',{name:'Nächster geplanter Diagnoseversuch'}).waitFor();
+    await panel.getByRole('heading',{name:'Nächster geplanter Messversuch'}).waitFor();
     await panel.locator('.schedule-state').getByText('Geplant',{exact:true}).waitFor();
     await panel.getByText('Noch 2 Min. 5 Sek. beim letzten Statusabruf.',{exact:true}).waitFor();
     assert.match(await panel.locator('.schedule-time').innerText(),/Server-Uhrzeit \(ungefähr, nicht qualifiziert; lokale Anzeige\)/);

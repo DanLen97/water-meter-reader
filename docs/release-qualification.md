@@ -1,6 +1,6 @@
 # Release qualification (issue #11)
 
-**Current status: not qualified for hardware reading or automatic publication.**
+**Current status: general hardware reliability and release qualification are unverified.** The exact V2 operational policy allows restricted normal local readings and explicitly authorized accepted-value MQTT output; this is not broad hardware qualification.
 The test below is a synthetic-only deployment preflight, not a production
 acceptance or an accuracy claim. Existing recognition experiments use synthetic
 calibration/held-out fixtures and explicitly report rejection; a representative
@@ -87,7 +87,7 @@ workflow run; a Windows or remote Docker endpoint does not count as this
 Linux cgroup measurement.
 ## Gates before release
 
-1. Verify the hosted Docker synthetic acquisition/MQTT lifecycle and camera/upload/calibration/resource checks above against the exact release candidate. Keep synthetic qualification separate from physical evidence; production publication remains blocked.
+1. Verify the hosted Docker synthetic acquisition/MQTT lifecycle and camera/upload/calibration/resource checks above against the exact release candidate. Keep synthetic qualification separate from physical evidence; the restricted V2 policy remains distinct from broad production qualification.
 2. Desktop and mobile real-service UI in DE/EN, light/dark, restart, calibration,
    history and settings; no hidden network/device actions in diagnostics.
 3. Independently labeled local real target-meter samples: use an owner-confirmed
@@ -96,7 +96,7 @@ Linux cgroup measurement.
    dials and count boundaries. Record numerator/denominator for accepted correct,
    rejections, false accepts, maximum false jump and failure categories; no
    threshold/model tuning against the held-out set. If unavailable, keep
-   automatic production publication unverified; do not claim a target accuracy.
+   hardware accuracy and production publication reliability unverified; do not claim a target accuracy.
    Real imagery, crops and labels remain private on the authorized local host,
    are never attached to CI artifacts, committed, or sent to external inference.
 4. Actual representative scheduler cadence CPU/whole-service memory/throughput
