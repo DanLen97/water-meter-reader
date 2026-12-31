@@ -70,6 +70,26 @@ class LearningStoreTests(unittest.TestCase):
             self.assertIsNotNone(db)
 
 
+    def test_previous_raw_is_capture_scoped_and_not_optical_or_label(self):
+        token=self.learning.configure(METER,0,True)["revision"]
+        self.record(raw=2400000,reject=False)
+        captured=self.record(raw=2500000,reject=True)
+        self.assertTrue(self.append(captured,token))
+        self.record(raw=2600000,reject=False)
+        example=self.learning.snapshot(METER)["examples"][0]
+        self.assertIsNone(example["suggested_raw_m3"])
+        self.assertIsNone(example["label_m3"])
+        self.assertEqual(example["previous_raw_m3"],"2.4")
+        self.assertLess(example["previous_reading_at_ms"],example["attempt_completed_at_ms"])
+
+    def test_no_prior_accepted_reading_leaves_fallback_empty(self):
+        token=self.learning.configure(METER,0,True)["revision"]
+        self.assertTrue(self.append(self.record(),token))
+        example=self.learning.snapshot(METER)["examples"][0]
+        self.assertIsNone(example["previous_raw_m3"])
+        self.assertIsNone(example["previous_reading_at_ms"])
+
+
     def test_opt_in_retention_dedup_and_aba(self):
         self.assertIsNone(self.learning.opt_in(METER))
         off=self.record();self.assertFalse(self.append(off,None))

@@ -313,12 +313,15 @@ def example_dto(row):
             not re.fullmatch(r"[0-9?]{1,13}(?:\.[0-9?]{1,6})?",display) or
             not any(c in "0123456789" for c in display)):
         display=None
+    fallback = ({"previous_raw_m3":format_m3(row["previous_raw_ml"]),
+                 "previous_reading_at_ms":row["previous_reading_at_ms"]}
+                if "previous_raw_ml" in row.keys() else {})
     return {"id":row["id"],"status":row["status"],"revision":row["revision"],
             "attempt_status":row["attempt_status"],"attempt_reason":row["attempt_reason"],
             "attempt_completed_at_ms":row["attempt_completed_at_ms"],"sha256":row["sha256"],
             "width":row["width"],"height":row["height"],"suggested_raw_m3":format_m3(row["suggested_ml"]),
             "suggested_display":display,
-            "label_m3":format_m3(row["label_ml"]),"resolution_m3":format_m3(row["resolution_ml"])}
+            "label_m3":format_m3(row["label_ml"]),"resolution_m3":format_m3(row["resolution_ml"]),**fallback}
 
 
 class LearningStore:
@@ -344,8 +347,23 @@ class LearningStore:
         pending,usage=self._usage(db,meter)
         result={"meter_id":meter,"enabled":enabled,"revision":rev,"pending_count":pending,"usage":usage}
         if examples:
-            rows=db.execute(f"""SELECT {_FIELDS} FROM learning_examples WHERE meter_id=?
-                ORDER BY attempt_completed_at_ms DESC,rowid DESC LIMIT ?""",(meter,MAX_METER_COUNT)).fetchall()
+            # The fallback is display-only, never an optical estimate or label.
+            # Only an actual earlier accepted observation for this exact meter
+            # and capture configuration may be suggested; never a future value,
+            # manual baseline, cumulative rollover total, or other meter.
+            rows=db.execute(f"""SELECT {_FIELDS},h.raw_ml AS previous_raw_ml,
+                h.observed_at_ms AS previous_reading_at_ms FROM learning_examples l
+                LEFT JOIN accepted_history h ON h.observation_id=(
+                    SELECT p.observation_id FROM accepted_history p
+                    WHERE p.meter_id=l.meter_id AND l.suggested_ml IS NULL AND l.status!='confirmed'
+                    AND p.calibration_revision=l.calibration_revision
+                    AND p.acquisition_revision=l.acquisition_revision
+                    AND p.capture_sequence<l.capture_sequence
+                    AND p.observed_at_ms<=l.capture_observed_at_ms
+                    AND p.raw_ml%l.resolution_ml=0
+                    ORDER BY p.capture_sequence DESC LIMIT 1)
+                WHERE l.meter_id=?
+                ORDER BY l.attempt_completed_at_ms DESC,l.rowid DESC LIMIT ?""",(meter,MAX_METER_COUNT)).fetchall()
             result["examples"]=[example_dto(r) for r in rows]
         return result
 

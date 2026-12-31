@@ -28,11 +28,15 @@ function zipFile(content){
   const end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);end.writeUInt32LE(central.length+name.length,12);end.writeUInt32LE(local.length+name.length+data.length,16);
   return Buffer.concat([local,name,data,central,name,end]);
 }
-async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false,previewMode='missing',previewDelay=0,maskDemo=false,noWebCrypto=false},run){
+async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false,previewMode='missing',previewDelay=0,maskDemo=false,noWebCrypto=false,fallbackDemo=false},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-learning':'';
   const original=exif?exifRotated(jpeg):jpeg,originalDigest=createHash('sha256').update(original).digest('hex');
   const widthMeta=exif||swappedMetadata?96:640,heightMeta=exif||swappedMetadata?640:96;
   const rows=initialRows();if(maskDemo){Object.assign(rows[0],{suggested_raw_m3:null,suggested_display:'00123.4?5'});Object.assign(rows[1],{suggested_raw_m3:'12.3',suggested_display:'00123.4?5'});Object.assign(rows[2],{suggested_raw_m3:'20.123',suggested_display:'00123.4?5'});}
+  if(fallbackDemo){
+    Object.assign(rows[0],{suggested_raw_m3:null,suggested_display:'00123.4?5',previous_raw_m3:'123.415',previous_reading_at_ms:1798636798000});
+    Object.assign(rows[1],{previous_raw_m3:'123.426',previous_reading_at_ms:1798636798000});
+  }
   const states=new Map([[meter,{revision:0,enabled:false,examples:seeded?rows.map(e=>({...e,sha256:originalDigest,width:widthMeta,height:heightMeta})):[]}],[other,{revision:0,enabled:false,examples:[]}]]);
   const requests=[],mutations=[],errors=[],escaped=[],external=[];
   let badImage=wrongImage,invalidList=false,zipExports=0;
@@ -99,12 +103,12 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
 const badge=page=>page.locator('#tab-learning .learning-badge');
 test('off by default, global Settings toggles only the selected meter and learning tab deep links',async()=>{
   for(const [language,width,ingress] of [['en',1200,false],['de',320,true]])await withPage({language,width,ingress,deep:'#/settings/learning'},async({page,states,mutations})=>{
-    const de=language==='de',check=page.getByRole('checkbox',{name:(de?'Lernphase aktiv: ':'Learning phase enabled: ')+'Main meter',exact:true});
+    const de=language==='de',check=page.getByRole('checkbox',{name:(de?'Trainingsdaten erfassen: ':'Training data collection enabled: ')+'Main meter',exact:true});
     await check.waitFor();await page.waitForFunction(()=>!document.querySelector('.learning-toggle input').disabled);
     assert.equal(await check.isChecked(),false);await check.check();await page.getByText(de?'Gespeichert.':'Saved.',{exact:true}).waitFor();
     assert.equal(states.get(meter).enabled,true);assert.equal(states.get(other).enabled,false);assert.equal(mutations.length,1);assert.deepEqual(mutations[0].body,{expected_revision:0,enabled:true});
-    await page.locator('.learning-setting-row').first().getByRole('button',{name:de?'Lernbilder ansehen':'View learning images'}).click();
-    await page.getByText(de?'Noch keine Lernbilder gespeichert. Neue Bilder erscheinen nach einem Messversuch.':'No learning images yet. New images appear after measurement attempts.',{exact:true}).waitFor();
+    await page.locator('.learning-setting-row').first().getByRole('button',{name:de?'Trainingsbilder ansehen':'View training images'}).click();
+    await page.getByText(de?'Noch keine Trainingsbilder gespeichert. Neue Bilder erscheinen nach einem Messversuch.':'No training images yet. New images appear after measurement attempts.',{exact:true}).waitFor();
     assert(page.url().endsWith('#/meter/'+meter+'/learning'));assert.equal(await badge(page).textContent(),'0');
     await page.reload();await page.locator('#tab-learning[aria-selected="true"]').waitFor();await badge(page).getAttribute('data-known');
     assert.equal(mutations.length,1);
@@ -112,7 +116,7 @@ test('off by default, global Settings toggles only the selected meter and learni
 });
 test('label actual original image, correct previous label, uncertainty, filters, ZIP without auto-delete and explicit delete',async()=>{
   await withPage({seeded:true,deep:'#/meter/'+meter+'/learning'},async({page,states,requests,mutations,exports})=>{
-    await page.getByText('Learning phase disabled. Saved images remain available.',{exact:false}).waitFor();assert.equal(await badge(page).textContent(),'2');
+    await page.getByText('Training data collection disabled. Saved images remain available.',{exact:false}).waitFor();assert.equal(await badge(page).textContent(),'2');
     assert.equal(requests.filter(x=>x.route.endsWith('/image')).length,0);
     await page.locator('.learning-example-row').first().click();await page.locator('.learning-image img').waitFor();
     assert(await page.getByText('Optical suggestion (unconfirmed): 12.3 m³',{exact:true}).isVisible());
@@ -124,14 +128,14 @@ test('label actual original image, correct previous label, uncertainty, filters,
     await page.locator('.learning-example-row').first().click();assert.equal(await page.getByText('Optical suggestion (unconfirmed):',{exact:false}).count(),0);
     assert.equal(await input.inputValue(),'');await page.getByRole('button',{name:'Mark uncertain'}).click();await page.waitForFunction(()=>document.querySelector('.learning-badge').textContent==='0');
     assert.equal(states.get(meter).examples[1].status,'uncertain');assert.equal(states.get(meter).examples[1].label_m3,null);
-    await page.getByLabel('Filter learning images').selectOption('confirmed');
+    await page.getByLabel('Filter training images').selectOption('confirmed');
     await page.locator('.learning-example-row').first().click();await page.getByRole('button',{name:'Save label'}).waitFor();
     await input.fill('12.346');await page.getByRole('button',{name:'Save label'}).click();await page.waitForFunction(()=>document.querySelector('.learning-example-list').textContent.includes('12.346'));
     assert.equal(states.get(meter).examples[0].label_m3,'12.346');
     const before=mutations.length,count=states.get(meter).examples.length;
     const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download confirmed images (ZIP)'}).click();assert.equal((await download).suggestedFilename(),'water-meter-learning.zip');
-    await page.getByText('ZIP download started. All learning images remain stored.',{exact:true}).waitFor();assert.equal(exports(),1);assert.equal(mutations.length,before);assert.equal(states.get(meter).examples.length,count);
-    await page.getByLabel('Filter learning images').selectOption('uncertain');await page.locator('.learning-example-row').first().click();await page.getByRole('button',{name:'Delete image',exact:true}).click();
+    await page.getByText('ZIP download started. All training images remain stored.',{exact:true}).waitFor();assert.equal(exports(),1);assert.equal(mutations.length,before);assert.equal(states.get(meter).examples.length,count);
+    await page.getByLabel('Filter training images').selectOption('uncertain');await page.locator('.learning-example-row').first().click();await page.getByRole('button',{name:'Delete image',exact:true}).click();
     await page.getByRole('dialog').getByRole('button',{name:'Cancel'}).click();assert.equal(mutations.length,before);
     await page.getByRole('button',{name:'Delete image',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'Delete permanently'}).click();
     await page.waitForFunction(()=>document.querySelectorAll('.learning-example-row').length===1);assert.equal(states.get(meter).examples.length,count-1);
@@ -164,7 +168,7 @@ test('polling preserves an in-progress label and blocks a changed revision; wron
     await page.locator('.learning-example-row').first().click();await page.locator('.learning-image img').waitFor();
     assert.equal(await input.inputValue(),'12.3');
     setInvalidList(true);await page.getByRole('button',{name:'Refresh',exact:true}).click();
-    await page.getByText('Learning images could not be refreshed. Stored state not confirmed.',{exact:true}).waitFor();
+    await page.getByText('Training images could not be refreshed. Stored state not confirmed.',{exact:true}).waitFor();
     assert.equal(await badge(page).textContent(),'—');assert(await page.getByRole('button',{name:'Confirm value'}).isDisabled());assert.equal(mutations.length,0);
   });
 });
@@ -227,7 +231,7 @@ test('verified crop is default in DE/mobile and EN/desktop, original toggle and 
     assert.deepEqual(mutations[0].body,{expected_revision:0,status:'confirmed',label_m3:'123.486'});
     await page.locator('.learning-example-row').first().click();assert.equal(await input.inputValue(),de?'12,3':'12.3','exact raw suggestion takes priority over display mask');
     await page.waitForFunction(()=>!document.querySelector('.learning-value-entry .primary').disabled);
-    await page.getByLabel(de?'Lernbilder filtern':'Filter learning images').selectOption('confirmed');
+    await page.getByLabel(de?'Trainingsbilder filtern':'Filter training images').selectOption('confirmed');
     await page.locator('.learning-example-row').first().click();assert.equal(await input.inputValue(),de?'123,486':'123.486','human label takes priority');
     await page.waitForFunction(()=>!document.querySelector('.learning-value-entry .primary').disabled);
     await input.fill(de?'123,48':'123.48');assert.equal(await page.getByRole('button',{name:de?'Beschriftung speichern':'Save label',exact:true}).isDisabled(),false,'existing human label editing is not constrained by old partial mask');
@@ -253,5 +257,32 @@ test('late preview cannot replace explicitly selected original or enable a diffe
     assert.equal(await page.getByRole('img',{name:'Cropped retained meter image'}).count(),0);
     assert.equal(await page.getByRole('button',{name:'Original',exact:true}).getAttribute('aria-pressed'),'true');
     assert.equal(await page.getByRole('button',{name:'Confirm value'}).isDisabled(),false);assert.equal(mutations.length,0);
+  });
+});
+
+test('previous raw suggestion is explicit and confirmation opens next pending image without another mutation',async()=>{
+  for(const language of ['en','de'])await withPage({language,seeded:true,fallbackDemo:true,deep:'#/meter/'+meter+'/learning'},async({page,states,mutations})=>{
+    const de=language==='de';
+    await page.locator('#tab-learning').waitFor();
+    assert((await page.locator('#tab-learning').textContent()).includes(de?'Trainingsdaten':'Training data'));
+    await page.locator('.learning-example-row').first().click();
+    await page.locator('.learning-image img').waitFor();
+    const input=page.getByLabel(de?'Abgelesener Rohstand (m³)':'Observed raw display (m³)');
+    assert.equal(await input.inputValue(),de?'00123,415':'00123.415');
+    assert(await page.getByText(de?'Fehlende Ziffern aus der letzten gültigen Messung ergänzt. Bitte am Bild prüfen.':'Missing digits filled from the previous accepted reading. Verify against the image.',{exact:true}).isVisible());
+    assert.equal(mutations.length,0);
+    await input.fill(de?'123,425':'123.425');
+    await page.getByRole('button',{name:de?'Wert bestätigen':'Confirm value'}).click();
+    await page.waitForFunction(()=>document.querySelector('#learning-label-value')?.value.replace(',','.')==='123.426');
+    await page.locator('.learning-image img').waitFor();
+    assert(await page.getByText(de?'Vorbefüllt aus letzter gültiger Messung. Kein OCR-Ergebnis. Bitte am Bild prüfen.':'Prefilled from the previous accepted reading. Not an OCR result. Verify against the image.',{exact:true}).isVisible());
+    assert.equal(mutations.length,1);
+    assert.equal(states.get(meter).examples[0].label_m3,'123.425');
+    assert.equal(states.get(meter).examples[1].label_m3,null);
+    await page.getByRole('button',{name:de?'Wert bestätigen':'Confirm value'}).click();
+    await page.waitForFunction(()=>document.querySelector('.learning-badge')?.textContent==='0');
+    await page.waitForFunction(()=>!document.querySelector('#learning-label-value'));
+    assert.equal(mutations.length,2);
+    assert.equal(states.get(meter).examples[1].label_m3,'123.426');
   });
 });
