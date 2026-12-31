@@ -181,6 +181,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     haos_ingress = deployment_mode(os.environ.get("WMR_DEPLOYMENT", "standalone")) == "haos"
     explicit_hosts = configured_hosts(os.environ.get("WMR_ALLOWED_HOSTS", ""))
     runtime=None
+    mqtt_runtime=None
 
     async def scheduled_camera(source):
         return await fetch_jpeg(source,camera_policy,timeout_seconds=camera_timeout_seconds)
@@ -204,7 +205,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
 
     @asynccontextmanager
     async def lifespan(_app):
-        nonlocal runtime, window_model
+        nonlocal runtime, window_model, mqtt_runtime
         await run_in_threadpool(store.initialize)
         await run_in_threadpool(readings.apply_retention)
         await run_in_threadpool(mqtt_settings.initialize)
@@ -364,6 +365,34 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         await refresh_runtime()
         return row
 
+    @app.patch("/api/v1/meters/{meter_id}/acquisition")
+    async def acquisition_state(meter_id:str,request:Request):
+        check_meter_id(meter_id)
+        data=await json_body(request)
+        if not isinstance(data,dict) or data.keys()!={"expected_revision","enabled"} or type(data["enabled"]) is not bool:
+            raise CalibrationError("Expected revision and explicit acquisition enabled flag are required")
+        result=await run_in_threadpool(store.patch_configuration,meter_id,data["expected_revision"],"acquisition",{"enabled":data["enabled"]})
+        if result is None:raise HTTPException(404,"Meter not found")
+        await refresh_runtime()
+        return result
+
+    @app.delete("/api/v1/meters/{meter_id}",status_code=204)
+    async def delete_meter(meter_id:str,request:Request):
+        check_meter_id(meter_id)
+        data=await json_body(request)
+        if (not isinstance(data,dict) or data.keys()!={"expected_revision","confirm_delete"}
+                or data["confirm_delete"] is not True or type(data["expected_revision"]) is not int or data["expected_revision"]<0):
+            raise CalibrationError("Explicit meter deletion confirmation and expected revision are required")
+        worker=mqtt_runtime
+        if worker is None:raise HTTPException(503,"Home Assistant output state unavailable")
+        def delete():
+            with worker.idle_guard() as idle:
+                if not idle:raise ConfigurationConflict("Home Assistant output busy; retry deletion later")
+                return store.delete_meter(meter_id,data["expected_revision"])
+        if not await run_in_threadpool(delete):raise HTTPException(404,"Meter not found")
+        await refresh_runtime()
+        return Response(status_code=204)
+
     @app.get("/api/v1/sources")
     def sources():
         return {"sources": store.sources()}
@@ -462,6 +491,25 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if result is None:
             raise HTTPException(404,"Meter not found")
         return result
+
+    @app.post("/api/v1/meters/{meter_id}/reading/request-now",status_code=202)
+    async def request_reading_now(meter_id:str,request:Request):
+        check_meter_id(meter_id)
+        data=await json_body(request)
+        if (not isinstance(data,dict) or data.keys()!={"expected_revision"}
+                or type(data["expected_revision"]) is not int or data["expected_revision"]<0):
+            raise CalibrationError("Expected configuration revision is required")
+        config=await run_in_threadpool(store.get_configuration,meter_id)
+        if config is None:raise HTTPException(404,"Meter not found")
+        if config["revision"]!=data["expected_revision"]:
+            raise ConfigurationConflict("Configuration changed; reload before requesting a reading")
+        if config["operation"]["enabled"] is not True:
+            raise ConfigurationConflict("Acquisition is paused; explicitly enable it before requesting a reading")
+        current=runtime
+        if current is None:raise HTTPException(503,"Scheduled acquisition is not available")
+        if not current.scheduler.request_now(meter_id,config["revision"]):
+            raise ConfigurationConflict("Acquisition not eligible, already running or scheduled; wait for its next attempt")
+        return {"meter_id":meter_id,"status":"scheduled"}
 
     @app.get("/api/v1/meters/{meter_id}/history")
     async def get_history(meter_id: str,request:Request):

@@ -112,7 +112,7 @@ class CameraApiTests(unittest.TestCase):
         with self.client() as client:
             self.assertEqual(client.get("/api/v1/meters").json(), {"meters":[{
                 "id":"9a000000-0000-4000-8000-000000000001", "name":"Previous demo",
-                "baseline_m3":"1.234567", "mode":"demo", "source_id":None
+                "baseline_m3":"1.234567", "mode":"demo", "source_id":None, "acquisition_enabled":False
             }]})
             self.assertEqual(client.get("/api/v1/sources").json(), {"sources":[]})
 

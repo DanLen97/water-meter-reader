@@ -375,6 +375,26 @@ class Scheduler:
         return min((slot.due_at for meter_id, slot in self._slots.items()
                     if slot.due_at is not None and meter_id not in self._running), default=None)
 
+    def request_now(self,meter_id:str,generation:int) -> bool:
+        """Advance one existing eligible due slot, never run another attempt.
+
+        Do not bypass an active attempt, scheduled retry backoff or provisional
+        corroboration. A request adds no queue entries or concurrency capacity.
+        Normal dispatch, persisted preparation/commit fences and completion
+        scheduling remain authoritative.
+        """
+        with self._lease_lock:
+            slot=self._slots.get(meter_id)
+            if (self._closed or not self._runner_active or slot is None or not slot.plan.eligible or slot.plan.generation!=generation
+                    or meter_id in self._running or slot.retry_index or slot.provisional is not None
+                    or slot.due_at is None):
+                return False
+            now=self._now()
+            if slot.due_at<=now:return False
+            slot.due_at=now
+            self._wake.set()
+            return True
+
     def dispatch_due(self) -> int:
         """Start only currently due work within the available capacity."""
         if self._closed:

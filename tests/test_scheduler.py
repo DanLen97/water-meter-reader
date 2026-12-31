@@ -100,6 +100,44 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(scheduler.status()["water-b"].due_at, 1060.0)
 
 
+    async def test_request_now_advances_one_slot_but_preserves_retry_and_corroboration(self):
+        evidence=object()
+        decisions=iter([Evaluation("accepted","accepted",decision="initial"),
+                        Evaluation("rejected","blur",retryable=True),
+                        Evaluation("provisional","needs_corroboration",provisional=evidence),
+                        Evaluation("accepted","accepted",decision="confirmed")])
+        async def evaluate(context,frames,provisional):
+            return next(decisions)
+        scheduler=self.scheduler(evaluate=evaluate)
+        scheduler.configure([plan("a",interval_seconds=60)])
+        self.assertFalse(scheduler.request_now("a",1),"no loop is running")
+        runner=asyncio.create_task(scheduler.run())
+        async def complete(n):
+            async with asyncio.timeout(2):
+                while len(self.outcomes)<n:await asyncio.sleep(0)
+                await scheduler.wait_idle()
+        try:
+            await complete(1)
+            self.assertEqual(scheduler.status()["a"].due_at,60)
+            self.clock.advance(10)
+            self.assertFalse(scheduler.request_now("a",2))
+            self.assertFalse(scheduler.request_now("missing",1))
+            self.assertTrue(scheduler.request_now("a",1))
+            self.assertFalse(scheduler.request_now("a",1),"one existing due slot only")
+            await complete(2)
+            self.assertEqual(scheduler.status()["a"].due_at,15)
+            self.assertFalse(scheduler.request_now("a",1),"retry backoff retained")
+            self.clock.advance(5)
+            await complete(3)
+            self.assertEqual(scheduler.status()["a"].due_at,75)
+            self.assertFalse(scheduler.request_now("a",1),"normal corroboration interval retained")
+            self.clock.advance(60)
+            await complete(4)
+            self.assertEqual(scheduler.status()["a"].due_at,135)
+            self.assertEqual(len(self.captures),12)
+        finally:
+            await scheduler.close();await runner
+
     async def test_completion_based_bounded_retries_and_autonomous_recovery(self):
         decisions = iter([
             Evaluation("rejected", "blur", retryable=True),

@@ -23,7 +23,7 @@ class ReadingApiTests(unittest.TestCase):
             meter=client.get("/api/v1/meters").json()["meters"][0]
             path="/api/v1/meters/"+meter["id"]
             self.assertEqual(client.get(path+"/reading").json(),{
-                "meter_id":meter["id"],"last_accepted":None,"latest_attempt":None,"manual_baseline_m3":"12.345678",
+                "meter_id":meter["id"],"last_accepted":None,"latest_attempt":None,"latest_diagnostic":None,"manual_baseline_m3":"12.345678",
                 "manual_baseline_confirmed":False,"manual_event_id":None,"resume_required":False})
             self.assertEqual(client.get(path+"/history").json(),{"meter_id":meter["id"],"readings":[],"attempts":[]})
             conf=client.get(path+"/configuration").json()

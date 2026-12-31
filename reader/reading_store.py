@@ -655,8 +655,12 @@ class ReadingStore:
             manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
                               (meter_id,)).fetchone()
             recent=self._attempt_rows(db,meter_id,1)
+            diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,1 AS has_diagnostic
+                FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
+                WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT 1""",(meter_id,)).fetchone()
             return {"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
                     "latest_attempt":self._attempt_dto(recent[0]) if recent else None,
+                    "latest_diagnostic":self._attempt_dto(diagnostic) if diagnostic else None,
                     "manual_baseline_m3":config["operation"]["baseline_m3"],
                     "manual_baseline_confirmed":config["operation"]["baseline_confirmed"],
                     "manual_event_id":manual["id"] if manual else None,
