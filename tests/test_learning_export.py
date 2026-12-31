@@ -190,6 +190,22 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
             result=self.export()
         self.assertEqual(writes,[foreign]);self.assertTrue(await self.body(result))
 
+    async def test_export_uses_only_private_database_volume_for_temporary_file(self):
+        # Container root and /tmp are read-only; only private /data is writable.
+        self.insert()
+        original=exporting.tempfile.TemporaryFile
+        files=[]
+        def file(*args,**kwargs):
+            if kwargs.get("dir")!=self.store.path.parent:
+                raise PermissionError("synthetic read-only root filesystem")
+            stream=original(*args,**kwargs);files.append(stream)
+            return stream
+        with patch.object(exporting.tempfile,"TemporaryFile",side_effect=file):
+            response=self.export()
+            self.assertTrue(await self.body(response))
+        self.assertEqual(len(files),1);self.assertTrue(files[0].closed)
+        self.assertEqual([p.name for p in self.store.path.parent.iterdir()],[self.store.path.name])
+
     async def test_abandoned_response_finalizer_releases_slot(self):
         response=export_learning(self.store,METER)
         with self.assertRaises(HTTPException) as busy:self.export()

@@ -8,6 +8,7 @@ transaction throughout image validation or a slow download. No database writes.
 from __future__ import annotations
 
 import json
+import os
 import re
 import tempfile
 import threading
@@ -207,7 +208,12 @@ def export_learning(store: Store, meter_id: str) -> StreamingResponse:
     transferred = False
     try:
         examples = _snapshot(store, meter_id)
-        file = tempfile.TemporaryFile(mode="w+b")
+        # Standalone and HA app can run with a read-only root filesystem.
+        # The existing private database volume is writable; TemporaryFile
+        # is anonymous/unlinked on POSIX and removed on close elsewhere.
+        file = tempfile.TemporaryFile(mode="w+b", dir=store.path.parent)
+        if os.name == "posix":
+            os.fchmod(file.fileno(),0o600)
         # Only metadata lines are retained in RAM (separately bounded). Each
         # JPEG is read and validated once, written as-is, then released.
         manifest = bytearray()

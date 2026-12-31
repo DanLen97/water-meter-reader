@@ -53,7 +53,10 @@ not an implicit "delete everything exported" command.
 The scoped read-only ZIP contains only confirmed examples, intact original JPEGs
 and versioned manifest JSONL with their exact hashes, confirmed labels and
 whitelisted captured metadata. The archive is built in bounded private temporary
-storage, not one whole ZIP in RAM; one concurrent export, no background upload.
+storage beside the private database in its writable volume (anonymous/unlinked
+file with owner-only permissions on POSIX, removed on close), not one whole ZIP
+in RAM; works with a read-only container root. One concurrent export, no
+background upload.
 Download never deletes, marks exported or edits examples. It contains private
 images: handle it locally and share only with explicit owner authorization.
 Training, dataset split and model publication are intentionally separate work.
