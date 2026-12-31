@@ -205,10 +205,15 @@ class OperationalStoreTests(unittest.TestCase):
         cfg=self.store.get_configuration(METER)
         following=self.readings.prepare(METER,cfg["revision"],2,clock_session=session)
         self.assertIsNone(following.context_latest)
+        self.assertIsNone(following.context_anchor)
         self.assertEqual(following.snapshot.watermark.sequence,fence.last_sequence)
         self.assertEqual(following.snapshot.watermark.observed_at_ms,evidence.frames[1].time_ms)
         _,snapshot=publication_snapshot(self.settings,lambda _:True,operational_identity=IDENTITY)
-        self.assertTrue(next(m for m in snapshot.meters if m.meter_id==METER).publication_allowed)
+        output=next(m for m in snapshot.meters if m.meter_id==METER)
+        self.assertTrue(output.publication_allowed)
+        from datetime import datetime,timezone,timedelta
+        self.assertEqual(output.latest_accepted.event_sequence,fence.first_sequence)
+        self.assertEqual(output.latest_accepted.observed_at,datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(milliseconds=evidence.frames[0].time_ms))
         # Publication rechecks original complete index, proof hash and actual
         # scores. Optional diagnostic pruning cannot invalidate the proof.
         def allowed_output():

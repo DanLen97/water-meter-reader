@@ -253,7 +253,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         fence,decision,allowed,_=await self.execute(frame_indexes=(1,2))
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
         anchor=self.readings.last_accepted(METER);self.assertEqual(anchor.provenance,V2_OPERATIONAL_POLICY.serialized)
-        for complete_index,missing_call,frames in ((0,3,(3,4)),(1,2,(9,10))):
+        for complete_index,missing_call,frames in ((0,3,(3,4)),(1,2,(11,12))):
             self.clock.advance(10)
             fence,decision,allowed,record=await self.execute(missing=True,missing_call=missing_call,frame_indexes=frames)
             self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
@@ -280,9 +280,17 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.clock.advance(10)
                 fence,decision,allowed,record=await self.execute(missing=True,frame_indexes=(5,6))
                 self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED,decision)
-                self.assertIsNone(fence.context_latest);self.assertNotIn("last_center_context",record)
+                self.assertIsNone(fence.context_latest);self.assertIsNone(fence.context_anchor)
+                self.assertNotIn("last_center_context",record)
                 self.clock.advance(10)
-                fence,decision,allowed,record=await self.execute(frame_indexes=(7,8))
+                # Even a complete burst with a physically invariant weak leading
+                # raw digit cannot use a partial corroboration event as context.
+                fence,decision,allowed,record=await self.execute(low=True,weak_place=0,frame_indexes=(7,8))
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED,decision)
+                self.assertIsNone(fence.context_latest);self.assertIsNone(fence.context_anchor)
+                self.assertNotIn("physics_context",record)
+                self.clock.advance(10)
+                fence,decision,allowed,record=await self.execute(frame_indexes=(9,10))
                 self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
                 self.assertEqual(self.readings.last_accepted(METER).provenance,V2_OPERATIONAL_POLICY.serialized)
 
