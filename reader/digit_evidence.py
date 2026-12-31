@@ -22,7 +22,7 @@ MAX_FRAMES=10
 MAX_METADATA_BYTES=8192
 MAX_SHEET_BYTES=65536
 # Extra aligned image references retained across mandatory frame evaluation.
-# Default scheduler concurrency two => <=16 MiB additional RGB pixel data.
+# Default scheduler concurrency two => <=16 MiB additional aligned RGB storage (conservatively four bytes/pixel).
 MAX_PENDING_ALIGNED_BYTES=8*1024*1024
 TILE=(80,96)
 SHEET=(640,96)
@@ -73,7 +73,7 @@ def _canonical(document):
 
 
 def _sheet(aligned,config,deadline):
-    # This optional work must not induce an evaluation timeout near its
+    # This optional work must not induce an recording timeout near its
     # deadline. Never expand crop bounds, infer against a newer calibration,
     # run the model again or reconstruct against a different calibration.
     if aligned is None or deadline-time.monotonic()<.15:

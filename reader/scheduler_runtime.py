@@ -549,7 +549,8 @@ class AcquisitionRuntime:
                         # Keep at most a small bounded set of existing aligned
                         # RGB references, never copy full frames. Larger input
                         # still has actual digit metadata, without its sheet.
-                        size=detail.aligned_image.width*detail.aligned_image.height*3
+                        # Pillow RGB storage can use four bytes per pixel.
+                        size=detail.aligned_image.width*detail.aligned_image.height*4
                         if aligned_bytes+size>MAX_PENDING_ALIGNED_BYTES:detail=replace(detail,aligned_image=None)
                         else:aligned_bytes+=size
                     digit_evidence.append(detail)

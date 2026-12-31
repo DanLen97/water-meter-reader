@@ -13,7 +13,7 @@ const accepted={observation_id:observation,raw_m3:'12.3',total_m3:'12.3',observe
 async function withPage({language='en',width=360,ingress=true,metadata=evidence(),metadataStatus=200,invalidSheet=false,acceptedReading=false,mode='disagreement'}={},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-digit-evidence':'';
   const base='/api/v1/meters/'+meter+'/attempts/'+observation+'/digit-evidence';
-  const requests=[],external=[];
+  const requests=[],external=[];let newest=false;
   const files={};
   for(const name of ['reading-history.mjs','recognition-diagnostic.mjs','calibration-geometry.mjs','attempt-evidence.mjs','styles.css'])files['/'+name]=await fs.readFile(path.join(__dirname,'../../web',name));
   const historyAttempt=acceptedReading?{...attempt,status:'accepted',reason:'coherent_complete_burst'}:{...attempt,reason:mode==='incomplete'?'unresolved_region':attempt.reason};
@@ -22,8 +22,8 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
     if(!url.pathname.startsWith(prefix+'/')){res.writeHead(404);return res.end();}
     const local=url.pathname.slice(prefix.length);
     if(files[local]){res.writeHead(200,{'Content-Type':local.endsWith('.css')?'text/css':'text/javascript'});return res.end(files[local]);}
-    if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="./styles.css"><main></main><script type="module">import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:true,resourceUrl,request:async(p,method='GET')=>{const r=await fetch(resourceUrl(p),{method});if(!r.ok)throw Error('fixture');return r.json()}}));</script>`);}
-    if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:acceptedReading?[accepted]:[],attempts:[historyAttempt,legacy]}));}
+    if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="./styles.css"><button id="refresh-history">Refresh fixture history</button><main></main><script type="module">import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:true,resourceUrl,registerRefresh:load=>document.querySelector('#refresh-history').onclick=load,request:async(p,method='GET')=>{const r=await fetch(resourceUrl(p),{method});if(!r.ok)throw Error('fixture');return r.json()}}));</script>`);}
+    if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:acceptedReading?[accepted]:[],attempts:newest?[{...legacy,observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',completed_at_ms:1798636900000},historyAttempt,legacy]:[historyAttempt,legacy]}));}
     if(local===base&&req.method==='GET'){
       res.writeHead(metadataStatus,{'Content-Type':'application/json'});
       return res.end(JSON.stringify(metadata));
@@ -47,7 +47,7 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
       return route.abort();
     });
     await page.goto(origin+prefix+'/');
-    await run({page,requests,base:prefix+base,prefix});
+    await run({page,requests,base:prefix+base,prefix,addNewest:()=>{newest=true;}});
     assert.deepEqual(external,[]);
     assert(requests.every(r=>r.method==='GET'&&r.path.startsWith(prefix+'/')));
     assert((await page.evaluate(()=>document.documentElement.scrollWidth))<=width+1,'unexpected horizontal overflow');
@@ -118,5 +118,29 @@ test('accepted row shows only its exact retained evidence, not an independent cr
     assert.equal(await row.getByText('12.3 m³',{exact:true}).count(),1);
     assert(await row.getByText('The V2 model evaluates the whole digit strip.',{exact:false}).isVisible());
     assert.equal(requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).length,3);
+  });
+});
+
+test('read-only history refresh preserves open retained digit evidence across insertion and does not reload existing sheets',async()=>{
+  await withPage({width:1200,ingress:true},async({page,requests,base,addNewest})=>{
+    const row=page.locator('.history-row').first();
+    await row.locator(':scope > summary').click();
+    const disclosure=row.locator('.digit-evidence-disclosure');
+    await disclosure.locator('summary').click();
+    await disclosure.locator('.digit-evidence-crop img').last().waitFor();
+    await row.evaluate(el=>el.dataset.fixtureRetained='yes');
+    const before=requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).length;
+    addNewest();
+    await page.locator('#refresh-history').click();
+    await page.waitForFunction(()=>document.querySelectorAll('.history-row').length===3);
+    const retained=page.locator('.history-row[data-fixture-retained="yes"]');
+    assert.equal(await retained.getAttribute('open'),'');
+    assert.equal(await retained.locator('.digit-evidence-disclosure').getAttribute('open'),'');
+    assert.equal(await retained.locator('.digit-evidence-crop img').count(),16);
+    assert.equal(requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).length,before);
+    await page.getByLabel('Filter history').selectOption('confirmed');
+    await page.getByLabel('Filter history').selectOption('all');
+    assert.equal(await retained.locator('.digit-evidence-disclosure').getAttribute('open'),null);
+    assert.equal(requests.filter(r=>r.path===base||r.path.startsWith(base+'/')).length,before);
   });
 });
