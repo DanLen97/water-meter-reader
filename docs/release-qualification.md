@@ -85,6 +85,72 @@ loaded; a future selected model and real scheduled inference may change the
 resource profile substantially. Hosted measurements are pending the exact
 workflow run; a Windows or remote Docker endpoint does not count as this
 Linux cgroup measurement.
+## Scheduled synthetic qualification: exact policy and ordinary workload
+
+The integrated `test_scheduled_release_qualification.py` test is deliberately
+separate from model accuracy. It starts the demo camera's real HTTP JPEG handler
+and the actual MQTT protocol test broker on ephemeral loopback ports. In a
+temporary SQLite database the scheduler, registration, native window output
+assignment, fixed-point consensus, transactional writer and MQTT worker execute
+unchanged. A **test-only scripted tensor session and explicit synthetic host
+clock** substitute for the exact external model/host qualification capability;
+no weight artifact is loaded, no fixture mode is added to the application, and
+none of the test readings authorize production output.
+
+The expected synthetic sequence is 0.009 → 0.010 m³ (complete consecutive
+values across a visible 9→0 roller carry; not a claim that the unqualified
+phase head proves mechanical carry), conflicting complete captures rejected
+with no new MQTT water value, independent recovery 0.011, then the native #49
+complementary-roller policy 0.012. A further partial burst cannot chain from
+that accepted result, including after worker/storage reconstruction. A new fully
+qualified burst recovers at 0.013; while the fake broker is offline, 0.014 and
+0.015 persist and only the latest is sent when MQTT returns. Restart may
+republish the previously committed retained value, never a rejected candidate.
+The test asserts exact durable sequence and provenance, MQTT Discovery's
+`total_increasing` water semantics, no new rejected water value, and distinct
+real HTTP exposures. Run it with the normal backend test dependencies:
+
+```sh
+python -m unittest discover -s tests -p test_scheduled_release_qualification.py -v
+```
+
+A second **actual whole-service Docker resource** preflight can measure the
+normal unqualified scheduler instead of explicit diagnostic requests:
+
+```sh
+python tests/release/qualify_scheduled.py --attempts 3 --interval 30 --frames 2 --memory-mib 512
+```
+
+Use a clean committed checkout on a Linux host with local Unix-socket Docker.
+It reuses the release harness's exact-commit build context, random project,
+loopback API, fresh named volume, explicit memory cap and cgroup-v2
+measurement validation. It exports only the committed synthetic demo server
+into a bounded sidecar on the new private Docker network, with no camera port
+published on the host. The ordinary Reader is HA-off and has no selected
+model; the harness verifies independent snapshots, real scheduled rejection
+and diagnostic retention, no accepted readings, no skipped measured attempts,
+pause, and actual container restart persistence. The cadence is real regular
+scheduling, without request-now acceleration; use e.g. `--interval 300`
+for a representative five-minute deployment cadence. Reported latencies are
+the scheduler's persisted monotonic attempt durations, not HTTP polling times.
+Cgroup/CPU/throughput counters cover the whole Reader process and its workers,
+including the bounded measurement polling overhead. A peak above 250 MiB
+is reported explicitly. This only measures the **no-model scheduled
+workload**. It is not representative of actual selected-model inference or an
+independent qualification of the user's mini-PC.
+
+The full hardware-qualified test remains a separate operator-authorized run:
+a verified explicit local model package (no private paths or weights in
+Git/CI), CPU-only inference, owner-approved distinct real target samples with
+separate calibration and holdout sets, a fresh isolated database and fake MQTT,
+recorded host clock readiness, tested configured limits and actual cadence.
+Repeat idle/cold/steady, reject/recover and restart on target hardware. Do not
+change qualification or confidence thresholds to obtain a passing benchmark.
+The synthetic semantic fixture cannot substitute for measured accepted correct
+versus false-accept/rejection rates and physical carry/rollover accuracy.
+Desktop/mobile DE/EN theme UI checks and independent security/spec review also
+remain separately recorded release gates.
+
 ## Gates before release
 
 1. Verify the hosted Docker synthetic acquisition/MQTT lifecycle and camera/upload/calibration/resource checks above against the exact release candidate. Keep synthetic qualification separate from physical evidence; the restricted V2 policy remains distinct from broad production qualification.
