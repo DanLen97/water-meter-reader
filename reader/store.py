@@ -3,6 +3,8 @@ from contextlib import contextmanager
 from pathlib import Path
 import sqlite3
 import os
+import threading
+import time
 
 from .volume import ML_PER_M3, parse_m3
 from .camera import invalid_source, source_origin
@@ -41,6 +43,7 @@ def source_record(row: sqlite3.Row) -> dict:
 class Store:
     def __init__(self, path: Path):
         self.path = path
+        self._optional_writer = threading.Lock()
 
     @contextmanager
     def connect(self, *, timeout=5):
@@ -52,6 +55,29 @@ class Store:
                 yield connection
         finally:
             connection.close()
+
+    @contextmanager
+    def optional_write(self, deadline, allowed):
+        """Serialize optional postcommit writes only, within the caller's deadline.
+
+        Mandatory transactions never acquire this gate. A busy mandatory
+        SQLite writer is still an immediate abstention (timeout=0).
+        Rendering and verification stay outside the optional gate.
+        """
+        remaining = deadline - time.monotonic()
+        if remaining <= 0 or not allowed() or not self._optional_writer.acquire(timeout=remaining):
+            yield None
+            return
+        try:
+            if time.monotonic() >= deadline or not allowed():
+                yield None
+                return
+            with self.connect(timeout=0) as db:
+                db.set_progress_handler(lambda: 0 if allowed() and time.monotonic() < deadline else 1, 1000)
+                db.execute("BEGIN IMMEDIATE")
+                yield db
+        finally:
+            self._optional_writer.release()
 
     def initialize(self):
         self.path.parent.mkdir(parents=True, exist_ok=True)

@@ -36,6 +36,40 @@ class LearningStoreTests(unittest.TestCase):
         return self.learning.collect(fence,config,token,jpeg,sequence=fence.last_sequence,
               captured_at_ms=done-500,clock_verified=True,completed_at_ms=done,deadline=time.monotonic()+2)
 
+    def test_optional_transaction_gate_expires_and_releases(self):
+        import threading
+        entered=threading.Event()
+        release=threading.Event()
+        def hold():
+            with self.store.optional_write(time.monotonic()+2,lambda:True) as db:
+                if db is not None:
+                    entered.set()
+                    release.wait(1)
+        worker=threading.Thread(target=hold)
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(.5))
+            with self.store.optional_write(time.monotonic()+.05,lambda:True) as db:
+                self.assertIsNone(db)
+        finally:
+            release.set();worker.join(2)
+        self.assertFalse(worker.is_alive())
+        with self.store.optional_write(time.monotonic()+.2,lambda:True) as db:
+            self.assertIsNotNone(db)
+
+    def test_optional_transaction_never_waits_for_mandatory_sqlite_writer(self):
+        import sqlite3
+        with self.store.connect() as mandatory:
+            mandatory.execute("BEGIN IMMEDIATE")
+            begin=time.monotonic()
+            with self.assertRaises(sqlite3.OperationalError):
+                with self.store.optional_write(time.monotonic()+1,lambda:True):
+                    self.fail("optional writer started while mandatory writer held lock")
+            self.assertLess(time.monotonic()-begin,.25)
+        with self.store.optional_write(time.monotonic()+.2,lambda:True) as db:
+            self.assertIsNotNone(db)
+
+
     def test_opt_in_retention_dedup_and_aba(self):
         self.assertIsNone(self.learning.opt_in(METER))
         off=self.record();self.assertFalse(self.append(off,None))

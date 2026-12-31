@@ -178,6 +178,43 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                     runtime.stop_digit_evidence();runtime.stop_learning()
                 await runtime.scheduler.close();model.close()
 
+    async def test_learning_and_digit_details_survive_overlapping_optional_writes(self):
+        from reader.learning_store import LearningStore
+        self.readings=CommittingStore(self.store)
+        learning=LearningStore(self.store);learning.configure(METER,0,True)
+        learning_inside=threading.Event()
+        details_attempting=threading.Event()
+        real_usage=LearningStore._usage
+        real_append=CommittingStore.append_digit_evidence
+
+        def hold_learning_transaction(db,meter):
+            # Real collection has already obtained its SQLite write lock.
+            if threading.current_thread().name=="wmr-learning":
+                learning_inside.set()
+                if not details_attempting.wait(.5):
+                    raise RuntimeError("synthetic details did not approach writer")
+                time.sleep(.15)
+            return real_usage(db,meter)
+
+        def append_after_learning_locked(store,*args,**kwargs):
+            if not learning_inside.wait(.5):
+                raise RuntimeError("synthetic learning did not obtain writer")
+            details_attempting.set()
+            return real_append(store,*args,**kwargs)
+
+        with patch.object(LearningStore,"_usage",staticmethod(hold_learning_transaction)), \
+             patch.object(CommittingStore,"append_digit_evidence",append_after_learning_locked):
+            fence,decision,allowed,_=await self.execute()
+        self.assertTrue(learning_inside.is_set() and details_attempting.is_set())
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(len(learning.snapshot(METER)["examples"]),1)
+        history=self.readings.history_snapshot(METER,10)
+        attempt=next(a for a in history["attempts"] if a["observation_id"]==fence.observation_id)
+        self.assertTrue(attempt["has_diagnostic"])
+        self.assertTrue(attempt["has_digit_evidence"],"learning transaction must not discard digit details")
+        self.assertIsNotNone(self.readings.digit_evidence(METER,fence.observation_id))
+
+
     async def test_learning_actual_postcommit_native_capture_and_distinct_normal_totals(self):
         from reader.learning_store import LearningStore
         self.readings=CommittingStore(self.store)

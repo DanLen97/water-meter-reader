@@ -1081,11 +1081,8 @@ class ReadingStore:
             rows=prepare_retained_frames(diagnostic.digit_evidence,fence,diagnostic.original,accepted_digests)
             if not rows or not current():return False
             meter_id=fence.snapshot.meter_id;observation_id=fence.observation_id
-            with self.store.connect(timeout=0) as db:
-                # The optional worker never waits for a mandatory SQLite
-                # writer; stop/deadline also interrupt long SQLite VM steps.
-                db.set_progress_handler(lambda:0 if current() else 1,1000)
-                db.execute("BEGIN IMMEDIATE")
+            with self.store.optional_write(deadline,current) as db:
+                if db is None:return False
                 context=_context(db,meter_id,fence.generation,fence.layout.capacity_ml,require_enabled=False)
                 if (not context.operational_layout or context.layout!=fence.layout
                         or context.acquisition_revision!=fence.snapshot.acquisition_revision
