@@ -18,7 +18,7 @@ class ReadingApiTests(unittest.TestCase):
         self.addCleanup(temp.cleanup)
         self.db=Path(temp.name)/"test.sqlite3"
 
-    def test_v5_migration_disabled_by_default_and_no_accepted_measurement(self):
+    def test_v6_migration_disabled_by_default_and_no_accepted_measurement(self):
         with TestClient(create_app(self.db,start_scheduler=False),base_url="http://localhost") as client:
             meter=client.get("/api/v1/meters").json()["meters"][0]
             path="/api/v1/meters/"+meter["id"]
@@ -32,7 +32,7 @@ class ReadingApiTests(unittest.TestCase):
             self.assertEqual(client.get(path+"/history?limit=101").status_code,422)
             self.assertEqual(client.get(path+"/history?limit=1&limit=2").status_code,422)
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],5)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],6)
             # Simulate the real v4 layout with new tables absent.
             for table in ("reading_diagnostics","reading_attempts","accepted_history","last_accepted",
                           "reading_resumes","reading_state"):
@@ -46,6 +46,30 @@ class ReadingApiTests(unittest.TestCase):
             db.execute("PRAGMA user_version=4")
         with TestClient(create_app(self.db,start_scheduler=False),base_url="http://localhost") as client:
             self.assertEqual(client.get(path+"/reading").json()["last_accepted"],None)
+
+    def test_v5_to_v6_keeps_existing_diagnostic_and_accepted_history_without_hint(self):
+        fixture=test_reading_store.ReadingStoreTests("test_initial_manual_baseline_not_accepted_restart_rejection_and_progression")
+        fixture.setUp();self.addCleanup(fixture.doCleanups)
+        fence=fixture.prepare();decision,done=fixture.evaluate(fence,[2_400_000]*3)
+        from test_reading_store import JPEG,METER
+        self.assertTrue(fixture.commit(fence,decision,done,diagnostic=DiagnosticPair(JPEG,JPEG)))
+        before=fixture.readings.overview(METER);history=fixture.readings.history_snapshot(METER)
+        config=fixture.store.get_configuration(METER)
+        with fixture.store.connect() as db:
+            db.execute("ALTER TABLE reading_diagnostics DROP COLUMN optical_hint_ml")
+            db.execute("PRAGMA user_version=5")
+        with TestClient(create_app(fixture.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            path="/api/v1/meters/"+METER
+            self.assertEqual(client.get(path+"/reading").json(),before)
+            self.assertEqual(client.get(path+"/history").json(),history)
+            self.assertIsNone(before["latest_attempt"]["optical_hint_m3"])
+            self.assertEqual(client.get(path+"/configuration").json(),config)
+            diagnostic=path+f"/attempts/{fence.observation_id}/diagnostic/original"
+            self.assertEqual(client.get(diagnostic).content,JPEG.data)
+            self.assertEqual(client.get(diagnostic.replace("original","overlay")).content,JPEG.data)
+        with fixture.store.connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],6)
+            self.assertIsNone(db.execute("SELECT optical_hint_ml FROM reading_diagnostics").fetchone()[0])
 
     def test_enable_and_rollover_require_explicit_valid_persisted_configuration(self):
         with TestClient(create_app(self.db,start_scheduler=False),base_url="http://localhost") as client:
