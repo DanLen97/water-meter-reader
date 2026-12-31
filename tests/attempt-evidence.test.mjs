@@ -95,3 +95,27 @@ test('partial corroboration requires exact two-capture provenance and never fill
     for(const mutate of mutations){const wrong=evidence(mode);mutate(wrong);assert.throws(()=>parseAttemptEvidence(wrong,{...ctx,partialProof:null}));}
   }
 });
+
+test('per-roller evidence remains incomplete, preserves raw local gaps and validates exact source masks',()=>{
+  for(const [mode,index] of [['roller-first',0],['roller-second',1]]){
+    const data=evidence(mode),proof={roller_raw_score_ppm:921234,roller_last_score_ppm:970001,roller_observation_index:index,roller_sources:[index===0?2:1,3,3,3,3,3,3,index===0?1:2]};
+    const ctx={...context,expectedPolicy:fixture.rollerPolicy,rollerProof:proof};
+    const parsed=parseAttemptEvidence(data,ctx);
+    assert.equal(parsed.frames[index].digits[0].reason,'center_offset_invalid');
+    assert.equal(parsed.frames[index].digits[0].candidate,null);
+    assert.equal(parsed.frames[1-index].digits[7].raw_score_ppm,null);
+    assert.equal(parsed.frames[index].digits[7].reason,'roller_single_source');
+    assert.throws(()=>parseAttemptEvidence(data,context));
+    for(const mutate of [
+      x=>x.frames[index].digits[0].candidate=0,
+      x=>x.frames[index].digits[0].raw_score_ppm=990000,
+      x=>x.frames[index].frame_reason='complete',
+      x=>x.frames[1-index].digits[0].raw_score_ppm=949999,
+      x=>x.frames[1-index].digits[1].candidate=4,
+      x=>x.frames[1-index].center_count=8,
+      x=>x.frames[1-index].digits[1].center_index=x.frames[1-index].digits[2].center_index,
+      x=>x.frames[0].capture_digest=x.frames[1].capture_digest,
+    ]){const wrong=evidence(mode);mutate(wrong);assert.throws(()=>parseAttemptEvidence(wrong,ctx));}
+    assert.throws(()=>parseAttemptEvidence(data,{...ctx,rollerProof:{...proof,roller_observation_index:1-index}}));
+  }
+});

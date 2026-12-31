@@ -1,6 +1,6 @@
 /* Read-only retained V2 observations; never a model invocation or measurement. */
 import {jpegHeaderDimensions} from './calibration-geometry.mjs';
-import {V2_OPERATIONAL_POLICY as POLICY,V2_CONTEXT_POLICY as CONTEXT_POLICY,V2_PARTIAL_POLICY as PARTIAL_POLICY} from './recognition-diagnostic.mjs';
+import {V2_OPERATIONAL_POLICY as POLICY,V2_CONTEXT_POLICY as CONTEXT_POLICY,V2_PARTIAL_POLICY as PARTIAL_POLICY,V2_ROLLER_POLICY as ROLLER_POLICY} from './recognition-diagnostic.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HASH=/^[0-9a-f]{64}$/;
@@ -30,6 +30,8 @@ const digitReasons={
   unknown_class:['Unbekannte Klasse erkannt','Unknown class detected'],
   tied_class:['Kein eindeutiger Klassenrang','No unique top class'],
   center_unmatched:['Walzenmitte nicht zugeordnet','Wheel center unmatched'],
+  center_offset_invalid:['Walzenmitte außerhalb der gültigen Rasterzelle','Wheel center outside valid grid cell'],
+  roller_single_source:['Sicher beobachtet · einzige Quelle für diese Walze','Securely observed · sole source for this roller'],
   center_ambiguous:['Walzenmitte nicht eindeutig','Wheel center ambiguous'],
   window_geometry_invalid:['Fenstergeometrie ungültig','Invalid window geometry'],
   inference_unavailable:['Modellauswertung nicht verfügbar','Model inference unavailable'],
@@ -56,14 +58,15 @@ const alignmentReasons={
 const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 const rawPass=d=>d.reason==='raw_digit'&&d.candidate!==null&&d.raw_score_ppm!==null&&d.raw_score_ppm>=RAW_GATE&&d.center_presence_ppm!==null&&d.center_presence_ppm>=PRESENCE_GATE&&d.center_index!==null;
 const contextPass=d=>d.reason==='context_supported'&&d.candidate!==null&&d.raw_score_ppm>500000&&d.raw_score_ppm<RAW_GATE&&d.center_presence_ppm>=PRESENCE_GATE&&d.center_index!==null;
+const rollerPass=d=>d.reason==='roller_single_source'&&d.candidate!==null&&d.raw_score_ppm>=950000&&d.center_presence_ppm>=PRESENCE_GATE&&d.center_index!==null;
 function invalid(){throw new Error('Invalid retained digit evidence');}
 
 /* The identity and bounded structure are checked before any image requests.
    No reconstruction from current configuration, arithmetic or phase evidence. */
-export function parseAttemptEvidence(value,{meterId,observationId,calibrationRevision=null,acquisitionRevision=null,expectedPolicy=null,contextRawScore=null,partialProof=null}){
+export function parseAttemptEvidence(value,{meterId,observationId,calibrationRevision=null,acquisitionRevision=null,expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null}){
   if(!object(value)||!UUID.test(meterId??'')||!UUID.test(observationId??'')||
      value.meter_id!==meterId||value.observation_id!==observationId||
-     value.model_id!==MODEL||![POLICY,CONTEXT_POLICY,PARTIAL_POLICY].includes(value.policy_id)||
+     value.model_id!==MODEL||![POLICY,CONTEXT_POLICY,PARTIAL_POLICY,ROLLER_POLICY].includes(value.policy_id)||
      (expectedPolicy!==null&&value.policy_id!==expectedPolicy)||(value.policy_id!==POLICY&&expectedPolicy!==value.policy_id)||value.model_sha256!==MODEL_SHA||value.manifest_sha256!==MANIFEST_SHA||
      !hash(value.calibration_revision)||!hash(value.acquisition_revision)||
      (calibrationRevision!==null&&value.calibration_revision!==calibrationRevision)||
@@ -84,6 +87,8 @@ export function parseAttemptEvidence(value,{meterId,observationId,calibrationRev
          !nullable(d.raw_score_ppm,ppm)||!nullable(d.center_presence_ppm,ppm)||
          !nullable(d.center_index,v=>integer(v,0,95))||!Object.hasOwn(digitReasons,d.reason)||
          (d.candidate!==null&&d.raw_score_ppm===null)||
+         (d.reason==='roller_single_source'&&(value.policy_id!==ROLLER_POLICY||!rollerPass(d)))||
+         (d.reason==='center_offset_invalid'&&[d.candidate,d.raw_score_ppm,d.center_presence_ppm,d.center_index].some(v=>v!==null))||
          (d.reason==='context_supported'&&(value.policy_id!==CONTEXT_POLICY||f.frame_reason!=='complete'||!contextPass(d))))invalid();
       ids.add(d.region_id);
       return {position:d.position,region_id:d.region_id,exponent:d.exponent,candidate:d.candidate,raw_score_ppm:d.raw_score_ppm,center_presence_ppm:d.center_presence_ppm,center_index:d.center_index,reason:d.reason};
@@ -92,7 +97,7 @@ export function parseAttemptEvidence(value,{meterId,observationId,calibrationRev
     if(firstRegions===null)firstRegions=JSON.stringify(regions);
     else if(JSON.stringify(regions)!==firstRegions)invalid();
     if(!f.aligned&&digits.some(d=>d.candidate!==null||d.raw_score_ppm!==null||d.center_presence_ppm!==null||d.center_index!==null))invalid();
-    if(f.frame_reason==='complete'&&(!f.aligned||f.center_count!==8||!digits.every(d=>rawPass(d)||(value.policy_id===CONTEXT_POLICY&&contextPass(d)))||new Set(digits.map(d=>d.center_index)).size!==8))invalid();
+    if(f.frame_reason==='complete'&&(!f.aligned||f.center_count!==8||!digits.every(d=>rawPass(d)||(value.policy_id===CONTEXT_POLICY&&contextPass(d))||(value.policy_id===ROLLER_POLICY&&rollerPass(d)))||new Set(digits.map(d=>d.center_index)).size!==8))invalid();
     return {frame_index:f.frame_index,capture_sequence:f.capture_sequence,capture_digest:f.capture_digest,aligned:f.aligned,alignment_reason:f.alignment_reason,center_count:f.center_count,frame_reason:f.frame_reason,has_sheet:f.has_sheet,digits};
   });
   if(value.policy_id===CONTEXT_POLICY){
@@ -110,6 +115,36 @@ export function parseAttemptEvidence(value,{meterId,observationId,calibrationRev
        last.reason!=='center_unmatched'||last.candidate!==null||last.raw_score_ppm!==null||last.center_presence_ppm!==null||last.center_index!==null||fullLast.raw_score_ppm<950000)invalid();
     const minimum=Math.min(...complete.digits.map(d=>d.raw_score_ppm),...prefix.map(d=>d.raw_score_ppm));
     if(partialProof!==null&&(!object(partialProof)||partialProof.partial_raw_score_ppm!==minimum||partialProof.complete_last_score_ppm!==fullLast.raw_score_ppm||partialProof.complete_capture_index!==complete.frame_index))invalid();
+  }
+  if(value.policy_id===ROLLER_POLICY){
+    if(frames.length!==2||frames[0].frame_index!==0||frames[1].frame_index!==1||frames[0].capture_digest===frames[1].capture_digest||
+       BigInt(frames[1].capture_sequence)!==BigInt(frames[0].capture_sequence)+1n)invalid();
+    const sources=[],scores=[];
+    for(const f of frames){
+      if(!f.aligned||![7,8].includes(f.center_count))invalid();
+      let missing=0,offset=0,weak=0;const indices=new Set();
+      for(const d of f.digits){
+        if(rawPass(d)||rollerPass(d)){scores.push(d.raw_score_ppm);indices.add(d.center_index);}
+        else if(d.reason==='low_raw_score'&&d.candidate!==null&&integer(d.raw_score_ppm,500001,899999)&&d.center_presence_ppm>=PRESENCE_GATE&&d.center_index!==null){weak++;scores.push(d.raw_score_ppm);indices.add(d.center_index);}
+        else if(['center_offset_invalid','center_unmatched'].includes(d.reason)&&[d.candidate,d.raw_score_ppm,d.center_presence_ppm,d.center_index].every(v=>v===null)){if(d.reason==='center_offset_invalid')offset++;else missing++;}
+        else invalid();
+      }
+      if(missing+offset+weak>1||missing!==8-f.center_count||indices.size+offset!==f.center_count||
+         (f.frame_reason==='complete')!==(missing+offset+weak===0))invalid();
+    }
+    const a=frames[0].digits,b=frames[1].digits;
+    for(let i=0;i<8;i++){
+      if(a[i].candidate!==null&&b[i].candidate!==null&&a[i].candidate!==b[i].candidate)invalid();
+      if(rawPass(a[i])&&rawPass(b[i]))sources.push(3);
+      else if(rollerPass(a[i])&&!rawPass(b[i])&&!rollerPass(b[i]))sources.push(1);
+      else if(rollerPass(b[i])&&!rawPass(a[i])&&!rollerPass(a[i]))sources.push(2);
+      else invalid();
+    }
+    if(sources.filter(v=>v===3).length<6||sources.every(v=>v===3))invalid();
+    const index=sources[7]===1?0:1;
+    if(rollerProof!==null&&(!object(rollerProof)||rollerProof.roller_raw_score_ppm!==Math.min(...scores)||
+       rollerProof.roller_last_score_ppm!==frames[index].digits[7].raw_score_ppm||rollerProof.roller_observation_index!==index||
+       JSON.stringify(rollerProof.roller_sources)!==JSON.stringify(sources)))invalid();
   }
   return {meter_id:meterId,observation_id:observationId,model_id:MODEL,policy_id:value.policy_id,model_sha256:MODEL_SHA,manifest_sha256:MANIFEST_SHA,
           calibration_revision:value.calibration_revision,acquisition_revision:value.acquisition_revision,frames};
@@ -161,9 +196,9 @@ export function validatedSheet(bytes){
 }
 
 export async function showAttemptEvidence({target,meterId,observationId,calibrationRevision=null,acquisitionRevision=null,
-  resourceUrl,language='en',expectedPolicy=null,contextRawScore=null,partialProof=null,attemptReason='',attemptReasonLabel='',isCurrent=()=>true,signal}){
+  resourceUrl,language='en',expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null,attemptReason='',attemptReasonLabel='',isCurrent=()=>true,signal}){
   const de=language==='de',t=(a,b)=>de?a:b,translated=(map,key)=>Object.hasOwn(map,key)?map[key][de?0:1]:key;
-  const num=new Intl.NumberFormat(de?'de-AT':'en-GB',{maximumFractionDigits:[CONTEXT_POLICY,PARTIAL_POLICY].includes(expectedPolicy)?4:2});
+  const num=new Intl.NumberFormat(de?'de-AT':'en-GB',{maximumFractionDigits:[CONTEXT_POLICY,PARTIAL_POLICY,ROLLER_POLICY].includes(expectedPolicy)?4:2});
   const score=value=>value===null?'—':num.format(value/10000)+' / 100';
   const unavailable=t('Keine gespeicherten Zifferndetails verfügbar.','No retained digit evidence available.');
   const cropUnavailable=t('Ausschnitt nicht verfügbar.','Crop unavailable.');
@@ -173,7 +208,7 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
   // One bounded lifetime for metadata and all ten possible local sheets.
   const timeout=setTimeout(cancel,15000);
   const active=()=>!controller.signal.aborted&&target.isConnected&&isCurrent();
-  const context={meterId,observationId,calibrationRevision,acquisitionRevision,expectedPolicy,contextRawScore,partialProof};
+  const context={meterId,observationId,calibrationRevision,acquisitionRevision,expectedPolicy,contextRawScore,partialProof,rollerProof};
   const fetchBytes=(path,type,limit)=>boundedResponse(localUrl(path,resourceUrl),type,limit,controller.signal);
   try{
     const bytes=await fetchBytes(apiPath(context),'application/json',MAX_METADATA);
@@ -193,17 +228,22 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
     for(const frame of value.frames){
       const section=node('section',undefined,'digit-evidence-frame');
       section.append(node('h3',t('Aufnahme ','Capture ')+(frame.frame_index+1)+' · '+t('Sequenz ','Sequence ')+frame.capture_sequence));
-      const complete=frame.frame_reason==='complete',assisted=frame.digits.some(contextPass),partialPolicy=value.policy_id===PARTIAL_POLICY;
-      section.append(partialPolicy?node('p',complete?t('Vollständige Aufnahme · alle acht Walzen erkannt','Complete capture · all eight rollers observed'):t('Teilaufnahme zur Bestätigung · letzte Walzenmitte fehlt','Partial corroborating capture · last wheel center absent'),complete?'digit-evidence-complete':'partial-corroboration-marker'):assisted?node('p',t('Aufnahme mit Kontextunterstützung vollständig','Frame completed with contextual support'),'context-assisted-marker'):node('p',(complete?'✓ ':'! ')+translated(framesReasons,frame.frame_reason),complete?'digit-evidence-complete':'digit-evidence-failed'));
-      section.append(node('p',t('Ausrichtung: ','Registration: ')+translated(alignmentReasons,frame.alignment_reason),'small'),
-        node('p',t('Erkannte Walzenmitten: ','Detected wheel centers: ')+(frame.center_count===null?'\u2014':frame.center_count)+' / 8 '+(partialPolicy&&!complete?t('\u00b7 Teilbest\u00e4tigung','\u00b7 partial corroboration'):t('erforderlich','required')),
-          partialPolicy&&!complete?'partial-corroboration-marker small':frame.center_count!==null&&frame.center_count!==8?'digit-evidence-failed small':'muted small'));
+      const complete=frame.frame_reason==='complete',assisted=frame.digits.some(contextPass),partialPolicy=value.policy_id===PARTIAL_POLICY,rollerPolicy=value.policy_id===ROLLER_POLICY;
+      section.append(rollerPolicy&&!complete?node('p',t('Teilaufnahme · einzelne Walzen bestätigt','Partial capture · individual rollers corroborated'),'partial-corroboration-marker'):partialPolicy?node('p',complete?t('Vollständige Aufnahme · alle acht Walzen erkannt','Complete capture · all eight rollers observed'):t('Teilaufnahme zur Bestätigung · letzte Walzenmitte fehlt','Partial corroborating capture · last wheel center absent'),complete?'digit-evidence-complete':'partial-corroboration-marker'):assisted?node('p',t('Aufnahme mit Kontextunterstützung vollständig','Frame completed with contextual support'),'context-assisted-marker'):node('p',(complete?'✓ ':'! ')+translated(framesReasons,frame.frame_reason),complete?'digit-evidence-complete':'digit-evidence-failed'));
+      section.append(node('p',t('Ausrichtung: ','Registration: ')+translated(alignmentReasons,frame.alignment_reason),'small'));
+      if(frame.digits.some(d=>d.reason==='center_offset_invalid')){
+        const matched=new Set(frame.digits.filter(d=>d.center_index!==null&&d.center_presence_ppm>=PRESENCE_GATE).map(d=>d.center_index)).size;
+        section.append(node('p',t('Detektierte Peaks: ','Detected peaks: ')+(frame.center_count??'\u2014')+' / 8','muted small'),
+          node('p',t('G\u00fcltig zugeordnete Walzenmitten: ','Valid matched wheel centers: ')+matched+' / 8 '+(rollerPolicy?t('\u00b7 Walzenbest\u00e4tigung','\u00b7 per-roller corroboration'):t('erforderlich','required')),
+            rollerPolicy?'partial-corroboration-marker small':'digit-evidence-failed small'));
+      }else section.append(node('p',t('Erkannte Walzenmitten: ','Detected wheel centers: ')+(frame.center_count===null?'\u2014':frame.center_count)+' / 8 '+((partialPolicy||rollerPolicy)&&!complete?t('\u00b7 Teilbest\u00e4tigung','\u00b7 partial corroboration'):t('erforderlich','required')),
+          (partialPolicy||rollerPolicy)&&!complete?'partial-corroboration-marker small':frame.center_count!==null&&frame.center_count!==8?'digit-evidence-failed small':'muted small'));
       const duplicate=value.frames.some(other=>other!==frame&&other.capture_digest===frame.capture_digest);
       if(duplicate)section.append(node('p',t('Identische Bildbytes innerhalb der Serie.','Identical image bytes within the burst.'),'digit-evidence-failed small'));
       const grid=node('div',undefined,'digit-evidence-grid'),crops=[];
       for(const d of frame.digits){
-        const pass=rawPass(d),assisted=contextPass(d),diff=disagreements.has(d.position),absent=partialPolicy&&!complete&&d.position===7;
-        const card=node('article',undefined,'digit-evidence-card'+(absent?' digit-evidence-card-assisted':(!pass&&!assisted)||diff?' digit-evidence-card-failed':assisted?' digit-evidence-card-assisted':''));
+        const pass=rawPass(d),assisted=contextPass(d),diff=disagreements.has(d.position),absent=partialPolicy&&!complete&&d.position===7,single=rollerPolicy&&rollerPass(d),localGap=rollerPolicy&&!pass&&!single;
+        const card=node('article',undefined,'digit-evidence-card'+((absent||single||localGap)?' digit-evidence-card-assisted':(!pass&&!assisted)||diff?' digit-evidence-card-failed':assisted?' digit-evidence-card-assisted':''));
         const title=node('h4',t('Walze ','Roller ')+(d.position+1));
         const place=node('p','10^'+d.exponent+' m³','muted small');
         const crop=node('div',frame.has_sheet?t('Ausschnitt wird geladen.','Loading crop.'):cropUnavailable,'digit-evidence-crop empty');
@@ -211,10 +251,10 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
         card.append(title,place,crop,node('p',d.candidate===null?'—':String(d.candidate),'digit-evidence-value'));
         card.append(node('p',t('Rohziffer','Raw digit'),'muted small'),
           node('p',t('Rohscore: ','Raw score: ')+score(d.raw_score_ppm),assisted?'context-assisted-marker small':d.raw_score_ppm!==null&&d.raw_score_ppm<RAW_GATE?'digit-evidence-failed small':'small'),
-          node('p',partialPolicy&&complete&&d.position===7?t('Schwelle ≥ 95 / 100','Gate ≥ 95 / 100'):t('Schwelle ≥ 90 / 100','Gate ≥ 90 / 100'),'muted small'),
+          node('p',(single||partialPolicy&&complete&&d.position===7)?t('Schwelle ≥ 95 / 100','Gate ≥ 95 / 100'):t('Schwelle ≥ 90 / 100','Gate ≥ 90 / 100'),'muted small'),
           node('p',t('Mitten-Score: ','Center score: ')+score(d.center_presence_ppm),d.center_presence_ppm!==null&&d.center_presence_ppm<PRESENCE_GATE?'digit-evidence-failed small':'small'),
           node('p',t('Schwelle ≥ 75 / 100','Gate ≥ 75 / 100'),'muted small'));
-        card.append(absent?node('p',t('Walzenmitte fehlt · Ziffer nicht beobachtet','Wheel center absent · digit not observed'),'partial-corroboration-marker small'):node('p',(pass?'✓ ':assisted?'':'! ')+translated(digitReasons,d.reason),assisted?'context-assisted-marker small':pass?'digit-evidence-pass small':'digit-evidence-failed small'));
+        card.append(single||localGap?node('p',translated(digitReasons,d.reason),'partial-corroboration-marker small'):absent?node('p',t('Walzenmitte fehlt · Ziffer nicht beobachtet','Wheel center absent · digit not observed'),'partial-corroboration-marker small'):node('p',(pass?'✓ ':assisted?'':'! ')+translated(digitReasons,d.reason),assisted?'context-assisted-marker small':pass?'digit-evidence-pass small':'digit-evidence-failed small'));
         if(assisted)card.append(node('p',t('Kontext: Rohscore > 50 / 100 und < 90 / 100','Context: raw score > 50 / 100 and < 90 / 100'),'muted small'));
         if(d.center_presence_ppm!==null&&d.center_presence_ppm<PRESENCE_GATE)card.append(node('p',t('Mitten-Score unter der Schwelle.','Center score below threshold.'),'digit-evidence-failed small'));
         if(d.raw_score_ppm!==null&&d.raw_score_ppm<RAW_GATE&&d.reason!=='low_raw_score'&&!assisted)card.append(node('p',t('Rohscore unter der Schwelle.','Raw score below threshold.'),'digit-evidence-failed small'));

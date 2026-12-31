@@ -5,6 +5,7 @@ const reasonLabels={
   window_digit_uncertain:['Ziffer im Fenster unsicher','Window digit uncertain'],
   window_phase_uncertain:['Walzenphase im Fenster unsicher','Window phase uncertain'],
   window_digit_phase_disagree:['Ziffer und Walzenphase widersprüchlich','Window digit and phase disagree'],
+  window_center_offset_invalid:['Walzenmitte außerhalb der gültigen Rasterzelle','Wheel center outside valid grid cell'],
   window_center_ambiguous:['Walzenmitte nicht eindeutig','Window center ambiguous'],
   phase_engine_unavailable:['Lokales Phasenmodell nicht verfügbar','Local phase model unavailable'],
   insufficient_contrast:['Zu wenig Kontrast','Insufficient contrast'],
@@ -272,3 +273,5 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
   });
   return panel;
 }
+
+export const V2_ROLLER_POLICY="own-window-rollover-v2-static-burst-roller-corroboration-v1";

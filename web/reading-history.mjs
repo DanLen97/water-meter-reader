@@ -1,4 +1,4 @@
-import {V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from "./recognition-diagnostic.mjs";
+import {V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY,V2_ROLLER_POLICY} from "./recognition-diagnostic.mjs";
 import {readingChart} from "./reading-chart.mjs";
 // Read-only presentation: never promote candidate values or manual baselines to accepted history.
 const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -31,10 +31,11 @@ export function acceptedEvent(value){
   const {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision}=value;
   // Older durable events remain valid but must never acquire a fabricated
   // operational provenance tag from model status or a malformed field.
-  const contextual=value.operational_policy_id===V2_CONTEXT_POLICY&&value.context_assisted===true&&value.partial_corroboration!==true;
-  const partial=value.operational_policy_id===V2_PARTIAL_POLICY&&value.partial_corroboration===true&&value.context_assisted!==true;
-  const operational_policy_id=value.operational_policy_id===V2_OPERATIONAL_POLICY&&value.context_assisted!==true&&value.partial_corroboration!==true?V2_OPERATIONAL_POLICY:contextual?V2_CONTEXT_POLICY:partial?V2_PARTIAL_POLICY:null;
-  return {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision,...(operational_policy_id?{operational_policy_id}:{}),...(contextual?{context_assisted:true}:{}),...(partial?{partial_corroboration:true}:{})};
+  const contextual=value.operational_policy_id===V2_CONTEXT_POLICY&&value.context_assisted===true&&value.partial_corroboration!==true&&value.roller_corroboration!==true;
+  const partial=value.operational_policy_id===V2_PARTIAL_POLICY&&value.partial_corroboration===true&&value.context_assisted!==true&&value.roller_corroboration!==true;
+  const roller=value.operational_policy_id===V2_ROLLER_POLICY&&value.roller_corroboration===true&&value.context_assisted!==true&&value.partial_corroboration!==true;
+  const operational_policy_id=value.operational_policy_id===V2_OPERATIONAL_POLICY&&value.context_assisted!==true&&value.partial_corroboration!==true&&value.roller_corroboration!==true?V2_OPERATIONAL_POLICY:contextual?V2_CONTEXT_POLICY:partial?V2_PARTIAL_POLICY:roller?V2_ROLLER_POLICY:null;
+  return {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision,...(operational_policy_id?{operational_policy_id}:{}),...(contextual?{context_assisted:true}:{}),...(partial?{partial_corroboration:true}:{}),...(roller?{roller_corroboration:true}:{})};
 }
 export function attemptEvent(value){
   if(!identity(value)||!epoch(value.completed_at_ms)||!['accepted','rejected','provisional','failed'].includes(value.status)||typeof value.reason!=='string'||! /^[a-z0-9_]{1,64}$/.test(value.reason)||
@@ -46,8 +47,8 @@ export function attemptEvent(value){
   const {observation_id,status,reason,candidate_raw_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic}=value;
   // These additive presentation fields are optional, not acceptance gates.
   const duration_ms=integer(value.duration_ms)?value.duration_ms:null;
-  const context_assisted=status==='accepted'&&reason==='coherent_complete_burst'&&value.context_assisted===true&&value.partial_corroboration!==true;
-  const partial_corroboration=status==='accepted'&&reason==='coherent_complete_burst'&&value.partial_corroboration===true&&value.context_assisted!==true;
+  const context_assisted=status==='accepted'&&reason==='coherent_complete_burst'&&value.context_assisted===true&&value.partial_corroboration!==true&&value.roller_corroboration!==true;
+  const partial_corroboration=status==='accepted'&&reason==='coherent_complete_burst'&&value.partial_corroboration===true&&value.context_assisted!==true&&value.roller_corroboration!==true;
   // All three values are one optional proof summary. Never substitute a full
   // burst score or infer the missing class from the complete capture.
   const validPartialProof=partial_corroboration&&value.model_score_ppm==null&&value.context_raw_score_ppm==null&&
@@ -56,8 +57,17 @@ export function attemptEvent(value){
     integer(value.complete_capture_index,1);
   const partialProof=validPartialProof?{partial_raw_score_ppm:value.partial_raw_score_ppm,complete_last_score_ppm:value.complete_last_score_ppm,complete_capture_index:value.complete_capture_index}:null;
   const context_raw_score_ppm=context_assisted&&value.model_score_ppm==null&&integer(value.context_raw_score_ppm,899999)&&value.context_raw_score_ppm>500000?value.context_raw_score_ppm:null;
-  const model_score_ppm=value.partial_corroboration!==true&&!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
-  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
+  const roller_corroboration=status==='accepted'&&reason==='roller_corroborated_burst'&&value.roller_corroboration===true&&value.context_assisted!==true&&value.partial_corroboration!==true&&candidate_raw_m3===null;
+  const sources=value.roller_sources;
+  const validRollerProof=roller_corroboration&&value.model_score_ppm==null&&value.context_raw_score_ppm==null&&value.partial_raw_score_ppm==null&&
+    integer(value.roller_raw_score_ppm,1000000)&&value.roller_raw_score_ppm>500000&&
+    integer(value.roller_last_score_ppm,1000000)&&value.roller_last_score_ppm>=900000&&value.roller_last_score_ppm>=value.roller_raw_score_ppm&&
+    integer(value.roller_observation_index,1)&&Array.isArray(sources)&&sources.length===8&&sources.every(v=>[1,2,3].includes(v))&&
+    sources.filter(v=>v===3).length>=6&&sources.some(v=>v!==3)&&(sources[7]===1?value.roller_observation_index===0:value.roller_observation_index===1)&&
+    (sources[7]===3||value.roller_last_score_ppm>=950000);
+  const rollerProof=validRollerProof?{roller_raw_score_ppm:value.roller_raw_score_ppm,roller_last_score_ppm:value.roller_last_score_ppm,roller_observation_index:value.roller_observation_index,roller_sources:sources.slice()}:null;
+  const model_score_ppm=value.roller_corroboration!==true&&value.partial_corroboration!==true&&!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
+  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(roller_corroboration?{roller_corroboration:true,...(rollerProof??{})}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
 }
 function envelope(value,meter){if(!object(value)||typeof meter!=='string'||!idPattern.test(meter)||value.meter_id!==meter)throw new Error('mismatched meter history');}
 const futureScheduleStates=new Set(['scheduled','retry_wait','corroboration_wait']);
@@ -98,7 +108,7 @@ export function historySnapshot(value,meter){
 }
 const reasons={
  camera_timeout:['Zeitlimit der Kamera erreicht','Camera timed out'],camera_busy:['Kamera beschäftigt','Camera busy'],camera_connection:['Kamera nicht erreichbar','Camera connection failed'],camera_auth:['Kamera-Anmeldung fehlgeschlagen','Camera authentication failed'],camera_http:['Kamera lieferte einen HTTP-Fehler','Camera HTTP error'],image_invalid:['Ungültiges Bild','Invalid image'],image_size:['Bild zu groß','Image too large'],image_type:['Nicht unterstütztes Bildformat','Unsupported image format'],capture_error:['Bildaufnahme fehlgeschlagen','Capture failed'],capture_timeout:['Bildaufnahme dauerte zu lange','Capture timed out'],prepare_error:['Versuch konnte nicht vorbereitet werden','Attempt preparation failed'],prepare_timeout:['Vorbereitung dauerte zu lange','Attempt preparation timed out'],snapshot_stale:['Konfigurationsstand nicht mehr aktuell','Configuration snapshot stale'],configuration_review_required:['Konfiguration erneut prüfen','Configuration review required'],invalid_frame:['Ungültiges Einzelbild','Invalid frame'],evaluation_error:['Auswertung fehlgeschlagen','Evaluation failed'],evaluation_timeout:['Auswertung dauerte zu lange','Evaluation timed out'],invalid_evidence:['Ungültige Erkennungsevidenz','Invalid recognition evidence'],invalid_evaluation:['Ungültiges Auswertungsergebnis','Invalid evaluation'],scheduler_error:['Zeitplanung fehlgeschlagen','Scheduler error'],
- coherent_complete_burst:['Bestätigte Bildserie','Coherent complete burst'],burst_reading_disagreement:['Bildserie zeigt unterschiedliche Zählerstände','Burst shows different meter readings'],manual_baseline_required:['Manueller Ausgangswert erforderlich','Manual baseline required'],invalid_baseline:['Ungültiger Ausgangswert','Invalid baseline'],configuration_changed:['Konfiguration geändert','Configuration changed'],clock_unverified:['Zeitbasis nicht für bestätigte Messungen qualifiziert','Time basis not qualified for confirmed readings'],invalid_attempt:['Ungültiger Versuch','Invalid attempt'],incomplete_burst:['Bildserie unvollständig','Incomplete burst'],wrong_capture_identity:['Falsche Bildzuordnung','Capture identity mismatch'],invalid_capture_metadata:['Ungültige Bildmetadaten','Invalid capture metadata'],replayed_capture:['Wiederverwendetes Bild','Reused capture'],nonmonotonic_capture:['Bildreihenfolge ungültig','Invalid capture order'],captures_too_close:['Bilder zu dicht aufeinander','Captures too close'],burst_too_long:['Bildserie zu lang','Burst too long'],stale_capture:['Bild nicht aktuell','Stale capture'],uncertain_alignment:['Ausrichtung unsicher','Uncertain alignment'],uncertain_carry:['Ziffernübertrag unsicher','Uncertain carry'],missing_duplicate_or_foreign_region:['Ausschnitte ungültig oder fehlen','Invalid or missing regions'],unresolved_region:['Ausschnitt nicht eindeutig','Unresolved region'],invalid_region_contribution:['Ungültiger Stellenwert','Invalid region contribution'],insufficient_region_confidence:['Erkennung zu unsicher','Insufficient recognition quality'],backward_without_capacity:['Rückläufiger Stand ohne Überlaufgrenze','Backward reading without rollover capacity'],max_flow_exceeded:['Maximaler Durchfluss überschritten','Maximum flow exceeded'],unwitnessed_or_false_rollover:['Überlauf nicht bestätigt','Rollover not confirmed'],ambiguous_unobserved_wrap_count:['Anzahl Überläufe unklar','Number of rollovers unknown'],cumulative_overflow:['Gesamtstand außerhalb des Wertebereichs','Cumulative value out of range'],long_gap_requires_corroboration:['Lange Pause: weitere Bestätigung nötig','Long gap: further corroboration needed'],long_gap_wrap_requires_separate_proof:['Überlauf nach langer Pause unbestätigt','Rollover after long gap unconfirmed']
+ coherent_complete_burst:['Bestätigte Bildserie','Coherent complete burst'],roller_corroborated_burst:['Walzen einzeln bestätigt','Rollers individually corroborated'],burst_reading_disagreement:['Bildserie zeigt unterschiedliche Zählerstände','Burst shows different meter readings'],manual_baseline_required:['Manueller Ausgangswert erforderlich','Manual baseline required'],invalid_baseline:['Ungültiger Ausgangswert','Invalid baseline'],configuration_changed:['Konfiguration geändert','Configuration changed'],clock_unverified:['Zeitbasis nicht für bestätigte Messungen qualifiziert','Time basis not qualified for confirmed readings'],invalid_attempt:['Ungültiger Versuch','Invalid attempt'],incomplete_burst:['Bildserie unvollständig','Incomplete burst'],wrong_capture_identity:['Falsche Bildzuordnung','Capture identity mismatch'],invalid_capture_metadata:['Ungültige Bildmetadaten','Invalid capture metadata'],replayed_capture:['Wiederverwendetes Bild','Reused capture'],nonmonotonic_capture:['Bildreihenfolge ungültig','Invalid capture order'],captures_too_close:['Bilder zu dicht aufeinander','Captures too close'],burst_too_long:['Bildserie zu lang','Burst too long'],stale_capture:['Bild nicht aktuell','Stale capture'],uncertain_alignment:['Ausrichtung unsicher','Uncertain alignment'],uncertain_carry:['Ziffernübertrag unsicher','Uncertain carry'],missing_duplicate_or_foreign_region:['Ausschnitte ungültig oder fehlen','Invalid or missing regions'],unresolved_region:['Ausschnitt nicht eindeutig','Unresolved region'],invalid_region_contribution:['Ungültiger Stellenwert','Invalid region contribution'],insufficient_region_confidence:['Erkennung zu unsicher','Insufficient recognition quality'],backward_without_capacity:['Rückläufiger Stand ohne Überlaufgrenze','Backward reading without rollover capacity'],max_flow_exceeded:['Maximaler Durchfluss überschritten','Maximum flow exceeded'],unwitnessed_or_false_rollover:['Überlauf nicht bestätigt','Rollover not confirmed'],ambiguous_unobserved_wrap_count:['Anzahl Überläufe unklar','Number of rollovers unknown'],cumulative_overflow:['Gesamtstand außerhalb des Wertebereichs','Cumulative value out of range'],long_gap_requires_corroboration:['Lange Pause: weitere Bestätigung nötig','Long gap: further corroboration needed'],long_gap_wrap_requires_separate_proof:['Überlauf nach langer Pause unbestätigt','Rollover after long gap unconfirmed']
 };
 export const reasonText=(reason,language='en')=>(Object.hasOwn(reasons,reason)?reasons[reason]:['Unbekannter Grund','Unknown reason'])[language==='de'?0:1];
 
@@ -155,6 +165,14 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const partialProof=(r,a)=>partialMatches(r,a)&&integer(a.partial_raw_score_ppm,1000000)?{partial_raw_score_ppm:a.partial_raw_score_ppm,complete_last_score_ppm:a.complete_last_score_ppm,complete_capture_index:a.complete_capture_index}:null;
   const partialScoreText=p=>t('Min. Rohscore (15 Ziffern): ','Min. raw score (15 digits): ')+formattedRawScore(p.partial_raw_score_ppm);
   const partialCaptureText=p=>t('Vollständige Aufnahme ','Complete capture ')+(p.complete_capture_index+1)+t(' · letzte Walze: ',' · last roller: ')+formattedRawScore(p.complete_last_score_ppm);
+  const rollerLabel=t('Walzenbestätigung','Per-roller corroboration');
+  const rollerExplanation=t('Zwei Aufnahmen bestätigen einzelne Walzen; nur tatsächlich sicher beobachtete Ziffern und physikalisch unveränderliche höhere Stellen werden kombiniert. Keine fehlende Ziffer wird als beobachtet dargestellt.','Two captures corroborate individual rollers; only securely observed digits and physically invariant higher places are combined. Missing digits are not represented as observed.');
+  const rollerMarker=(label=rollerLabel)=>{const el=node('span',label,'partial-corroboration-marker');el.title=rollerExplanation;return el;};
+  const isRoller=r=>r?.operational_policy_id===V2_ROLLER_POLICY&&r.roller_corroboration===true;
+  const rollerMatches=(r,a)=>isRoller(r)&&a?.status==='accepted'&&a.roller_corroboration===true&&a.observation_id===r.observation_id;
+  const rollerProof=(r,a)=>rollerMatches(r,a)&&integer(a.roller_raw_score_ppm,1000000)?{roller_raw_score_ppm:a.roller_raw_score_ppm,roller_last_score_ppm:a.roller_last_score_ppm,roller_observation_index:a.roller_observation_index,roller_sources:a.roller_sources}:null;
+  const rollerScoreText=p=>t('Min. Rohscore: ','Min. raw score: ')+formattedRawScore(p.roller_raw_score_ppm);
+  const rollerCaptureText=p=>t('Letzte Walze: Aufnahme ','Last roller: capture ')+(p.roller_observation_index+1)+' · '+formattedRawScore(p.roller_last_score_ppm);
   const formattedRawScore=score=>new Intl.NumberFormat(locale,{maximumFractionDigits:4}).format(score/10000)+' / 100';
   function updateManualButton(){
     if(!manualButton)return;
@@ -273,6 +291,12 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       const raw=contextScore(r,a);if(raw!==null)provenance.append(node('span',t('Niedrigster Rohscore: ','Minimum raw score: ')+formattedRawScore(raw),'small'));
       last.append(provenance);
     }
+    if(isRoller(r)){
+      const provenance=node('p',undefined,'partial-corroboration-summary');
+      provenance.append(rollerMarker(rollerMatches(r,a)?rollerLabel:t('Letzte bestätigte Messung: ','Last confirmed: ')+rollerLabel));
+      const proof=rollerProof(r,a);if(proof)provenance.append(node('span',rollerScoreText(proof),'small'));
+      last.append(provenance);
+    }
     if(isPartial(r)){
       const provenance=node('p',undefined,'partial-corroboration-summary');
       provenance.append(partialMarker(partialMatches(r,a)?partialLabel:t('Letzte bestätigte Messung: ','Last confirmed: ')+partialLabel));
@@ -329,7 +353,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
         if(!live())return;
         await showAttemptEvidence({target:destination,meterId,observationId:attempt.observation_id,resourceUrl,language,
           calibrationRevision:reading?.calibration_revision??null,acquisitionRevision:reading?.acquisition_revision??null,
-          expectedPolicy:reading?.operational_policy_id??null,contextRawScore:contextScore(reading,attempt),partialProof:partialProof(reading,attempt),
+          expectedPolicy:reading?.operational_policy_id??null,contextRawScore:contextScore(reading,attempt),partialProof:partialProof(reading,attempt),rollerProof:rollerProof(reading,attempt),
           attemptReason:attempt.reason,attemptReasonLabel:reasonText(attempt.reason,language),isCurrent:live,signal:session.signal});
       }catch{if(live())destination.replaceChildren(node('p',unavailable,'muted small'));}
     });
@@ -341,7 +365,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     row.open=previous?.open===true;
     const clock=new Intl.DateTimeFormat(locale,{timeStyle:'short'});
     const header=node('summary');header.append(node('time',clock.format(new Date(date)),'history-time muted'));
-    const acceptedStatus=r?{status:'accepted',reason:'coherent_complete_burst',optical_hint_m3:null}:a;
+    const acceptedStatus=r?{status:'accepted',reason:isRoller(r)?'roller_corroborated_burst':'coherent_complete_burst',optical_hint_m3:null}:a;
     const eventBadge=!r&&a.status==='accepted'?node('span',t('Bestätigter Versuch (Messwert nicht verfügbar)','Accepted attempt (reading unavailable)'),'history-status is-neutral'):badge(acceptedStatus);
     // Only a matching attempt supplies its reason. Never manufacture an
     // acceptance reason for a historical reading whose attempt was pruned.
@@ -349,6 +373,8 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     header.append(eventBadge,node('span',reason,'history-reason muted'));
     if(r?.context_assisted)header.append(contextMarker());
     if(isPartial(r))header.append(partialMarker());
+    if(isRoller(r))header.append(rollerMarker());
+    const roller=rollerProof(r,a);if(roller){const label=node('span',rollerScoreText(roller),'history-model-score partial-corroboration-marker');label.title=rollerExplanation;header.append(label);}
     const partial=partialProof(r,a);if(partial){const label=node('span',partialScoreText(partial),'history-model-score partial-corroboration-marker');label.title=partialExplanation;header.append(label);}
     const assistedScore=contextScore(r,a);
     if(assistedScore!==null){const label=node('span',t('Rohscore min. ','Min. raw score ')+formattedRawScore(assistedScore),'history-model-score context-assisted-marker');label.title=contextExplanation;header.append(label);}
@@ -362,7 +388,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     header.append(node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
     const chevron=node('span',undefined,'history-chevron');chevron.setAttribute('aria-hidden','true');header.append(chevron);
     row.append(header);
-    if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if([V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY].includes(r.operational_policy_id))detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));if(r.context_assisted)detail.append(node('p',contextExplanation,'muted small'));if(isPartial(r)){if(partial)detail.append(node('p',partialCaptureText(partial),'small'));detail.append(node('p',partialExplanation,'muted small'));}row.append(detail);}
+    if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if([V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY,V2_ROLLER_POLICY].includes(r.operational_policy_id))detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));if(r.context_assisted)detail.append(node('p',contextExplanation,'muted small'));if(isPartial(r)){if(partial)detail.append(node('p',partialCaptureText(partial),'small'));detail.append(node('p',partialExplanation,'muted small'));}if(isRoller(r)){if(roller){detail.append(node('p',rollerCaptureText(roller),'small'));detail.append(node('p',t('Walzenquellen (Aufnahme 1 / 2 / beide): ','Roller sources (capture 1 / 2 / both): ')+roller.roller_sources.map(v=>v===3?t('beide','both'):String(v)).join(' · '),'small'));}detail.append(node('p',rollerExplanation,'muted small'));}row.append(detail);}
     if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a,previous?.querySelector('.attempt-images')?.dataset.imagesOpen==='true'));}
     row.append(digitEvidenceDetails(row,a,r));
     return row;

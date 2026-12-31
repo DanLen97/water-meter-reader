@@ -24,6 +24,17 @@ class WindowRegion:
 
 
 @dataclass(frozen=True)
+class InvalidPeak:
+    """Actual invalid localization, never a matched optical digit."""
+    index: int
+    offset: float
+    presence: float
+    raw_class: int | None
+    raw_score: float | None
+    raw_reason: str | None
+
+
+@dataclass(frozen=True)
 class WindowDiagnosticObservation:
     """Optical observation, not a reading; raw digits never infer mechanical phase."""
     region_id: str
@@ -39,6 +50,30 @@ class WindowDiagnosticObservation:
     # Neither field enters the existing operational acceptance gate.
     raw_top_score: float | None = None
     raw_reason: str | None = None
+    invalid_peak: InvalidPeak | None = None
+    center_offset: float | None = None
+
+
+def _localized_invalid_peak(regions, index, offset):
+    """Only slight overruns completely within one region's central band.
+
+    Neither the nominal nor shifted coordinate is clamped. A wrong-cell
+    prediction is not a matched center and cannot yield a digit.
+    """
+    if type(index) is not int or not 0 <= index < 96 or not math.isfinite(offset) or not .5 < abs(offset) <= .51:
+        return None
+    nominal=(index+.5)*4
+    actual=(index+.5+offset)*4
+    # Both points must belong to exactly the same distinct calibrated box.
+    def containing(x):
+        return [r for r in regions if r.left <= x < r.right]
+    a,b=containing(nominal),containing(actual)
+    if len(a)!=1 or a!=b:return None
+    region=a[0]
+    middle=(region.left+region.right)/2
+    if max(abs(nominal-middle),abs(actual-middle)) > .35*(region.right-region.left):
+        return None
+    return region
 
 
 def _unreadable(reason):
@@ -268,6 +303,7 @@ class WindowDiagnosticModel:
             return all_rejected("phase_engine_unavailable")
         presence = outputs["presence"]
         centers = []
+        invalid = []
         for i in range(96):
             # Equal neighboring maxima deliberately remain separate ambiguous
             # detections rather than silently selecting the strongest one.
@@ -276,28 +312,49 @@ class WindowDiagnosticModel:
                 continue
             offset = float(outputs["center_offset"][i])
             if not -.5 <= offset <= .5:
-                # Malformed localization evidence cannot silently be discarded
-                # to make a competing center look unambiguous.
+                region=_localized_invalid_peak(regions,i,offset)
+                if region is None:return all_rejected("window_center_ambiguous")
+                raw_candidate,raw_confidence,raw_top_score,raw_reason=_raw_class(outputs["digit"][:,i])
+                invalid.append((region,InvalidPeak(i,offset,_sigmoid(presence[i]),raw_candidate,raw_top_score,raw_reason)))
+            else:
+                centers.append((i+.5+offset, i))
+        # A local recovery is allowed only for eight rollers with exactly
+        # eight accounted-for peaks, one per region, one invalid.
+        invalid_by_id={}
+        if invalid:
+            if len(regions)!=8 or len(invalid)!=1 or len(centers)!=7:
                 return all_rejected("window_center_ambiguous")
-            centers.append((i+.5+offset, i))
+            region,peak=invalid[0]
+            for r in regions:
+                matches=[x for x,i in centers if r.left<=x*4<r.right]
+                if r==region:
+                    if matches:return all_rejected("window_center_ambiguous")
+                elif len(matches)!=1 or abs(matches[0]*4-(r.left+r.right)/2)>.35*(r.right-r.left):
+                    return all_rejected("window_center_ambiguous")
+            invalid_by_id[region.region_id]=peak
         result = []
         for region in regions:
             span = region.right-region.left
             middle = (region.left+region.right)/2
             matching = [(center*4, i) for center,i in centers if region.left <= center*4 < region.right]
             raw_candidate = raw_confidence = center_presence = center_index = raw_top_score = raw_reason = None
-            if len(matching) > 1:
+            center_offset=None
+            invalid_peak=invalid_by_id.get(region.region_id)
+            if invalid_peak is not None:
+                evidence=_unreadable("window_center_offset_invalid")
+            elif len(matching) > 1:
                 evidence = _unreadable("window_center_ambiguous")
             elif len(matching) != 1 or abs(matching[0][0]-middle) > .35*span:
                 evidence = _unreadable("window_center_unmatched")
             else:
                 i = matching[0][1]
                 center_presence,center_index = _sigmoid(presence[i]),i
+                center_offset=float(outputs["center_offset"][i])
                 evidence = _phase_evidence(outputs["digit"][:,i],outputs["phase"][:,i])
                 raw_candidate,raw_confidence,raw_top_score,raw_reason = _raw_class(outputs["digit"][:,i])
             result.append(WindowDiagnosticObservation(region.region_id,region.exponent,evidence,
-                                                       raw_candidate,raw_confidence,center_presence,center_index,len(centers),
-                                                       raw_top_score,raw_reason))
+                                                       raw_candidate,raw_confidence,center_presence,center_index,len(centers)+len(invalid),
+                                                       raw_top_score,raw_reason,invalid_peak,center_offset))
         return tuple(result)
 
 

@@ -20,7 +20,7 @@ from reader.images import verify_jpeg
 from reader.learning_export import export_learning
 import reader.learning_export as exporting
 from reader.learning_store import canonical, create_learning_tables
-from reader.operational_identity import V2_OPERATIONAL_POLICY
+from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_ROLLER_POLICY
 from reader.store import SEED_ID, Store
 
 
@@ -92,6 +92,19 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
             messages.append(message)
         await response({"type":"http","method":"GET","asgi":{"version":"3.0","spec_version":"2.4"},"headers":[]},receive,send)
         return b"".join(m.get("body",b"") for m in messages if m["type"]=="http.response.body")
+
+    async def test_confirmed_roller_provenance_export_is_actual_image_and_explicit_label_only(self):
+        chosen,_,image=self.insert()
+        with self.store.connect() as db:
+            db.execute("UPDATE learning_examples SET provenance=?,attempt_reason=?,suggested_ml=NULL,normal_total_ml=NULL WHERE id=?",
+                (V2_ROLLER_POLICY.policy_id,"roller_corroborated_burst",chosen))
+        content=await self.body(self.export())
+        with zipfile.ZipFile(io.BytesIO(content)) as archive:
+            self.assertEqual(archive.read(f"images/{chosen}.jpg"),image.data)
+            entry=json.loads(archive.read("manifest.jsonl"))
+            self.assertEqual(entry["operational_policy_id"],V2_ROLLER_POLICY.policy_id)
+            self.assertEqual(entry["attempt_reason"],"roller_corroborated_burst")
+            self.assertEqual(entry["label_m3"],"2.4")
 
     async def test_only_confirmed_corrected_exact_original_and_manifest(self):
         chosen, observation, image = self.insert()

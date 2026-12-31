@@ -168,3 +168,17 @@ test('partial provenance is exact and actual observed scores stay distinct from 
   for(const v of [{...attempt,status:'rejected'},{...attempt,reason:'invalid_attempt'},{...attempt,context_assisted:true},{...attempt,partial_corroboration:false}])
     assert.equal(attemptEvent(v).partial_corroboration,undefined);
 });
+
+test('roller marker and true raw scores require exact accepted provenance, source masks and selected last frame',()=>{
+  const policy='own-window-rollover-v2-static-burst-roller-corroboration-v1';
+  const event={...accepted,operational_policy_id:policy,roller_corroboration:true};
+  const attempt={...rejected,observation_id:observation,status:'accepted',reason:'roller_corroborated_burst',candidate_raw_m3:null,quality_ppm:null,roller_corroboration:true,roller_raw_score_ppm:731058,roller_last_score_ppm:970001,roller_observation_index:0,roller_sources:[2,3,3,3,3,3,3,1]};
+  const parsed=readingSnapshot({...snapshot,last_accepted:event,latest_attempt:attempt},meter);
+  assert.equal(parsed.last_accepted.roller_corroboration,true);
+  assert.equal(parsed.latest_attempt.roller_raw_score_ppm,731058);
+  assert.equal(parsed.latest_attempt.model_score_ppm,null);
+  for(const changes of [{roller_observation_index:1},{roller_sources:Array(8).fill(3)},{roller_last_score_ppm:949999},{model_score_ppm:990000},{roller_raw_score_ppm:500000}])
+    assert.equal(attemptEvent({...attempt,...changes}).roller_raw_score_ppm,undefined);
+  assert.equal(attemptEvent({...attempt,status:'rejected'}).roller_corroboration,undefined);
+  assert.equal(readingSnapshot({...snapshot,last_accepted:{...event,operational_policy_id:V2_PARTIAL_POLICY}},meter).last_accepted.roller_corroboration,undefined);
+});

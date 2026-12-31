@@ -18,7 +18,7 @@ from reader.consensus import Reason,Status
 from reader.host_clock import HostClockSampler
 from reader.images import verify_jpeg
 from reader.model_package import OUTPUT_SHAPES,WindowModelSpec
-from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY
+from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY
 from reader.reading_store import AttemptFence,ReadingStore
 from reader.scheduler_runtime import AcquisitionRuntime,WindowOperationalVision
 from reader.scheduler import SchedulerLimits
@@ -42,10 +42,10 @@ def synthetic(n):
 
 
 class EightDigitSession(SyntheticSession):
-    def __init__(self,*,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,weak_place=7,missing_call=3,missing_place=7,disagree_place=7):
+    def __init__(self,*,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,weak_place=7,missing_call=3,missing_place=7,disagree_place=7,roller_faults=()):
         super().__init__();self.disagree,self.transition,self.low=disagree,transition,low
         self.unknown,self.missing,self.ambiguous=unknown,missing,ambiguous
-        self.weak_place=weak_place;self.missing_call=missing_call;self.missing_place=missing_place;self.disagree_place=disagree_place
+        self.roller_faults=roller_faults;self.weak_place=weak_place;self.missing_call=missing_call;self.missing_place=missing_place;self.disagree_place=disagree_place
     def run(self,names,inputs):
         self.calls+=1
         outputs={name:np.full((1,*shape[1:]),-20,dtype=np.float32) for name,shape in OUTPUT_SHAPES.items()}
@@ -63,6 +63,14 @@ class EightDigitSession(SyntheticSession):
                     outputs['digit'][0,10,center]=20
                 if self.ambiguous:outputs['presence'][0,center+2]=20
             if self.missing and self.calls==self.missing_call and i==self.missing_place:outputs['presence'][0,center]=-20
+            for call,place,fault in self.roller_faults:
+                if self.calls!=call or i!=place:continue
+                if fault=="absent":outputs['presence'][0,center]=-20
+                elif fault=="invalid":outputs['center_offset'][0,center]=.5012
+                elif fault=="conflict":
+                    outputs['digit'][0,digit,center]=0;outputs['digit'][0,3,center]=1
+                elif fault=="weak":
+                    outputs['digit'][0,digit,center]=1;outputs['digit'][0,3,center]=0
             # Phase head deliberately diffuse; raw class alone can be used by
             # the reviewed exact static burst policy only, not phase carry.
             if self.transition and self.calls==3 and i==7:
@@ -131,8 +139,8 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
         self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
 
-    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10,missing_call=3,missing_place=7,disagree_place=7,on_capture=None,wait_digit_only=False):
-        session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous,weak_place=weak_place,missing_call=missing_call,missing_place=missing_place,disagree_place=disagree_place)
+    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10,missing_call=3,missing_place=7,disagree_place=7,roller_faults=(),on_capture=None,wait_digit_only=False):
+        session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous,weak_place=weak_place,missing_call=missing_call,missing_place=missing_place,disagree_place=disagree_place,roller_faults=roller_faults)
         artifact=b'synthetic-test-no-real-weights';spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
         model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
         with self.assertRaises(ValueError):WindowOperationalVision(model)
@@ -298,7 +306,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         fence,decision,allowed,_=await self.execute(frame_indexes=(3,4))
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
         anchor=self.readings.last_accepted(METER)
-        variants=({"missing":True,"missing_place":0},  # missing significant place
+        variants=({"missing":True,"missing_place":0,"disagree":True,"disagree_place":1},  # missing significant place + conflicting observation
                   {"missing":True,"ambiguous":True},  # extra/ambiguous detection
                   {"missing":True,"disagree":True,"disagree_place":0},  # conflicting leading raw digit
                   {"missing":True,"low":True,"weak_place":0},  # partially observed leading low score
@@ -311,6 +319,117 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED,(changes,decision))
             self.assertNotIn("last_center_context",record)
             self.assertEqual(self.readings.last_accepted(METER),anchor)
+
+    async def test_roller_both_orders_durable_actual_selected_time_and_no_chaining(self):
+        from reader.reading_store import _context,roller_event_valid
+        from reader.mqtt_settings import MqttSettingsStore
+        from reader.mqtt_runtime import publication_snapshot,MqttRuntime
+        from reader.scheduler import GuardedLease
+        from reader.scheduler_runtime import ClockSample
+        from test_operational_provenance import MockTransport
+        owner=self
+        class CheckedStore(CommittingStore):
+            def record(self,fence,decision,*,lease_check,**kwargs):
+                proof=kwargs.get("roller_context")
+                if proof is not None:
+                    # Actual writer must reject independently even under same
+                    # valid lease and reservation, before the genuine write.
+                    f=proof.frames[0]
+                    variants=(None,replace(proof,clock_verified=False),
+                        replace(proof,prior=replace(proof.prior,observation_id="wrong")),
+                        replace(proof,bounds=((1.,proof.bounds[0][1]),*proof.bounds[1:])),
+                        replace(proof,frames=(replace(f,digest="0"*64),proof.frames[1])),
+                        replace(proof,identity=replace(proof.identity,source="other")))
+                    for forged in variants:
+                        owner.assertFalse(ReadingStore.record(self,fence,decision,lease_check=lease_check,**{**kwargs,"roller_context":forged}))
+                    owner.assertFalse(ReadingStore.record(self,fence,replace(decision,accepted=replace(decision.accepted,observed_at_ms=decision.accepted.observed_at_ms+1)),lease_check=lease_check,**kwargs))
+                return super().record(fence,decision,lease_check=lease_check,**kwargs)
+        self.readings=CheckedStore(self.store)
+        cfg=self.store.get_configuration(METER)
+        op={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**op,"frames_per_attempt":2,"ha_included":True},"confirm_baseline":False})
+        settings=MqttSettingsStore(self.store.path);settings.initialize()
+        settings.patch(settings.public()["revision"],{"url":"mqtt://192.168.10.2","enabled":True})
+        transport=MockTransport()
+        runtime=MqttRuntime(settings,qualified=lambda _:True,operational_identity=V2_OPERATIONAL_POLICY,
+            qualification_lease=lambda:GuardedLease(lambda:True,threading.RLock()),
+            qualification_sample=lambda:ClockSample(0,0,True))
+        def fake_reconcile(settings,reconciler,load,**kwargs):
+            snapshot=load();transport.broker_key=snapshot.authorized_broker
+            transport.gate=lambda:kwargs["send_gate"](snapshot)
+            return reconciler.reconcile(transport,load)
+        def mqtt_snapshot():
+            return next(m for m in publication_snapshot(settings,lambda _:True,operational_identity=V2_OPERATIONAL_POLICY)[1].meters if m.meter_id==METER)
+        self.images.extend([synthetic(i) for i in range(7,15)])
+        _,decision,allowed,_=await self.execute(frame_indexes=(1,2))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        from reader.learning_store import LearningStore
+        learning=LearningStore(self.store);learning_token=learning.configure(METER,0,True)['revision']
+        for index,frames in ((0,(3,4)),(1,(9,10))):
+            self.clock.advance(5)
+            # One locally invalid upper wheel, other independently absent
+            # last wheel. These actual model outputs are complementary.
+            faults=((2+index,0,"invalid"),(3-index,7,"absent"))
+            # Exercise each best-effort child writer serially in this exact
+            # seam test; their production nonwaiting SQLite workers can
+            # legitimately skip on contention. #47 tests actual worker opt-in.
+            with patch.object(AcquisitionRuntime,"_schedule_learning"):
+                fence,decision,allowed,record=await self.execute(frame_indexes=frames,roller_faults=faults)
+            self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+            proof=record["roller_context"]
+            self.assertTrue(learning.collect(fence,self.store.get_configuration(METER),learning_token,self.images[frames[-1]],
+                sequence=fence.last_sequence,captured_at_ms=proof.frames[-1].time_ms,clock_verified=True,
+                completed_at_ms=record["completed_at_ms"],deadline=time.monotonic()+3))
+            self.assertEqual(decision.candidates,())
+            event=self.readings.last_accepted(METER)
+            self.assertEqual(event.provenance,V2_ROLLER_POLICY.serialized)
+            self.assertEqual(event.capture_sequence,fence.first_sequence+index)
+            self.assertEqual(event.observed_at_ms,record["roller_context"].frames[index].time_ms)
+            self.assertEqual(decision.watermark.sequence,fence.last_sequence)
+            self.assertEqual(event.accepted_digests,tuple(self.images[i].digest for i in frames))
+            with self.store.connect() as db:
+                example=db.execute("SELECT provenance,attempt_reason,suggested_ml,normal_total_ml,sha256 FROM learning_examples WHERE observation_id=?",(event.observation_id,)).fetchone()
+                self.assertIsNotNone(example)
+                self.assertEqual(tuple(example),(V2_ROLLER_POLICY.policy_id,Reason.ROLLER_CORROBORATED.value,None,None,self.images[frames[-1]].digest))
+            dto=self.readings.overview(METER)
+            self.assertTrue(dto["last_accepted"]["roller_corroboration"])
+            self.assertIsNone(dto["latest_attempt"]["candidate_raw_m3"])
+            self.assertIsNone(dto["latest_attempt"]["model_score_ppm"])
+            self.assertEqual(dto["latest_attempt"]["roller_observation_index"],index)
+            self.assertEqual(dto["latest_attempt"]["roller_sources"].count(3),6)
+            detail=self.readings.digit_evidence(METER,event.observation_id)
+            self.assertIsNotNone(detail)
+            self.assertEqual(detail["policy_id"],V2_ROLLER_POLICY.policy_id)
+            self.assertTrue(all(f["frame_reason"]=="incomplete" for f in detail["frames"]))
+            invalid=detail["frames"][index]["digits"][0]
+            self.assertEqual(invalid["reason"],"center_offset_invalid")
+            self.assertIsNone(invalid["candidate"]);self.assertIsNone(invalid["raw_score_ppm"])
+            self.assertEqual(detail["frames"][index]["digits"][-1]["reason"],"roller_single_source")
+            self.assertTrue(mqtt_snapshot().publication_allowed)
+            msg=mqtt_snapshot().latest_accepted
+            self.assertEqual(msg.event_sequence,event.capture_sequence)
+            self.assertEqual(int(msg.observed_at.timestamp()*1000),event.observed_at_ms)
+            with patch("reader.mqtt_runtime.reconcile_local",side_effect=fake_reconcile):
+                runtime.tick()
+                self.assertTrue(transport.messages)
+            with self.store.connect() as db:
+                context=_context(db,METER,self.store.get_configuration(METER)["revision"])
+                self.assertTrue(roller_event_valid(db,event,context))
+                db.execute("UPDATE reading_roller_evidence SET proof_sha256=? WHERE observation_id=?",("0"*64,event.observation_id))
+                self.assertFalse(roller_event_valid(db,event,context))
+            self.assertFalse(mqtt_snapshot().publication_allowed)
+            before=len(transport.messages)
+            with patch("reader.mqtt_runtime.reconcile_local",side_effect=fake_reconcile):
+                runtime.tick()
+            self.assertEqual(len(transport.messages),before)
+            if index==0:
+                self.clock.advance(5)
+                fence,decision,allowed,record=await self.execute(frame_indexes=(5,6),roller_faults=faults)
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+                self.assertIsNone(fence.context_latest);self.assertNotIn("roller_context",record)
+                self.clock.advance(5)
+                _,decision,allowed,_=await self.execute(frame_indexes=(7,8))
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
 
     async def test_last_center_both_orders_actual_model_and_durable_no_chaining(self):
         self.readings=CommittingStore(self.store)
