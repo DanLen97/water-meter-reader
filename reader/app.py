@@ -4,6 +4,7 @@ import asyncio
 import logging
 import os
 import re
+import time
 import unicodedata
 from uuid import uuid4
 from pathlib import Path
@@ -27,6 +28,7 @@ from .wheel_phase import WheelPhaseEngine, UnavailableWheelPhaseEngine
 from .window_model import WindowDiagnosticModel, configured_window_model
 from .configuration import ConfigurationConflict
 from .scheduler_runtime import AcquisitionRuntime, WindowDiagnosticVision, system_sample
+from .scheduler import ScheduleStatus
 from .phase_runtime import PhaseVision
 from .mqtt_settings import MqttSettingsStore, mqtt_settings_router
 from .mqtt_runtime import MqttRuntime
@@ -487,9 +489,17 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @app.get("/api/v1/meters/{meter_id}/reading")
     async def get_reading(meter_id: str):
         check_meter_id(meter_id)
-        result=await run_in_threadpool(readings.overview,meter_id)
-        if result is None:
+        snapshot=await run_in_threadpool(readings.overview_context,meter_id)
+        if snapshot is None:
             raise HTTPException(404,"Meter not found")
+        result,revision,enabled=snapshot
+        current=runtime
+        if not enabled:status=ScheduleStatus("paused")
+        elif current is None or result["resume_required"]:status=ScheduleStatus("unavailable")
+        else:status=current.scheduler.schedule_status(meter_id,revision)
+        try:host_utc_ms=time.time_ns()//1_000_000
+        except (OSError,OverflowError):host_utc_ms=None
+        result["schedule"]=status.display(host_utc_ms)
         return result
 
     @app.post("/api/v1/meters/{meter_id}/reading/request-now",status_code=202)

@@ -211,6 +211,22 @@ class MeterStatus:
     consecutive_failures: int
 
 
+@dataclass(frozen=True)
+class ScheduleStatus:
+    """Display-only volatile status, not a capture timestamp or clock evidence."""
+    state: Literal["paused","unavailable","running","due","scheduled","retry_wait","corroboration_wait"]
+    next_attempt_in_ms: int | None = None
+
+    def display(self,host_utc_ms:int|None) -> dict:
+        remaining=self.next_attempt_in_ms
+        projected=None
+        # A host wall clock can be unverified or invalid. Never use the
+        # projection as evidence; preserve the monotonic duration separately.
+        if remaining is not None and type(host_utc_ms) is int and 0<=host_utc_ms<=8_640_000_000_000_000-remaining:
+            projected=host_utc_ms+remaining
+        return {"state":self.state,"next_attempt_at_ms":projected,"next_attempt_in_ms":remaining}
+
+
 @dataclass
 class _Slot:
     plan: MeterPlan
@@ -362,6 +378,39 @@ class Scheduler:
         return {meter_id: MeterStatus(slot.plan.eligible, slot.due_at, meter_id in self._running,
                    slot.retry_index, slot.last_status, slot.last_reason, slot.consecutive_failures)
                 for meter_id, slot in self._slots.items()}
+
+    def schedule_status(self,meter_id:str,generation:int) -> ScheduleStatus:
+        """Read the exact current-generation due slot on the scheduler loop.
+
+        No scheduling side effects or qualification checks are introduced. A
+        target whose due time has arrived may be waiting for bounded capacity;
+        an active attempt cannot predict its completion or subsequent due time.
+        All slot mutations run on this event loop, so no worker lock or await
+        is needed for this read-only snapshot.
+        """
+        slot=self._slots.get(meter_id)
+        if (self._closed or not self._runner_active or slot is None
+                or not slot.plan.eligible or slot.plan.generation!=generation):
+            return ScheduleStatus("unavailable")
+        active=self._running.get(meter_id)
+        if active is not None and active.epoch==slot.epoch and not active.task.done():
+            return ScheduleStatus("running")
+        if slot.due_at is None:return ScheduleStatus("unavailable")
+        try:
+            now=self._clock.now()
+            if (type(now) not in (int,float) or not math.isfinite(now)
+                    or (self._last_now is not None and now<self._last_now)
+                    or not math.isfinite(slot.due_at)):
+                return ScheduleStatus("unavailable")
+        except Exception:return ScheduleStatus("unavailable")
+        # Do not call _now(): a display request must not advance the scheduler's
+        # internal monotonic check or affect acceptance/clock qualification.
+        remaining=slot.due_at-now
+        if remaining<=0:return ScheduleStatus("due")
+        if not math.isfinite(remaining) or remaining>slot.plan.interval_seconds+.001:
+            return ScheduleStatus("unavailable")
+        state="retry_wait" if slot.retry_index else "corroboration_wait" if slot.provisional is not None else "scheduled"
+        return ScheduleStatus(state,math.ceil(remaining*1000))
 
     def _current(self, meter_id: str, epoch: int) -> bool:
         with self._lease_lock:

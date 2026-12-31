@@ -24,7 +24,8 @@ class ReadingApiTests(unittest.TestCase):
             path="/api/v1/meters/"+meter["id"]
             self.assertEqual(client.get(path+"/reading").json(),{
                 "meter_id":meter["id"],"last_accepted":None,"latest_attempt":None,"latest_diagnostic":None,"manual_baseline_m3":"12.345678",
-                "manual_baseline_confirmed":False,"manual_event_id":None,"resume_required":False})
+                "manual_baseline_confirmed":False,"manual_event_id":None,"resume_required":False,
+                "schedule":{"state":"paused","next_attempt_at_ms":None,"next_attempt_in_ms":None}})
             self.assertEqual(client.get(path+"/history").json(),{"meter_id":meter["id"],"readings":[],"attempts":[]})
             conf=client.get(path+"/configuration").json()
             self.assertIs(conf["operation"]["enabled"],False)
@@ -60,7 +61,7 @@ class ReadingApiTests(unittest.TestCase):
             db.execute("PRAGMA user_version=5")
         with TestClient(create_app(fixture.store.path,start_scheduler=False),base_url="http://localhost") as client:
             path="/api/v1/meters/"+METER
-            self.assertEqual(client.get(path+"/reading").json(),before)
+            self.assertEqual(client.get(path+"/reading").json(),{**before,"schedule":{"state":"unavailable","next_attempt_at_ms":None,"next_attempt_in_ms":None}})
             self.assertEqual(client.get(path+"/history").json(),history)
             self.assertIsNone(before["latest_attempt"]["optical_hint_m3"])
             self.assertEqual(client.get(path+"/configuration").json(),config)
