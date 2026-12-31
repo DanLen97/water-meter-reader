@@ -214,7 +214,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     if(!current()||!manualAvailable()||manualPending||pending||!lastSnapshot)return;
     manualPending=true;clearTimeout(timer);manualButton.disabled=true;refresh.disabled=true;
     manualStatus.textContent=t('Diagnose wird angefordert.','Requesting a diagnostic attempt.');
-    const previous=lastSnapshot.latest_attempt?.observation_id??null;
+    let scheduled=false;
     try{
       const config=await request(path+'/configuration');
       if(!current())return; // do not acquire after navigating away during readback
@@ -223,23 +223,31 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       }
       const result=await request(path+'/reading/request-now','POST',{expected_revision:config.revision});
       if(!current())return;
-      if(!object(result)||result.meter_id!==meterId||result.status!=='scheduled')throw new Error('invalid scheduling response');
-      manualStatus.textContent=t('Angefordert. Warte auf einen neuen Versuch.','Requested. Waiting for a new attempt.');
-      // A scheduled request is not an accepted measurement, nor does the
-      // response identify its eventual attempt. Observe only new stored data.
+      if(!object(result)||result.meter_id!==meterId||result.status!=='scheduled'||!Object.hasOwn(result,'anchor_observation_id')||
+        !(result.anchor_observation_id===null||typeof result.anchor_observation_id==='string'&&idPattern.test(result.anchor_observation_id)))throw new Error('invalid scheduling response');
+      const anchor=result.anchor_observation_id?.toLowerCase()??null;
+      scheduled=true;
+      manualStatus.textContent=t('Angefordert. Warte auf einen neu gespeicherten Versuch.','Requested. Waiting for a newer stored attempt.');
+      // The server anchors the latest committed observation at the scheduling
+      // instant. A normal attempt may have completed since our last browser
+      // snapshot. An anchor match is not a newer attempt. Even a different
+      // observation is not necessarily the requested attempt (e.g. after a
+      // configuration change or restart), so never claim completion here.
       const deadline=Date.now()+60000;
       while(current()&&Date.now()<deadline){
         const v=readingSnapshot(await request(path+'/reading'),meterId);
         if(!current())return;
+        if(JSON.stringify(v)!==JSON.stringify(lastSnapshot))overview(v);
         lastSnapshot=v;
-        if(v.latest_attempt&&v.latest_attempt.observation_id!==previous){
-          overview(v);manualStatus.textContent=t('Neuer Versuch angezeigt.','New attempt displayed.');return;
+        if(v.latest_attempt&&v.latest_attempt.observation_id.toLowerCase()!==anchor){
+          manualStatus.textContent=t('Angefordert. Ein neu gespeicherter Versuch ist sichtbar; die Zuordnung zur Anforderung ist nicht bestätigt.','Requested. A newer stored attempt is displayed; it is not confirmed as the requested attempt.');return;
         }
         await new Promise(resolve=>setTimeout(resolve,2000));
       }
-      if(current())manualStatus.textContent=t('Angefordert; noch kein neuer Versuch sichtbar. Prüfe den Messstatus.','Requested; no new attempt visible yet. Refresh the reading status.');
+      if(current())manualStatus.textContent=t('Angefordert; noch kein neu gespeicherter Versuch sichtbar. Prüfe den Messstatus.','Requested; no newer stored attempt visible yet. Refresh the reading status.');
     }catch(error){if(current()){
-      manualStatus.textContent=error?.status===409?t('Anforderung nicht verfügbar. Prüfe die Konfiguration, den laufenden Versuch oder die Zeitplanung.','Request unavailable. Check configuration, an ongoing attempt, or scheduling.'):
+      manualStatus.textContent=scheduled?t('Angefordert; Messstatus konnte nicht geladen werden. Prüfe ihn vor einer weiteren Anforderung.','Requested; reading status could not be loaded. Refresh before requesting again.'):
+        error?.status===409?t('Anforderung nicht verfügbar. Prüfe die Konfiguration, den laufenden Versuch oder die Zeitplanung.','Request unavailable. Check configuration, an ongoing attempt, or scheduling.'):
         t('Anforderung nicht bestätigt. Messstatus prüfen, bevor du es erneut versuchst.','Request not confirmed. Check the reading status before retrying.');
     }}finally{manualPending=false;if(current()){manualButton.disabled=!manualAvailable();refresh.disabled=false;scheduleRefresh();}}
   }

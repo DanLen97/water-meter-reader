@@ -90,7 +90,7 @@ async function fixture(options={}) {
     if(req.method==='POST'&&/^\/api\/v1\/meters\/[^/]+\/reading\/request-now$/.test(url.pathname)){
       const id=url.pathname.split('/')[4],config=configFor(id);const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));manualCalls.push(body);
       if(!config?.operation.enabled||body.expected_revision!==config.revision)return reply(409,{detail:'configuration_conflict'});
-      manualReading=options.manualReading??null;return reply(202,{meter_id:id,status:'scheduled'});
+      const anchor=(manualReading||options.readingData)?.attempt?.observation_id??null;manualReading=options.manualReading??null;return reply(202,{meter_id:id,status:'scheduled',anchor_observation_id:anchor});
     }
     if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/(reading|history)$/.test(url.pathname)){
       const id=url.pathname.split('/')[4],record=meterRecords.get(id);if(!record)return reply(404,{detail:'missing meter'});
@@ -1525,7 +1525,7 @@ test('manual update uses the guarded acquisition endpoint from the actual overvi
     const update=page.getByRole('button',{name:'Jetzt Messwert aktualisieren',exact:true});assert.equal(await update.isEnabled(),true);assert.equal(manualCalls.length,0);
     // Another configuration revision after overview load must be fetched on the explicit click.
     changeMeterName('Renamed while open');
-    await update.click();await page.getByText('Neuer Versuch angezeigt.',{exact:true}).waitFor();
+    await update.click();await page.getByText('Angefordert. Ein neu gespeicherter Versuch ist sichtbar; die Zuordnung zur Anforderung ist nicht bestätigt.',{exact:true}).waitFor();
     assert.match(await page.locator('.attempt-status').innerText(),/Diagnose, nicht bestätigt/);
     assert.deepEqual(manualCalls,[{expected_revision:1}]);assert.equal(calls.length,0);
     const post=requests.find(r=>r.path.endsWith('/reading/request-now'));assert.equal(post?.method,'POST');assert.equal(post.intent,'same-origin');

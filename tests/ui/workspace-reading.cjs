@@ -9,7 +9,7 @@ const hint={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',status:'reject
 const failed={...hint,observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'failed',reason:'camera_timeout',optical_hint_m3:null,completed_at_ms:1798636860000,has_diagnostic:false};
 const accepted={observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',raw_m3:'12.34',total_m3:'1234.56',observed_at_ms:1798636740000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
 function snapshot(attempt,diagnostic){return {meter_id:meter,last_accepted:null,latest_attempt:attempt,latest_diagnostic:diagnostic,manual_baseline_m3:'99.99',manual_baseline_confirmed:false,manual_event_id:null,resume_required:false};}
-async function withPanel({language='en',history=false,reading=snapshot(hint,hint),missingImage=false,manualResult=202,manualReading=null,paused=false,configuration={id:meter,revision:7,operation:{enabled:true}},configurationDelay=0},fn){
+async function withPanel({language='en',history=false,reading=snapshot(hint,hint),missingImage=false,manualResult=202,manualReading=null,manualAnchor=undefined,manualResponse=undefined,paused=false,configuration={id:meter,revision:7,operation:{enabled:true}},configurationDelay=0},fn){
   const prefix='/api/hassio_ingress/synthetic-reading',requests=[];let current=reading;
   const script=await fs.readFile(path.join(__dirname,'../../web/reading-history.mjs'));
   const style=await fs.readFile(path.join(__dirname,'../../web/styles.css'));
@@ -21,7 +21,7 @@ async function withPanel({language='en',history=false,reading=snapshot(hint,hint
     if(local==='/styles.css'){res.writeHead(200,{'Content-Type':'text/css'});return res.end(style);}
     if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><link rel=stylesheet href=./styles.css><link rel=icon href="data:,"><main></main><script type=module>import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:${history},paused:${paused},resourceUrl,request:async(p,method='GET',data)=>{const r=await fetch(resourceUrl(p),{method,...(data?{body:JSON.stringify(data)}:{})});if(!r.ok){const e=new Error('test response');e.status=r.status;throw e;}return r.json()}}));</script>`);}
     if(local.endsWith('/configuration')&&req.method==='GET'){return setTimeout(()=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(configuration));},configurationDelay);}
-    if(local.endsWith('/request-now')&&req.method==='POST'){let body='';req.on('data',v=>body+=v);return req.on('end',()=>{requests.findLast(x=>x.path===url.pathname).body=JSON.parse(body);if(manualReading)current=manualReading;res.writeHead(manualResult,{'Content-Type':'application/json'});res.end(JSON.stringify({meter_id:meter,status:'scheduled'}));});}
+    if(local.endsWith('/request-now')&&req.method==='POST'){let body='';req.on('data',v=>body+=v);return req.on('end',()=>{requests.findLast(x=>x.path===url.pathname).body=JSON.parse(body);const anchor=manualAnchor===undefined?current.latest_attempt?.observation_id??null:manualAnchor;if(manualReading)current=manualReading;res.writeHead(manualResult,{'Content-Type':'application/json'});res.end(JSON.stringify(manualResponse===undefined?{meter_id:meter,status:'scheduled',anchor_observation_id:anchor}:manualResponse));});}
     if(local.endsWith('/reading')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify(current));}
     if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:[accepted],attempts:[hint,failed]}));}
     if(local.includes('/diagnostic/')&&!missingImage){res.writeHead(200,{'Content-Type':'image/png'});return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZsAAAAASUVORK5CYII=','base64'));}
@@ -148,5 +148,37 @@ test('regressed wall time does not hide a prior retained image or promote its hi
     assert(requests.some(r=>r.path.includes(priorByInsertion.observation_id+'/diagnostic/overlay')));
     assert.equal(await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).count(),0);
     await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
+  });
+});
+
+
+test('manual scheduling uses the committed server anchor, not a stale overview snapshot',async()=>{
+  const requested={...hint,observation_id:'dddddddd-dddd-4ddd-8ddd-dddddddddddd',optical_hint_m3:'12.345679',completed_at_ms:1798636900000};
+  // A normal attempt finishes after the browser's last GET but before the
+  // guarded POST scheduling instant. The server anchors that committed row.
+  await withPanel({reading:snapshot(hint,hint),manualReading:snapshot(failed,hint),manualAnchor:failed.observation_id},async(page,requests,setReading)=>{
+    await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).waitFor();
+    const action=page.getByRole('button',{name:'Update reading now'});await action.click();
+    await page.getByText('Camera timed out',{exact:true}).waitFor();
+    assert.equal(await action.isDisabled(),true,'the regular attempt at the server anchor must not finish polling');
+    await page.getByText('Requested. Waiting for a newer stored attempt.',{exact:true}).waitFor();
+    assert.equal(await page.getByText(/New attempt displayed/).count(),0);
+    setReading(snapshot(requested,requested));
+    await page.getByText('Optical hint (not confirmed): 12.345679 m³',{exact:true}).waitFor();
+    await page.getByText('Requested. A newer stored attempt is displayed; it is not confirmed as the requested attempt.',{exact:true}).waitFor();
+    await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
+    assert.equal(await action.isDisabled(),false);
+    assert.equal(requests.filter(x=>x.method==='POST').length,1);
+    assert(requests.filter(x=>x.path.endsWith('/reading')).length>=3);
+  });
+});
+
+test('manual scheduling fails closed for absent or malformed server anchor',async()=>{
+  for(const manualResponse of [{meter_id:meter,status:'scheduled'},{meter_id:meter,status:'scheduled',anchor_observation_id:'not-an-id'},{meter_id:meter,status:'scheduled',anchor_observation_id:{}},{meter_id:'wrong',status:'scheduled',anchor_observation_id:null}])await withPanel({manualResponse,manualReading:snapshot(failed,hint)},async(page,requests)=>{
+    await page.getByRole('button',{name:'Update reading now'}).click();
+    await page.getByText('Request not confirmed. Check the reading status before retrying.',{exact:true}).waitFor();
+    assert.equal(requests.filter(x=>x.method==='POST').length,1);
+    assert.equal(requests.filter(x=>x.path.endsWith('/reading')).length,1,'malformed acknowledgement cannot authorize polling for a result');
+    await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).waitFor();
   });
 });
