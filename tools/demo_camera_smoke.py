@@ -63,7 +63,12 @@ if args.verify_restart:
     request(f"/meters/{meter}/attempts/{attempt['observation_id']}/diagnostic/original")
     print("Demo restart: source, reference, rejected diagnostic and paused state persisted; no accepted reading.")
     raise SystemExit(0)
-if not args.disposable or sources:
+# A fresh Reader has at most its unconfigured seed. Never create a synthetic
+# meter in another idle Reader merely because it has no camera sources.
+seed_only=(not existing_meters or (len(existing_meters)==1 and
+    existing_meters[0]["id"]=="00000000-0000-4000-8000-000000000001" and
+    existing_meters[0]["name"]=="Demo meter" and existing_meters[0]["source_id"] is None))
+if not args.disposable or sources or not seed_only:
     raise SystemExit("Refuse to modify a non-disposable Reader; use --disposable only on a fresh isolated project")
 
 source=request("/sources",{"name":"Synthetic camera smoke","url":f"http://{SOURCE_IP}:8081/snapshot.jpg"},status=201)
