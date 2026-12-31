@@ -2,7 +2,7 @@
 
 A lightweight, self-hosted water meter reader for mechanical water meters. The project is intended to acquire still images from compatible HTTP cameras, recognize configured digits and optional analog dials locally, validate cumulative readings conservatively, and optionally publish confirmed totals to Home Assistant via MQTT.
 
-The reader is planned as a standalone Docker/Compose service with a local browser setup and diagnostic interface. It does not depend on Home Assistant or an external recognition service for local reading.
+The reader runs as a standalone Docker/Compose service with a local browser setup and diagnostic interface. It does not depend on Home Assistant or an external recognition service for local reading. An experimental Home Assistant OS app uses the same implementation.
 
 ## Quick start
 
@@ -11,6 +11,12 @@ The reader is planned as a standalone Docker/Compose service with a local browse
 3. Open <http://127.0.0.1:8080/> and configure your camera and meter. Home Assistant is disabled by default (globally and for each new meter). Local diagnostics work without MQTT.
 
 For the local V2 roller model, use the [verified model-package setup](docs/development.md#local-v2-model-package). This enables optical diagnostics, not automatic publication. See the [model card](docs/model-card.md) and [training recipe](docs/model-training.md) for model evidence and provenance.
+
+## Home Assistant OS app (experimental)
+
+The [Home Assistant OS app](water_meter_reader/DOCS.md) runs locally through administrator-only authenticated ingress, without a published host port or required Home Assistant API access. Configuration and diagnostics persist in the app's private data, and the optional model remains diagnostic-only. Acquisition and Home Assistant inclusion remain off by default.
+
+The exact local build of revision `b864db2` was installed and tested on an isolated amd64 HA OS 19.0 instance. See the [HA OS qualification and remaining checks](docs/haos-qualification.md). No public registry image has been released, and arm64 and real-meter qualification are still outstanding. Developers can [stage the committed local app](water_meter_reader/DOCS.md#development-and-release) for a disposable HA OS test system.
 
 ## Project status
 

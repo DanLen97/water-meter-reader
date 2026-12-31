@@ -38,9 +38,10 @@ LABEL io.hass.type="app" io.hass.arch="${BUILD_ARCH}" io.hass.version="${BUILD_V
 USER root
 COPY water_meter_reader/start.py /app/haos_start.py
 ENV WMR_DEPLOYMENT=haos
-# Health probe does not bypass the HTTP ingress-only gate.
-HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \
-    CMD ["python", "-c", "import socket; socket.create_connection(('127.0.0.1',8080), timeout=2).close()"]
+# Allow slow Supervisor startup without weakening the ingress-only HTTP gate.
+# Once healthy or past the startup window, three failed probes still fail health.
+HEALTHCHECK --interval=10s --timeout=8s --start-period=90s --retries=3 \
+    CMD ["python", "-c", "import socket; socket.create_connection(('127.0.0.1',8080), timeout=5).close()"]
 CMD ["python", "/app/haos_start.py"]
 
 # Keep ordinary `docker build .` and Compose on the standalone target.

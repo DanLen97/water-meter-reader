@@ -20,6 +20,14 @@ class HAOSPackageTests(unittest.TestCase):
         for prohibited in ("\nports:","\nprivileged:","\nwebui:","\nservices:","\n-discovery:"):
             self.assertNotIn(prohibited,config)
 
+    def test_only_haos_health_probe_has_slow_start_allowance(self):
+        dockerfile=(ROOT/"Dockerfile").read_text()
+        standalone,haos=dockerfile.split("FROM reader-runtime AS haos",1)
+        self.assertIn("--interval=10s --timeout=3s --start-period=10s --retries=3",standalone)
+        self.assertIn("/healthz', timeout=2)",standalone)
+        self.assertIn("--interval=10s --timeout=8s --start-period=90s --retries=3",haos)
+        self.assertIn("('127.0.0.1',8080), timeout=5)",haos)
+
     def test_staged_local_build_has_exact_public_source_and_no_registry_requirement(self):
         with tempfile.TemporaryDirectory() as tmp:
             target=stage(Path(tmp)/"water_meter_reader")

@@ -149,6 +149,10 @@ def main():
         started=True
         wait_healthy(container)
         info=json.loads(docker("inspect",container,capture=True))[0]
+        health=info["Config"]["Healthcheck"]
+        assert health["Interval"]==10_000_000_000 and health["Timeout"]==8_000_000_000
+        assert health["StartPeriod"]==90_000_000_000 and health["Retries"]==3
+        assert "timeout=5" in health["Test"][-1]
         assert info["HostConfig"]["ReadonlyRootfs"] and not info["HostConfig"]["Privileged"]
         assert not any(info["NetworkSettings"]["Ports"].values()),"Unexpected published host port"
         assert json.loads(docker("network","inspect",network,capture=True))[0]["Internal"]
