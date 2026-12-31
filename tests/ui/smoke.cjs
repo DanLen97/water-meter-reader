@@ -338,13 +338,16 @@ test("uncertain save requires reloading and checking the stored state before ano
   await withPage(320,"en-US",async({page,calls,setUncertainPatch})=>{
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    // Wait for both the configuration and camera list before editing the rendered input.
+    await page.locator("#camera-source:not([disabled])").waitFor();
     await page.getByLabel("Meter name").fill("Possibly saved");
+    assert.equal(await page.getByLabel("Meter name").inputValue(),"Possibly saved");
     setUncertainPatch();await page.getByRole("button",{name:"Save assignment",exact:true}).click();
     await page.getByText("Save could not be confirmed. Check the stored configuration before retrying.",{exact:true}).waitFor();
     assert.equal(await page.getByRole("button",{name:"Save assignment",exact:true}).isDisabled(),true);
     await page.getByRole("tab",{name:"Overview"}).click();await page.getByRole("tab",{name:"Configuration"}).click();
     assert.equal(await page.getByRole("button",{name:"Save assignment",exact:true}).isDisabled(),true);
-    assert.equal(calls.length,1);
+    assert.deepEqual(calls,[{method:"PATCH",body:{expected_revision:0,step:"source",name:"Possibly saved"}}]);
     await page.getByRole("button",{name:"Reload and review"}).click();
     await page.getByRole("heading",{name:"Possibly saved",exact:true}).waitFor();
     await page.getByRole("tab",{name:"Configuration"}).click();await page.getByRole("button",{name:"1 Image source",exact:true}).click();
