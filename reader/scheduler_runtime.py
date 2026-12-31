@@ -25,11 +25,13 @@ from .consensus import Attempt, Decision, Frame, Policy, Provisional, Reason, Re
 from .dial_calibration import recognize_calibrated_dials
 from .digit_calibration import recognize_calibrated_digits
 from .images import ImageError, VerifiedJpeg, verify_jpeg
-from .reading_store import AttemptFence, DiagnosticPair, ReadingConflict, ReadingStore
+from .reading_store import AttemptFence, DiagnosticPair, OpticalDiagnosticHint, ReadingConflict, ReadingStore
 from .roller import EngineUnavailable, RollerPolicy
 from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, GuardedLease, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
 from .vision import align_observation
 from .phase_runtime import PhaseVision, align_window_observation
+from .window_model import WindowDiagnosticObservation
+from .wheel_phase import WheelPhaseEvidence
 from .store import MAX_ENABLED_METERS
 from .volume import parse_m3, MAX_VOLUME_ML
 
@@ -59,6 +61,12 @@ class FrameEvidence:
     carry_coherent: bool
     wrap_side: str | None = None
     overlay: VerifiedJpeg | None = None
+
+
+@dataclass(frozen=True)
+class WindowDiagnosticEvidence(FrameEvidence):
+    """Display metadata separate from the inherited, always-unqualified frame."""
+    optical_hint: OpticalDiagnosticHint | None = None
 
 
 @dataclass(frozen=True)
@@ -207,7 +215,7 @@ class WindowDiagnosticVision:
     def __init__(self,model):
         self.model=model
 
-    def __call__(self,reference,observation,config,*,fence,deadline,make_overlay=True):
+    def __call__(self,reference,observation,config,*,fence,deadline,make_overlay=True,sequence=None):
         if time.monotonic()>=deadline:
             raise AttemptFailure("evaluation_timeout")
         PhaseVision._check_fence(reference,config,fence)
@@ -216,23 +224,49 @@ class WindowDiagnosticVision:
         alignment,aligned,_=align_window_observation(reference,observation,config)
         if time.monotonic()>=deadline:
             raise AttemptFailure("evaluation_timeout")
-        raw_digits={region["id"]:None for region in config["digits"]}
-        reason=alignment.reason
+        expected={region["id"]:region["exponent"] for region in config["digits"]}
+        raw_digits={region_id:None for region_id in expected}
+        reason=alignment.reason;complete=False
+        if alignment.accepted is not True:aligned=None
         if aligned is not None:
             observed=self.model.recognize_reference(aligned,config,deadline)
             if time.monotonic()>=deadline:
                 raise AttemptFailure("evaluation_timeout")
-            for item in observed:
-                if item.region_id in raw_digits and type(item.raw_candidate) is int and 0<=item.raw_candidate<=9:
-                    raw_digits[item.region_id]=item.raw_candidate
+            seen=set();valid=isinstance(observed,tuple)
+            for item in observed if valid else ():
+                if (not isinstance(item,WindowDiagnosticObservation)
+                        or not isinstance(item.region_id,str) or item.region_id not in expected):
+                    valid=False
+                    continue
+                if item.region_id in seen:
+                    raw_digits[item.region_id]=None;valid=False
+                    continue
+                seen.add(item.region_id)
+                if (type(item.exponent) is not int or item.exponent!=expected[item.region_id]
+                        or not isinstance(item.evidence,WheelPhaseEvidence)
+                        or item.evidence.status not in {"settled_candidate","transition_candidate","uncertain"}
+                        or type(item.raw_candidate) is not int or not 0<=item.raw_candidate<=9
+                        or type(item.raw_confidence) not in (int,float)
+                        or not math.isfinite(item.raw_confidence) or not 0<item.raw_confidence<=1):
+                    valid=False
+                    continue
+                raw_digits[item.region_id]=item.raw_candidate
+            complete=(valid and bool(expected) and seen==set(expected)
+                      and all(value is not None for value in raw_digits.values()) and not config["dials"])
             reason="unqualified window model"
             if all(value is None for value in raw_digits.values()):
                 reason="window evidence unavailable"
         overlay=_diagnostic_overlay(observation,aligned,config,reason,raw_digits=raw_digits) if make_overlay else None
         if time.monotonic()>=deadline:
             raise AttemptFailure("evaluation_timeout")
-        return FrameEvidence(tuple(RegionEvidence(region["id"],None,None,"unknown")
-                                   for region in config["digits"]+config["dials"]),None,False,overlay=overlay)
+        hint=None
+        # Store only a complete raw optical summary of the actual retained
+        # last frame. Do not mix frames, infer dials, or pass digits to consensus.
+        if complete and overlay is not None and type(sequence) is int and sequence==fence.last_sequence:
+            hint=OpticalDiagnosticHint(fence.capture_id(sequence),sequence,fence.snapshot.calibration_revision,
+                fence.snapshot.acquisition_revision,observation.digest,overlay.digest,tuple(raw_digits.items()))
+        return WindowDiagnosticEvidence(tuple(RegionEvidence(region["id"],None,None,"unknown")
+                                   for region in config["digits"]+config["dials"]),None,False,overlay=overlay,optical_hint=hint)
 
 
 def safe_camera(policy: CameraPolicy):
@@ -386,6 +420,11 @@ class AcquisitionRuntime:
         runtime_lease=GuardedLease(lambda:self._recognize is adapter and self._recognize_epoch==adapter_epoch,
                                    self._recognize_lock)
         phase_mode=isinstance(adapter,PhaseVision)
+        window_mode=isinstance(adapter,WindowDiagnosticVision)
+        window_identity_valid=(window_mode and len(observations)==fence.last_sequence-fence.first_sequence+1
+                               and all(isinstance(item,_Observation) and type(item.sequence) is int
+                                       and item.sequence==fence.first_sequence+i
+                                       for i,item in enumerate(observations)))
         def process():
             self._check(prepared,read_source=False)
             deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
@@ -402,9 +441,10 @@ class AcquisitionRuntime:
                         deadline=deadline,make_overlay=index==len(observations)-1)
                     converted.append(evidence)
                 else:
-                    if isinstance(adapter,WindowDiagnosticVision):
+                    if window_mode:
                         evidence=adapter(reference,observation.image,config,fence=fence,deadline=deadline,
-                                         make_overlay=index==len(observations)-1)
+                                         make_overlay=index==len(observations)-1,
+                                         sequence=observation.sequence if window_identity_valid else None)
                     else:
                         evidence=(adapter(reference,observation.image,config,deadline=deadline)
                                   if isinstance(adapter,LocalVision) else adapter(reference,observation.image,config))
@@ -412,7 +452,9 @@ class AcquisitionRuntime:
                     converted.append(Frame(fence.snapshot.meter_id,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
                         fence.capture_id(observation.sequence),observation.sequence,observation.sample.utc_ms,evidence.regions,
                         evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side))
-                if evidence.overlay is not None:diagnostic=DiagnosticPair(observation.image,evidence.overlay)
+                if evidence.overlay is not None:
+                    hint=evidence.optical_hint if window_identity_valid and isinstance(evidence,WindowDiagnosticEvidence) else None
+                    diagnostic=DiagnosticPair(observation.image,evidence.overlay,hint)
             if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
             return tuple(converted),diagnostic
         async with self.vision_slots if self.vision_slots is not None else nullcontext():
@@ -448,6 +490,12 @@ class AcquisitionRuntime:
             # already hold the same runtime/phase locks if prior is still valid.
             if decision.status==Status.ACCEPTED and prior is not None and commit_lease is not None:
                 commit_lease=_CompositeLease(commit_lease,checks=(previous.lease,))
+        if diagnostic is not None and diagnostic.optical_hint is not None:
+            if (window_identity_valid and decision.status==Status.REJECTED
+                    and decision.reason in (Reason.CLOCK_UNVERIFIED,Reason.ALIGNMENT) and not decision.candidates):
+                commit_lease=runtime_lease
+            else:
+                diagnostic=DiagnosticPair(diagnostic.original,diagnostic.overlay)
         result=_Evaluated(decision,completed,diagnostic if decision.status!=Status.ACCEPTED else None,commit_lease)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:

@@ -145,8 +145,15 @@ class Store:
                     state["operation"]["enabled"] = False
                     state["operation"]["rollover_capacity_m3"] = None
                     save_state(db,meter["id"],state)
-                db.execute("PRAGMA user_version = 5")
-            elif version != 5:
+                version = 5
+            if version == 5:
+                # Add metadata only to retained diagnostic image pairs; all
+                # historic attempts and accepted measurements stay untouched.
+                from .reading_store import migrate_optical_hints
+                migrate_optical_hints(db)
+                version = 6
+                db.execute("PRAGMA user_version = 6")
+            elif version != 6:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):

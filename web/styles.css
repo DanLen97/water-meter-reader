@@ -199,3 +199,6 @@ input,select {width:100%;min-width:0;padding:8px}
 .guided-reference .source-main{margin-top:10px}
 .guided-reference .proposal-panel{min-height:0}
 .guided-reference .proposal-status{height:auto;min-height:34px}
+
+/* Optical evidence belongs to the attempt, not the confirmed readout. */
+.attempt-optical-hint {font-size:15px;font-weight:600;overflow-wrap:anywhere}

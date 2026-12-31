@@ -92,9 +92,26 @@ class Retention:
 
 
 @dataclass(frozen=True)
+class OpticalDiagnosticHint:
+    """Unqualified raw digits from exactly the paired observed window frame.
+
+    This is deliberately separate from consensus, the confirmed baseline and
+    accepted reading evidence. The store derives the number from fenced weights.
+    """
+    capture_id: str
+    capture_sequence: int
+    calibration_revision: str
+    acquisition_revision: str
+    original_digest: str
+    overlay_digest: str
+    digits: tuple[tuple[str,int], ...]
+
+
+@dataclass(frozen=True)
 class DiagnosticPair:
     original: VerifiedJpeg
     overlay: VerifiedJpeg
+    optical_hint: OpticalDiagnosticHint | None = None
 
 
 @dataclass(frozen=True)
@@ -120,6 +137,7 @@ class AttemptRecord:
     quality_ppm: int | None
     consecutive_failures: int
     has_diagnostic: bool
+    optical_hint_ml: int | None = None
 
 
 @dataclass(frozen=True)
@@ -197,7 +215,9 @@ def create_reading_tables(db):
         """CREATE TABLE IF NOT EXISTS reading_diagnostics (
             observation_id TEXT PRIMARY KEY REFERENCES reading_attempts(observation_id) ON DELETE CASCADE,
             original BLOB NOT NULL, overlay BLOB NOT NULL,
-            size_bytes INTEGER NOT NULL CHECK(size_bytes=length(original)+length(overlay)))""",
+            size_bytes INTEGER NOT NULL CHECK(size_bytes=length(original)+length(overlay)),
+            optical_hint_ml INTEGER CHECK(optical_hint_ml IS NULL OR
+                (typeof(optical_hint_ml) = 'integer' AND optical_hint_ml >= 0)))""",
         """CREATE TABLE IF NOT EXISTS reading_resumes (
             id INTEGER PRIMARY KEY,
             meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
@@ -211,6 +231,38 @@ def create_reading_tables(db):
     )
     for statement in statements:
         db.execute(statement)
+
+
+def migrate_optical_hints(db):
+    """v5 -> v6: add nullable metadata to retained pairs, never infer old values."""
+    columns={row[1] for row in db.execute("PRAGMA table_info(reading_diagnostics)")}
+    if "optical_hint_ml" not in columns:
+        db.execute("""ALTER TABLE reading_diagnostics ADD COLUMN optical_hint_ml INTEGER
+                      CHECK(optical_hint_ml IS NULL OR
+                            (typeof(optical_hint_ml) = 'integer' AND optical_hint_ml >= 0))""")
+
+
+def _optical_hint_value(hint, fence, original, overlay):
+    """Derive an exact non-consensus display hint or abstain on any mismatch."""
+    if (not isinstance(hint,OpticalDiagnosticHint)
+            or not _integer(hint.capture_sequence,fence.last_sequence,fence.last_sequence)
+            or hint.capture_id!=fence.capture_id(hint.capture_sequence)
+            or hint.calibration_revision!=fence.snapshot.calibration_revision
+            or hint.acquisition_revision!=fence.snapshot.acquisition_revision
+            or hint.original_digest!=original.digest or hint.overlay_digest!=overlay.digest
+            or not isinstance(hint.digits,tuple) or len(hint.digits)!=len(fence.layout.regions)
+            or not fence.layout.regions or any(r.kind!="roller" for r in fence.layout.regions)):
+        return None
+    total=0
+    for region,raw in zip(fence.layout.regions,hint.digits):
+        if (not isinstance(raw,tuple) or len(raw)!=2 or type(raw[0]) is not str or raw[0]!=region.id
+                or not _integer(raw[1],0,9)):
+            return None
+        total+=region.weight_ml*raw[1]
+    if (not _integer(total,0,fence.layout.maximum_raw_ml) or total%fence.layout.resolution_ml
+            or parse_m3(format_m3(total))!=total):
+        return None
+    return total
 
 
 def _calibration_identity(meter_id,source_id,state,reference):
@@ -387,6 +439,7 @@ class ReadingStore:
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             create_reading_tables(db)
+            migrate_optical_hints(db)
 
     def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None)->AttemptFence:
         """Reserve never-reused capture sequences and snapshot current eligibility.
@@ -464,7 +517,7 @@ class ReadingStore:
         """
         if not _integer(completed_at_ms) or not isinstance(fence,AttemptFence):
             raise ValueError("Invalid attempt completion")
-        pair=None
+        pair=None;hint_ml=None
         if diagnostic is not None:
             if not isinstance(diagnostic,DiagnosticPair):
                 raise ValueError("Invalid diagnostic pair")
@@ -473,6 +526,7 @@ class ReadingStore:
             if original!=diagnostic.original or overlay!=diagnostic.overlay:
                 raise ValueError("Diagnostic identity mismatch")
             pair=(original.data,overlay.data,len(original.data)+len(overlay.data))
+            hint_ml=_optical_hint_value(diagnostic.optical_hint,fence,original,overlay)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -506,7 +560,16 @@ class ReadingStore:
                         event.observed_at_ms if event else row["observed_at_ms"],watermark.sequence,
                         watermark.observed_at_ms,failures,context.meter_id))
             if pair and self.retention.diagnostic_count and pair[2]<=self.retention.diagnostic_total_bytes:
-                db.execute("INSERT INTO reading_diagnostics VALUES(?,?,?,?)",(fence.observation_id,*pair))
+                # Only a rejected, window-only diagnostic may retain a hint.
+                # The actual capture may be visible even when the clock or
+                # unqualified consensus alignment gate rejects measurement.
+                # Replay, failed/accepted/provisional and consensus candidates
+                # cannot present this independent optical summary.
+                if (status!="rejected" or reason not in (Reason.CLOCK_UNVERIFIED.value,Reason.ALIGNMENT.value)
+                        or candidate_raw is not None or quality is not None):
+                    hint_ml=None
+                db.execute("""INSERT INTO reading_diagnostics(observation_id,original,overlay,size_bytes,optical_hint_ml)
+                              VALUES(?,?,?,?,?)""",(fence.observation_id,*pair,hint_ml))
             self._prune(db,context.meter_id)
             # The scheduler/qualification lease may be revoked in memory
             # while this transaction is active. Serialize the final check
@@ -568,15 +631,16 @@ class ReadingStore:
 
     @staticmethod
     def _attempt_rows(db,meter_id,limit):
-        return db.execute("""SELECT a.*,EXISTS(SELECT 1 FROM reading_diagnostics d
-                    WHERE d.observation_id=a.observation_id) AS has_diagnostic FROM reading_attempts a
-                    WHERE meter_id=? ORDER BY a.rowid DESC LIMIT ?""",(meter_id,limit)).fetchall()
+        return db.execute("""SELECT a.*,d.optical_hint_ml,(d.observation_id IS NOT NULL) AS has_diagnostic
+                    FROM reading_attempts a LEFT JOIN reading_diagnostics d USING(observation_id)
+                    WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT ?""",(meter_id,limit)).fetchall()
 
     @staticmethod
     def _attempt_dto(row):
         return {"observation_id":row["observation_id"],"completed_at_ms":row["completed_at_ms"],
                 "status":row["status"],"reason":row["reason"],
                 "candidate_raw_m3":format_m3(row["candidate_raw_ml"]),"quality_ppm":row["quality_ppm"],
+                "optical_hint_m3":format_m3(row["optical_hint_ml"]),
                 "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"])}
 
     def overview(self,meter_id):
@@ -635,10 +699,7 @@ class ReadingStore:
         with self.store.connect() as db:
             return [AttemptRecord(**{field:(bool(row[field]) if field=="has_diagnostic" else row[field])
                                 for field in AttemptRecord.__dataclass_fields__})
-                    for row in db.execute("""SELECT a.*,EXISTS(SELECT 1 FROM reading_diagnostics d
-                        WHERE d.observation_id=a.observation_id) AS has_diagnostic FROM reading_attempts a
-                        WHERE meter_id=? ORDER BY a.rowid DESC LIMIT ?""",
-                        (meter_id,self.retention.attempt_count))]
+                    for row in self._attempt_rows(db,meter_id,self.retention.attempt_count)]
 
     def diagnostic(self,meter_id,observation_id)->DiagnosticPair|None:
         with self.store.connect() as db:
