@@ -82,6 +82,7 @@ const validModelId=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9._-]{0
 // operational. This is read-only metadata, never client qualification.
 export const V2_OPERATIONAL_POLICY='own-window-rollover-v2-static-burst-v1';
 export const V2_CONTEXT_POLICY='own-window-rollover-v2-static-burst-physics-context-v1';
+export const V2_PARTIAL_POLICY='own-window-rollover-v2-static-burst-last-center-absent-v1';
 export function operationalMetadata(value){
   if(!object(value)||!object(value.operational)||!object(value.phase)||!object(value.stock)||
      value.stock.available!==true||value.stock.diagnostic_only!==true)return null;

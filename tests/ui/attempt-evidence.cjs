@@ -4,20 +4,20 @@ const http=require('node:http');
 const fs=require('node:fs/promises');
 const path=require('node:path');
 const {chromium}=require(process.env.PLAYWRIGHT_MODULE||'playwright-core');
-const {meter,observation,other,calibration,acquisition,evidence,sheet,contextPolicy}=require('../attempt-evidence-fixture.cjs');
+const {meter,observation,other,calibration,acquisition,evidence,sheet,contextPolicy,partialPolicy}=require('../attempt-evidence-fixture.cjs');
 
 const attempt={observation_id:observation,status:'rejected',reason:'burst_reading_disagreement',candidate_raw_m3:'12.3',quality_ppm:null,optical_hint_m3:null,consecutive_failures:1,completed_at_ms:1798636800000,has_diagnostic:false,has_digit_evidence:true};
 const legacy={...attempt,observation_id:other,completed_at_ms:1798636700000,reason:'camera_timeout',status:'failed',candidate_raw_m3:null};delete legacy.has_digit_evidence;
 const accepted={observation_id:observation,raw_m3:'12.3',total_m3:'12.3',observed_at_ms:1798636800000,calibration_revision:calibration,acquisition_revision:acquisition};
 
-async function withPage({language='en',width=360,ingress=true,metadata=evidence(),metadataStatus=200,invalidSheet=false,acceptedReading=false,mode='disagreement',historyView=true,contextual=false,latestFailed=false}={},run){
+async function withPage({language='en',width=360,ingress=true,metadata=evidence(),metadataStatus=200,invalidSheet=false,acceptedReading=false,mode='disagreement',historyView=true,contextual=false,latestFailed=false,partial=false,completeIndex=1,retained=true}={},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-digit-evidence':'';
   const base='/api/v1/meters/'+meter+'/attempts/'+observation+'/digit-evidence';
   const requests=[],external=[];let newest=false;
   const files={};
   for(const name of ['reading-history.mjs','reading-chart.mjs','recognition-diagnostic.mjs','calibration-geometry.mjs','attempt-evidence.mjs','styles.css'])files['/'+name]=await fs.readFile(path.join(__dirname,'../../web',name));
-  const event=contextual?{...accepted,operational_policy_id:contextPolicy,context_assisted:true}:accepted;
-  const historyAttempt=contextual?{...attempt,status:'accepted',reason:'coherent_complete_burst',context_assisted:true,context_raw_score_ppm:731058,model_score_ppm:null}:acceptedReading?{...attempt,status:'accepted',reason:'coherent_complete_burst'}:{...attempt,reason:mode==='incomplete'?'unresolved_region':attempt.reason};
+  const event=partial?{...accepted,operational_policy_id:partialPolicy,partial_corroboration:true}:contextual?{...accepted,operational_policy_id:contextPolicy,context_assisted:true}:accepted;
+  const historyAttempt=partial?{...attempt,status:'accepted',reason:'coherent_complete_burst',partial_corroboration:true,partial_raw_score_ppm:921234,complete_last_score_ppm:970001,complete_capture_index:completeIndex,model_score_ppm:null,has_digit_evidence:retained}:contextual?{...attempt,status:'accepted',reason:'coherent_complete_burst',context_assisted:true,context_raw_score_ppm:731058,model_score_ppm:null}:acceptedReading?{...attempt,status:'accepted',reason:'coherent_complete_burst'}:{...attempt,reason:mode==='incomplete'?'unresolved_region':attempt.reason};
   const server=http.createServer((req,res)=>{
     const url=new URL(req.url,'http://localhost');requests.push({path:url.pathname,method:req.method});
     if(!url.pathname.startsWith(prefix+'/')){res.writeHead(404);return res.end();}
@@ -25,7 +25,7 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
     if(files[local]){res.writeHead(200,{'Content-Type':local.endsWith('.css')?'text/css':'text/javascript'});return res.end(files[local]);}
     if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="./styles.css"><button id="refresh-history">Refresh fixture history</button><main></main><script type="module">import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:${historyView},resourceUrl,registerRefresh:load=>document.querySelector('#refresh-history').onclick=load,request:async(p,method='GET')=>{const r=await fetch(resourceUrl(p),{method});if(!r.ok)throw Error('fixture');return r.json()}}));</script>`);}
     if(local.endsWith('/reading-series')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,points:[]}));}
-    if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:acceptedReading||contextual?[event]:[],attempts:newest?[{...legacy,observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',completed_at_ms:1798636900000},historyAttempt,legacy]:[historyAttempt,legacy]}));}
+    if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:acceptedReading||contextual||partial?[event]:[],attempts:newest?[{...legacy,observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',completed_at_ms:1798636900000},historyAttempt,legacy]:[historyAttempt,legacy]}));}
     if(local.endsWith('/reading')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,last_accepted:event,latest_attempt:latestFailed?legacy:historyAttempt,manual_baseline_m3:'0',manual_baseline_confirmed:true,manual_event_id:1,resume_required:false}));}
     if(local===base&&req.method==='GET'){
       res.writeHead(metadataStatus,{'Content-Type':'application/json'});
@@ -169,7 +169,7 @@ test('overview retains last confirmed contextual provenance without attributing 
     const de=language==='de',markerText=de?'Plausibilitätsgestützt':'Context-assisted';
     const scoreText=de?'Niedrigster Rohscore: 73,1058 / 100':'Minimum raw score: 73.1058 / 100';
     await page.getByText(de?'12,3 m³':'12.3 m³',{exact:true}).waitFor();
-    assert.equal(await page.getByText(de?'physikalisch m�glichen �nderungen':'The confirmed previous reading and physically possible changes',{exact:false}).count(),0);
+    assert.equal(await page.getByText(de?'physikalisch m�glichen �nderungen':'The confirmed previous reading and physically possible changes',{exact:false}).count(),0);
     if(latestFailed){
       assert(await page.getByText(de?'Fehlgeschlagene Messung':'Failed reading attempt',{exact:false}).isVisible());
       const marker=page.getByText((de?'Letzte bestätigte Messung: ':'Last confirmed: ')+markerText,{exact:true});assert(await marker.isVisible());
@@ -182,5 +182,44 @@ test('overview retains last confirmed contextual provenance without attributing 
       assert.match(await marker.getAttribute('title'),de?/keine kalibrierte Wahrscheinlichkeit/:/not a calibrated probability/);
       assert(await page.getByText(scoreText,{exact:true}).isVisible());
     }
+  });
+});
+
+test('partial history distinguishes full and partial captures and shows no missing last digit score',async()=>{
+  for(const [language,width,ingress,completeIndex] of [['en',1200,false,0],['de',320,true,1]])await withPage({language,width,ingress,partial:true,completeIndex,metadata:evidence(completeIndex===0?'partial-second':'partial-first')},async({page,requests,base})=>{
+    const de=language==='de',row=page.locator('.history-row').first();await row.waitFor();
+    assert(await row.getByText(de?'Teilbestätigung':'Partial corroboration',{exact:true}).isVisible());
+    assert(await row.getByText(de?'Min. Rohscore (15 Ziffern): 92,1234 / 100':'Min. raw score (15 digits): 92.1234 / 100',{exact:true}).isVisible());
+    assert.equal(requests.filter(r=>r.path===base).length,0);
+    await row.locator(':scope > summary').click();
+    const completeLabel=(de?'Vollständige Aufnahme ':'Complete capture ')+(completeIndex+1)+(de?' · letzte Walze: 97,0001 / 100':' · last roller: 97.0001 / 100');
+    assert(await row.getByText(completeLabel,{exact:true}).isVisible());
+    await row.locator('.digit-evidence-disclosure summary').click();
+    const card=row.locator('.digit-evidence-frame').nth(1-completeIndex).locator('.digit-evidence-card').nth(7);
+    await card.waitFor();
+    assert.equal(await card.locator('.digit-evidence-value').textContent(),'—');
+    assert(await card.getByText(de?'Walzenmitte fehlt · Ziffer nicht beobachtet':'Wheel center absent · digit not observed',{exact:true}).isVisible());
+    assert(await card.getByText(de?'Rohscore: —':'Raw score: —',{exact:true}).isVisible());
+    assert(await card.getByText(de?'Mitten-Score: —':'Center score: —',{exact:true}).isVisible());
+    const full=row.locator('.digit-evidence-frame').nth(completeIndex).locator('.digit-evidence-card').nth(7);
+    assert(await full.getByText(de?'Schwelle ≥ 95 / 100':'Gate ≥ 95 / 100',{exact:true}).isVisible());
+    assert(await full.getByText(de?'Rohscore: 97,0001 / 100':'Raw score: 97.0001 / 100',{exact:true}).isVisible());
+    assert.equal(await row.locator('.digit-evidence-card-failed').count(),0);
+    await row.locator('.digit-evidence-crop img').last().waitFor();
+  });
+});
+test('partial provenance survives optional evidence pruning; later failure displays only prior marker and no stale proof scores',async()=>{
+  for(const language of ['en','de'])for(const latestFailed of [false,true])await withPage({language,historyView:false,partial:true,retained:false,latestFailed,width:320},async({page,requests,base})=>{
+    const de=language==='de',markerText=de?'Teilbestätigung':'Partial corroboration';
+    const min=de?'Min. Rohscore (15 Ziffern): 92,1234 / 100':'Min. raw score (15 digits): 92.1234 / 100';
+    const full=de?'Vollständige Aufnahme 2 · letzte Walze: 97,0001 / 100':'Complete capture 2 · last roller: 97.0001 / 100';
+    const marker=page.getByText(latestFailed?(de?'Letzte bestätigte Messung: ':'Last confirmed: ')+markerText:markerText,{exact:true});
+    await marker.waitFor();
+    assert.match(await marker.getAttribute('title'),de?/keine kalibrierten Wahrscheinlichkeiten/:/not calibrated probabilities/);
+    assert(await page.getByText(de?'12,3 m³':'12.3 m³',{exact:true}).isVisible());
+    assert(await page.getByText(latestFailed?(de?'Fehlgeschlagene Messung':'Failed reading attempt'):(de?'Erfolgreiche Messung':'Successful reading'),{exact:false}).isVisible());
+    if(latestFailed){assert.equal(await page.getByText(min,{exact:true}).count(),0);assert.equal(await page.getByText(full,{exact:true}).count(),0);}
+    else{assert(await page.getByText(min,{exact:true}).isVisible());assert(await page.getByText(full,{exact:true}).isVisible());}
+    assert.equal(requests.filter(r=>r.path===base).length,0);
   });
 });
