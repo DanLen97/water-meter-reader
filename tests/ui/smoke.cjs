@@ -8,11 +8,11 @@ const { chromium } = require(process.env.PLAYWRIGHT_MODULE || "playwright-core")
 
 const web = path.resolve(__dirname, "../../web");
 const testJpeg=Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAADAAQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAB//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJ3AIYvf/9k=","base64");
-const initial = {id:"11111111-1111-4111-8111-111111111111",name:"Hauptwasserzähler",mode:"demo",baseline_m3:"124.683",source_id:null};
+const initial = {id:"11111111-1111-4111-8111-111111111111",name:"Hauptwasserzähler",mode:"demo",baseline_m3:"124.683",source_id:null,acquisition_enabled:false};
 async function fixture(options={}) {
   const prefix=options.ingress||process.env.WMR_TEST_INGRESS==='1'?'/api/hassio_ingress/synthetic-test-mount':'';
   const requests=[],escaped=[];
-  const meterRecords = new Map(options.empty?[]:[[initial.id,{...initial}]]);
+  const meterRecords = new Map(options.empty?[]:[[initial.id,{...initial,...(options.acquisitionEnabled?{acquisition_enabled:true}:{})}]]);
   if(options.second)meterRecords.set("66666666-6666-4666-8666-666666666666",{id:"66666666-6666-4666-8666-666666666666",name:"Second meter",mode:"demo",baseline_m3:null,source_id:null});
   const references=new Map();let referenceReadbackError=null;
   const configurations=new Map();
@@ -21,16 +21,16 @@ async function fixture(options={}) {
       const m=meterRecords.get(id);if(!m)return null;
       configurations.set(id,{id,name:m.name,source_id:m.source_id,source_revision:m.source_id?sourceRecords.get(m.source_id)?.revision??0:null,revision:0,geometry_revision:0,confirmed_geometry_revision:null,
         calibration_status:"unconfigured",reference:null,orientation:{quarter_turns:0,fine_millidegrees:0},digits:[],dials:[],
-        operation:{interval_seconds:300,max_rate_m3_per_hour:null,frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:m.baseline_m3,baseline_confirmed:false,enabled:false,rollover_capacity_m3:null},
+        operation:{interval_seconds:300,max_rate_m3_per_hour:null,frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:m.baseline_m3,baseline_confirmed:false,enabled:!!m.acquisition_enabled,rollover_capacity_m3:null},
         resolution_ml:null});
     }
     return configurations.get(id);
   };
-  const syncMeter=c=>meterRecords.set(c.id,{id:c.id,name:c.name,source_id:c.source_id,baseline_m3:c.operation.baseline_m3,mode:"demo"});
+  const syncMeter=c=>meterRecords.set(c.id,{id:c.id,name:c.name,source_id:c.source_id,baseline_m3:c.operation.baseline_m3,mode:"demo",acquisition_enabled:c.operation.enabled});
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   if(options.extraSource)sourceRecords.set("77777777-7777-4777-8777-777777777777",{id:"77777777-7777-4777-8777-777777777777",name:"Second camera",url:"http://192.168.10.9/snapshot.jpg",has_credentials:false,revision:0});
-  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[];let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[],manualCalls=[];let manualReading=null;let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
@@ -87,9 +87,14 @@ async function fixture(options={}) {
       return reply(200,{reference:{raw_digest:digest,upright_digest:digest,orientation:mismatch?{quarter_turns:(body.orientation.quarter_turns+1)%4,fine_millidegrees:body.orientation.fine_millidegrees}:body.orientation,revision:config?.revision??null,geometry_revision:config?.geometry_revision??null},
         regions,status:mode,reasons:mode==="manual"?["too_small"]:["layout_not_verified"]});
     }
+    if(req.method==='POST'&&/^\/api\/v1\/meters\/[^/]+\/reading\/request-now$/.test(url.pathname)){
+      const id=url.pathname.split('/')[4],config=configFor(id);const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));manualCalls.push(body);
+      if(!config?.operation.enabled||body.expected_revision!==config.revision)return reply(409,{detail:'configuration_conflict'});
+      manualReading=options.manualReading??null;return reply(202,{meter_id:id,status:'scheduled'});
+    }
     if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/(reading|history)$/.test(url.pathname)){
       const id=url.pathname.split('/')[4],record=meterRecords.get(id);if(!record)return reply(404,{detail:'missing meter'});
-      const data=options.readingData&&id===initial.id?options.readingData:options.resumeData&&id==='22222222-2222-4222-8222-222222222222'?options.resumeData:null;
+      const data=(manualReading||options.readingData)&&id===initial.id?(manualReading||options.readingData):options.resumeData&&id==='22222222-2222-4222-8222-222222222222'?options.resumeData:null;
       if(data&&options.readingDelay)await new Promise(resolve=>setTimeout(resolve,options.readingDelay));
       if(url.pathname.endsWith('/history'))return reply(200,{meter_id:id,readings:data?.accepted?[data.accepted]:[],attempts:data?.attempt?[data.attempt]:[]});
       return reply(200,{meter_id:id,last_accepted:data?.accepted??null,latest_attempt:data?.attempt??null,manual_baseline_m3:record.baseline_m3,manual_baseline_confirmed:!!(options.resumeData&&data===options.resumeData),manual_event_id:options.resumeData&&data===options.resumeData?12:null,resume_required:!!(resumePending&&data===options.resumeData)});
@@ -151,6 +156,14 @@ async function fixture(options={}) {
       if(req.method==="GET"){const data=references.get(id);if(referenceReadbackError&&data){const status=referenceReadbackError;referenceReadbackError=null;return reply(status,{detail:"simulated readback failure"});}if(!data)return reply(404,{detail:"no reference"});res.writeHead(200,{"Content-Type":"image/jpeg","X-WMR-Image-Width":"4","X-WMR-Image-Height":"3","ETag":referenceTag(data)});return res.end(data);}
       if(req.method==="POST"){const chunks=[];for await(const chunk of req)chunks.push(chunk);const data=Buffer.concat(chunks);calls.push({method:req.method,contentType:req.headers['content-type'],uploadHeader:req.headers['x-wmr-upload'],bytes:data.length});if(!data.equals(testJpeg))return reply(422,{code:"image_invalid",detail:"invalid"});references.set(id,data);res.writeHead(204,{"ETag":referenceTag(data)});return res.end();}
     }
+    if(/^\/api\/v1\/meters\/[^/]+\/acquisition$/.test(url.pathname)&&req.method==='PATCH'){
+      const id=url.pathname.split('/')[4],c=configFor(id);const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));calls.push({method:req.method,body});if(!c||body.expected_revision!==c.revision)return reply(409,{detail:'stale'});
+      c.operation.enabled=body.enabled;c.revision++;syncMeter(c);return reply(200,c);
+    }
+    if(/^\/api\/v1\/meters\/[^/]+$/.test(url.pathname)&&req.method==='DELETE'){
+      const id=url.pathname.split('/')[4],c=configFor(id);const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));calls.push({method:req.method,body});if(!c||haSettings.enabled||haSettings.cleanup_pending||body.expected_revision!==c.revision||body.confirm_delete!==true)return reply(409,{detail:'configuration_conflict'});
+      meterRecords.delete(id);configurations.delete(id);res.writeHead(204);return res.end();
+    }
     if (url.pathname === "/api/v1/meters" && req.method === "GET") {if(failList){failList=false;return reply(503,{detail:"temporary failure"});}return reply(200,{meters:[...meterRecords.values()]});}
     if (url.pathname === "/api/v1/meters" && req.method === "POST") {
       const chunks=[];for await(const chunk of req)chunks.push(chunk);
@@ -177,7 +190,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,manualCalls,setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -200,8 +213,8 @@ async function withPage(width,language,run,fixtureOptions={}){
 test("loads persisted demo meter and shows exact baseline without inventing a reading",async()=>{
   await withPage(1200,"de-DE",async({page})=>{
     await page.getByRole("heading",{name:"Hauptwasserzähler",exact:true}).waitFor();
-    assert.match(await page.getByText("124,683 m³",{exact:true}).first().innerText(),/124,683/);
     await page.getByText("Noch keine bestätigte Messung",{exact:true}).waitFor();
+    assert.equal(await page.getByText("124,683 m³",{exact:true}).count(),0);
     await page.getByRole("tab",{name:"Verlauf",exact:true}).click();
     await page.getByText("Keine Messungen vorhanden.",{exact:true}).waitFor();
   });
@@ -235,7 +248,10 @@ test("edits source name and demo baseline independently, preserves exact value a
     assert.equal(calls[2].body.confirm_baseline,false);
     assert.equal(await page.getByRole("button",{name:"5 Betrieb",exact:true}).getAttribute("aria-current"),"step");
     await page.reload();await page.getByRole("heading",{name:"Test Wasser",exact:true}).waitFor();
-    await page.getByText("9223372036854,775807 m³",{exact:true}).waitFor();
+    await page.getByText("Noch keine bestätigte Messung",{exact:true}).waitFor();
+    assert.equal(await page.getByText("9223372036854,775807 m³",{exact:true}).count(),0);
+    await page.getByRole("tab",{name:"Konfiguration"}).click();
+    assert.equal(await page.getByLabel("Manueller Ausgangswert (m³)",{exact:true}).inputValue(),"9223372036854,775807");
   });
 });
 
@@ -261,7 +277,7 @@ test("new demo meter is created only after all required wizard steps, with no HT
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await completeWizardGeometry(page);
     await page.getByLabel("Manual baseline (m³)").fill("0.000001");
-    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Maximum rate (m³/h)",{exact:true}).fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
     assert.equal(calls.length,0);
@@ -275,7 +291,10 @@ test("new demo meter is created only after all required wizard steps, with no HT
     assert.equal(calls[1].body.name,malicious);
     await page.reload();await page.getByLabel("Select water meter").selectOption("22222222-2222-4222-8222-222222222222");
     await page.getByRole("heading",{name:malicious,exact:true}).waitFor();
-    await page.getByText("0.000001 m³",{exact:true}).waitFor();
+    await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
+    assert.equal(await page.getByText("0.000001 m³",{exact:true}).count(),0);
+    await page.getByRole("tab",{name:"Configuration"}).click();
+    assert.equal(await page.getByLabel("Manual baseline (m³)",{exact:true}).inputValue(),"0.000001");
   });
 });
 async function completeWizardGeometry(page){
@@ -322,7 +341,7 @@ test("empty installation requires a reference and explicit baseline before addin
     await page.getByText("Choose a valid reference image.",{exact:true}).waitFor();
     assert.equal(calls.length,0);
     await completeWizardGeometry(page);
-    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Maximum rate (m³/h)",{exact:true}).fill("2");
     await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByText("Review all regions and explicitly confirm geometry.",{exact:true}).waitFor();
     await page.getByLabel("Confirm geometry",{exact:true}).check();
@@ -502,7 +521,7 @@ test("an in-flight camera test on one meter never blocks or paints another meter
     setCaptureDelay();
     await page.getByRole("button",{name:"Test camera",exact:true}).click();
     await page.getByText("Loading snapshot…",{exact:true}).waitFor();
-    await page.getByRole("button",{name:/Second meter/}).click();
+    await page.locator(".meter-nav").filter({hasText:"Second meter"}).click();
     await page.getByRole("heading",{name:"Second meter",exact:true}).waitFor();
     await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
     await page.getByRole("tab",{name:"Configuration"}).click();
@@ -564,7 +583,7 @@ test("guided calibration requires a reviewed reference, exact regions and explic
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByLabel("Manual baseline (m³)").fill("0.000001");
-    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Maximum rate (m³/h)",{exact:true}).fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
     assert.equal(calls.length,0);
@@ -620,7 +639,7 @@ test("wizard rejects a changed selected camera revision, retains drafts and requ
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await completeWizardGeometry(page);
     await page.getByLabel("Manual baseline (m³)").fill("0.000001");
-    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Maximum rate (m³/h)",{exact:true}).fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
     changeSource();
@@ -711,7 +730,7 @@ test("replacing a reference keeps the historical manual value but visibly invali
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await completeWizardGeometry(page);
     await page.getByLabel("Manual baseline (m³)").fill("0.000001");
-    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Maximum rate (m³/h)",{exact:true}).fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
     await page.getByRole("button",{name:"Add meter",exact:true}).click();
@@ -890,7 +909,7 @@ test("stored reference suggestions use revision and digest, never replace confir
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await completeWizardGeometry(page);
     await page.getByLabel("Manual baseline (m³)").fill("0.000001");
-    await page.getByLabel("Maximum rate (m³/h)").fill("2");
+    await page.getByLabel("Maximum rate (m³/h)",{exact:true}).fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
     await page.getByRole("button",{name:"Add meter",exact:true}).click();
@@ -914,7 +933,7 @@ test("stored reference suggestions use revision and digest, never replace confir
     assert.equal(await page.locator("svg .roi-box").count(),1);
     assert.equal(await page.locator("svg .roi-box").getAttribute("data-region-id"),original.id);
     assert.equal(calls.length,1);
-    await page.reload();await page.getByLabel("Select water meter").count().then(async n=>{if(n&&await page.getByLabel("Select water meter").isVisible())await page.getByLabel("Select water meter").selectOption("22222222-2222-4222-8222-222222222222");else await page.getByRole("button",{name:/Confirmed proposal fixture/}).click();});
+    await page.reload();await page.getByLabel("Select water meter").count().then(async n=>{if(n&&await page.getByLabel("Select water meter").isVisible())await page.getByLabel("Select water meter").selectOption("22222222-2222-4222-8222-222222222222");else await page.locator(".meter-nav").filter({hasText:"Confirmed proposal fixture"}).click();});
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByRole("button",{name:"3 Roller digits",exact:true}).click();
     await page.locator("svg .roi-box").first().waitFor();
@@ -934,11 +953,12 @@ test("manual fallback remains usable after empty and busy proposal responses wit
     await page.getByText("Keine verlässlichen Vorschläge. Bereiche manuell hinzufügen.",{exact:true}).waitFor();
     const next=page.getByRole("button",{name:"Weiter",exact:true});
     await next.scrollIntoViewIfNeeded();
-    const before=await next.boundingBox();
+    const documentBox=()=>next.evaluate(el=>{const r=el.getBoundingClientRect();return {x:r.x+window.scrollX,y:r.y+window.scrollY,width:r.width,height:r.height};});
+    const before=await documentBox();
     setProposalError(429);await page.getByRole("button",{name:"Vorschläge",exact:true}).click();
     await page.getByText("Bildanalyse ausgelastet. Erneut versuchen oder manuell markieren.",{exact:true}).waitFor();
     await next.scrollIntoViewIfNeeded();
-    assert.deepEqual(await next.boundingBox(),before);
+    assert.deepEqual(await documentBox(),before);
     await next.click();
     await page.getByRole("button",{name:"Ziffer hinzufügen",exact:true}).click();
     assert.equal(await page.locator("svg .roi-box").count(),1);
@@ -989,7 +1009,7 @@ test('configuration operation step explicitly tests saved recognition without ac
     await page.getByLabel('Meter name',{exact:true}).fill('Diagnostic test meter');
     await page.getByRole('button',{name:'Continue',exact:true}).click();
     await completeWizardGeometry(page);
-    await page.getByLabel('Maximum rate (m³/h)').fill('2');
+    await page.getByLabel('Maximum rate (m³/h)',{exact:true}).fill('2');
     await page.getByLabel('Manual baseline (m³)').fill('0');
     await page.getByLabel('Confirm geometry',{exact:true}).check();
     await page.getByLabel('Confirm baseline',{exact:true}).check();
@@ -1004,6 +1024,7 @@ test('configuration operation step explicitly tests saved recognition without ac
     await page.getByText('Diagnostic only. Not qualified for accepted readings or Home Assistant publication.',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Result model: own-window-rollover-v2',{exact:true}).waitFor();
+    await page.locator('.recognition-details > summary').click();
     await page.getByText('Raw wheel phase (not a digit): 9.5',{exact:true}).waitFor();
     assert.equal(diagnosticCalls[0].engine,'phase');
     await page.getByText('Adjacent digits: 9 → 0 (unresolved)',{exact:true}).waitFor();
@@ -1011,6 +1032,7 @@ test('configuration operation step explicitly tests saved recognition without ac
     assert.equal(await page.getByLabel('Recognition engine').inputValue(),'phase');
     setPhaseResult('low');
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.locator('.recognition-details > summary').click();
     await page.getByText('Experimental hint (not confirmed): 4',{exact:true}).waitFor();
     await page.getByText('Phase score too low',{exact:true}).waitFor();
     await page.getByText('No definite candidate',{exact:true}).waitFor();
@@ -1018,6 +1040,7 @@ test('configuration operation step explicitly tests saved recognition without ac
     await page.getByLabel('Recognition engine').selectOption('stock');
     assert.equal(await page.getByText('Raw wheel phase (not a digit): 9.5',{exact:true}).count(),0);
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.locator('.recognition-details > summary').click();
     await page.getByText('Raw OCR (not a candidate): 9',{exact:true}).waitFor();
     assert.equal(diagnosticCalls[2].engine,'stock');
     await page.getByText('Insufficient image quality',{exact:true}).waitFor();
@@ -1032,6 +1055,7 @@ test('configuration operation step explicitly tests saved recognition without ac
     assert.equal(diagnosticCalls.length,3);
     await page.getByLabel('Erkennungsmodell').selectOption('stock');
     await page.getByRole('button',{name:'Erkennung testen',exact:true}).click();
+    await page.locator('.recognition-details > summary').click();
     await page.getByText('OCR-Rohwert (kein Kandidat): 9',{exact:true}).waitFor();
     assert.equal(diagnosticCalls.length,4);
     assert.equal(diagnosticCalls[3].engine,'stock');
@@ -1052,12 +1076,14 @@ test('reading overview separates exact raw and cumulative accepted data from rej
     await page.getByText('Raw meter display: 0.000035 m³',{exact:true}).waitFor();
     await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
     assert.equal(await page.getByText(/Optical hint \(not confirmed\)/).count(),0);
+    await page.locator('.last-attempt > summary').click();
     await page.getByText('Reason: Maximum flow exceeded',{exact:true}).waitFor();
     await page.getByText('Consecutive failures: 2',{exact:true}).waitFor();
     assert.match(await page.getByText(/Last valid reading time:/).innerText(),/Last valid reading time: /);
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
     assert.equal(await page.getByText(/Optical hint \(not confirmed\)/).count(),0);
+    await page.locator('.history-row').filter({hasText:'500 m³'}).locator('summary').click();
     await page.getByRole('button',{name:'Show diagnostic images'}).click();
     for(const label of ['Original image','Recognition overlay']){
       const image=page.getByRole('img',{name:label});
@@ -1088,7 +1114,7 @@ test('manual resume confirms continuity independently, rollover is explicitly co
     assert.equal(await page.getByLabel('Meter name',{exact:true}).inputValue(),'Reviewed meter');
     await page.getByRole('button',{name:'Continue',exact:true}).click();
     await completeWizardGeometry(page);
-    await page.getByLabel('Maximum rate (m³/h)').fill('2');
+    await page.getByLabel('Maximum rate (m³/h)',{exact:true}).fill('2');
     await page.getByLabel('Manual baseline (m³)').fill('0');
     await page.getByLabel('Confirm geometry',{exact:true}).check();
     await page.getByLabel('Confirm baseline',{exact:true}).check();
@@ -1109,7 +1135,7 @@ test('manual resume confirms continuity independently, rollover is explicitly co
     assert.equal(calls.length,1);
     assert.equal(await page.getByLabel('Enable scheduled diagnostics').isChecked(),false);
     await page.getByText('Scheduled acquisition stores diagnostics only; no accepted readings.',{exact:true}).waitFor();
-    await page.getByLabel('Rollover capacity (m³, empty = off)').fill('0.00001');
+    await page.getByLabel('Rollover capacity (m³, empty = off)',{exact:true}).fill('0.00001');
     await page.getByLabel('Enable scheduled diagnostics').check();
     await page.getByRole('button',{name:'Save',exact:true}).click();
     await page.getByText('Changes saved.',{exact:true}).waitFor();
@@ -1223,6 +1249,7 @@ test('ingress index document keeps assets, reading requests, diagnostic images a
     assert.equal(new URL(page.url()).pathname,prefix+'/index.html');
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
     await page.getByRole('tab',{name:'History',exact:true}).click();
+    await page.locator('.history-row').filter({hasText:'500 m³'}).locator('summary').click();
     await page.getByRole('button',{name:'Show diagnostic images'}).click();
     for(const label of ['Original image','Recognition overlay']){
       const image=page.getByRole('img',{name:label});
@@ -1266,13 +1293,14 @@ test('guided setup combines image and rotation, maps digit places automatically 
     await page.getByLabel('Manual baseline (m³)').fill('10');
     await page.getByText('Allowed range: 0 to 9.9 m³',{exact:false}).waitFor();
     await page.getByText('The baseline is outside the configured display range.',{exact:false}).waitFor();
+    await page.getByRole('button',{name:'Reviewed & create',exact:true}).click();
+    assert.equal(calls.length,0);
     await page.getByLabel('Manual baseline (m³)').fill('1.23');
     await page.getByText('The baseline does not match the configured resolution.',{exact:false}).waitFor();
     await page.getByLabel('Manual baseline (m³)').fill('1.2');
-    await page.getByLabel('Maximum rate (m³/h)').fill('2');
-    await page.getByLabel('Confirm geometry',{exact:true}).check();
-    await page.getByLabel('Confirm baseline',{exact:true}).check();
-    await page.getByRole('button',{name:'Add meter',exact:true}).click();
+    await page.getByLabel('Maximum rate (m³/h)',{exact:true}).fill('2');
+    assert.equal(calls.length,0);
+    await page.getByRole('button',{name:'Reviewed & create',exact:true}).click();
     await page.getByRole('heading',{name:'Guided water meter',exact:true}).waitFor();
     assert.deepEqual(calls[0].body.digits.map(x=>x.exponent),[0,-1]);
     assert.equal(calls[0].body.operation.baseline_m3,'1.2');
@@ -1287,7 +1315,7 @@ test('guided rotation uses non-persistent guides and one/five-degree adjustments
     await page.getByLabel('Zählername',{exact:true}).fill('Wasser');
     await page.getByLabel('JPEG-Referenz hochladen').setInputFiles({name:'synthetic.jpg',mimeType:'image/jpeg',buffer:testJpeg});
     await page.locator('.reference-workspace svg').waitFor();
-    assert.equal(await page.locator('.alignment-guides line').count(),6);
+    assert.equal(await page.locator('.alignment-guides line').count(),14);
     await page.getByRole('button',{name:'1 Grad im Uhrzeigersinn',exact:true}).click();
     assert.equal(await page.locator('#fine-angle').inputValue(),'1');
     await page.getByRole('button',{name:'5 Grad gegen den Uhrzeigersinn',exact:true}).click();
@@ -1298,7 +1326,7 @@ test('guided rotation uses non-persistent guides and one/five-degree adjustments
     await page.getByRole('button',{name:'Rotate 5 degrees clockwise',exact:true}).click();
     assert.equal(await page.locator('#fine-angle').inputValue(),'1');
     await page.getByLabel('Show alignment guides',{exact:true}).check();
-    assert.equal(await page.locator('.alignment-guides line').count(),6);
+    assert.equal(await page.locator('.alignment-guides line').count(),14);
     assert.deepEqual(calls,[]);
     assert.equal(await page.getByText('No camera (demo)',{exact:true}).count(),0);
   });
@@ -1335,10 +1363,9 @@ test('guided manual drag and optional pointer keep geometry review explicit with
     await page.getByLabel('Center, zero position and direction checked',{exact:true}).check();
     await page.getByRole('button',{name:'Continue',exact:true}).click();
     await page.getByLabel('Manual baseline (m³)').fill('1.2');
-    await page.getByLabel('Maximum rate (m³/h)').fill('2');
-    await page.getByLabel('Confirm geometry',{exact:true}).check();
-    await page.getByLabel('Confirm baseline',{exact:true}).check();
-    await page.getByRole('button',{name:'Add meter',exact:true}).click();
+    await page.getByLabel('Maximum rate (m³/h)',{exact:true}).fill('2');
+    assert.equal(calls.length,0);
+    await page.getByRole('button',{name:'Reviewed & create',exact:true}).click();
     await page.getByRole('heading',{name:'Manual guided pointer',exact:true}).waitFor();
     assert.equal(calls.length,1);
     assert.deepEqual(calls[0].body.digits.map(x=>x.exponent),[0]);
@@ -1384,10 +1411,9 @@ test('guided rotation after digit mapping reorders physical positions and requir
     await page.getByRole('button',{name:'Continue',exact:true}).click();
     await page.getByRole('button',{name:'Skip pointers',exact:true}).click();
     await page.getByLabel('Manual baseline (m³)').fill('12');
-    await page.getByLabel('Maximum rate (m³/h)').fill('2');
-    await page.getByLabel('Confirm geometry',{exact:true}).check();
-    await page.getByLabel('Confirm baseline',{exact:true}).check();
-    await page.getByRole('button',{name:'Add meter',exact:true}).click();
+    await page.getByLabel('Maximum rate (m³/h)',{exact:true}).fill('2');
+    assert.equal(calls.length,0);
+    await page.getByRole('button',{name:'Reviewed & create',exact:true}).click();
     await page.getByRole('heading',{name:'Rotated guided meter',exact:true}).waitFor();
     assert.deepEqual(calls[0].body.digits.map(x=>x.id),original.slice().reverse());
     assert.deepEqual(calls[0].body.digits.map(x=>x.exponent),[1,0]);
@@ -1400,11 +1426,12 @@ test('latest rejected optical hint and diagnostic images are visible in overview
   await withPage(320,'de-DE',async({page,calls})=>{
     await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
     await page.getByText('Optischer Vorschlag (nicht bestätigt): 12,345678 m³',{exact:true}).waitFor();
+    await page.locator('.last-attempt > summary').click();
     await page.getByText('Grund: Zeitbasis nicht für bestätigte Messungen qualifiziert',{exact:true}).waitFor();
     await page.getByText('Das ist eine Sicherheitsvoraussetzung, kein Hinweis auf eine falsch eingestellte Uhr.',{exact:true}).waitFor();
     assert.equal(await page.locator('.readout').filter({hasText:'12,345678 m³'}).count(),0);
-    await page.getByRole('button',{name:'Diagnosebilder anzeigen',exact:true}).click();
     for(const label of ['Originalbild','Erkennungs-Markierungen']){
+      await page.getByRole('button',{name:label==='Originalbild'?'Original':'Erkennung',exact:true}).click();
       const image=page.getByRole('img',{name:label,exact:true});
       await image.scrollIntoViewIfNeeded();
       assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight];}),[4,3]);
@@ -1412,10 +1439,95 @@ test('latest rejected optical hint and diagnostic images are visible in overview
     }
     await page.getByRole('tab',{name:'Verlauf',exact:true}).click();
     await page.getByText('Keine Messungen vorhanden.',{exact:true}).waitFor();
+    await page.locator('.history-row').filter({hasText:'12,345678 m³'}).locator('summary').click();
     await page.getByText('Optischer Vorschlag (nicht bestätigt): 12,345678 m³',{exact:true}).waitFor();
     await page.getByLabel('Sprache',{exact:true}).selectOption('en');
     await page.getByText('No readings available.',{exact:true}).waitFor();
+    await page.locator('.history-row').filter({hasText:'12.345678 m³'}).locator('summary').click();
     await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).waitFor();
     assert.equal(calls.length,0);
   },{readingData:{accepted:null,attempt}});
+});
+
+
+test('approved brand and meter management use explicit revision-bound operations',async()=>{
+  await withPage(1200,'de-DE',async({page,calls,setFailPatch})=>{
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    assert.equal(await page.title(),'Wasserzähler-Ausleser');
+    assert.equal(await page.locator('.brand svg').count(),1);
+    assert.equal(await page.locator('link[rel=icon]').count(),1);
+    const menu=()=>page.locator('.desktop-nav').getByRole('button',{name:'Zähleraktionen: '+initial.name,exact:true});
+    await menu().click();await page.getByRole('button',{name:'Umbenennen',exact:true}).click();
+    await page.getByRole('dialog').getByLabel('Zählername',{exact:true}).fill('Umbenannter Zähler');
+    await page.getByRole('dialog').getByRole('button',{name:'Abbrechen',exact:true}).click();assert.equal(calls.length,0);
+    await menu().click();await page.getByRole('button',{name:'Umbenennen',exact:true}).click();
+    const dialog=page.getByRole('dialog');await dialog.getByLabel('Zählername',{exact:true}).fill('Umbenannter Zähler');
+    await dialog.getByRole('button',{name:'Umbenennen',exact:true}).click();await page.getByRole('heading',{name:'Umbenannter Zähler',exact:true}).waitFor();
+    assert.deepEqual(calls[0].body,{expected_revision:0,step:'source',name:'Umbenannter Zähler'});
+    const actions=()=>page.locator('.desktop-nav').getByRole('button',{name:'Zähleraktionen: Umbenannter Zähler',exact:true});
+    await actions().click();await page.getByRole('button',{name:'Fortsetzen',exact:true}).click();await dialog.getByRole('button',{name:'Fortsetzen',exact:true}).click();
+    await page.getByText('Geplant aktiv',{exact:true}).first().waitFor();assert.deepEqual(calls[1].body,{expected_revision:1,enabled:true});
+    await actions().click();await page.getByRole('button',{name:'Pausieren',exact:true}).click();await dialog.getByRole('button',{name:'Pausieren',exact:true}).click();
+    await page.getByText('Pausiert',{exact:true}).first().waitFor();assert.deepEqual(calls[2].body,{expected_revision:2,enabled:false});
+    await actions().click();await page.getByRole('button',{name:'Löschen',exact:true}).click();await dialog.getByRole('button',{name:'Abbrechen',exact:true}).click();assert.equal(calls.length,3);
+    await actions().click();await page.getByRole('button',{name:'Löschen',exact:true}).click();await dialog.getByRole('button',{name:'Endgültig löschen',exact:true}).click();
+    await page.getByRole('heading',{name:'Keine Zähler',exact:true}).waitFor();assert.deepEqual(calls[3].body,{expected_revision:3,confirm_delete:true});
+    await page.getByLabel('Sprache',{exact:true}).selectOption('en');assert.equal(await page.title(),'Water Meter Reader');
+  });
+});
+
+
+test('approved marine theme, mark and favicon are legible at small dimensions in both modes',async()=>{
+  await withPage(320,'en-US',async({page})=>{
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    const logo=page.locator('.brand-mark');assert.equal(await logo.getAttribute('aria-hidden'),'true');
+    for(const mode of ['light','dark']){
+      await page.emulateMedia({colorScheme:mode});
+      assert.equal(await page.locator('html').getAttribute('data-theme'),mode);
+      const shape=await logo.evaluate(svg=>({width:svg.getBoundingClientRect().width,ink:getComputedStyle(svg.querySelector('.logo-ink')).fill,accent:getComputedStyle(svg.querySelector('.logo-accent-stroke')).stroke}));
+      assert.equal(shape.width,24);assert.equal(shape.ink,mode==='dark'?'rgb(231, 239, 248)':'rgb(21, 61, 72)');assert.notEqual(shape.accent,shape.ink);
+      const decoded=await page.locator('link[rel=icon]').evaluate(async link=>{const img=new Image();img.src=link.href;await img.decode();const canvas=document.createElement('canvas');canvas.width=16;canvas.height=16;const ctx=canvas.getContext('2d');ctx.drawImage(img,0,0,16,16);return {pixels:Array.from(ctx.getImageData(0,0,16,16).data).filter((value,i)=>i%4===3&&value>0).length,data:canvas.toDataURL('image/png')};});
+      assert(decoded.pixels>25&&decoded.pixels<245,'16px icon must render a visible, non-solid mark');
+      if(process.env.WMR_REDESIGN_SCREENSHOTS){await page.screenshot({path:`${process.env.WMR_REDESIGN_SCREENSHOTS}/workspace-${mode}-mobile.png`});await logo.screenshot({path:`${process.env.WMR_REDESIGN_SCREENSHOTS}/logo-${mode}-24.png`});await fs.writeFile(`${process.env.WMR_REDESIGN_SCREENSHOTS}/favicon-${mode}-16.png`,Buffer.from(decoded.data.split(',')[1],'base64'));}
+      if(mode==='light')await page.getByRole('button',{name:'Toggle theme',exact:true}).click();
+    }
+  },{ingress:true});
+});
+
+
+test('meter menu never overwrites stale configuration or bypasses Home Assistant deletion guard',async()=>{
+  await withPage(320,'en-US',async({page,calls,changeMeterName,haCalls})=>{
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    const action=()=>page.locator('.mobile-nav').getByRole('button',{name:'Meter actions: '+initial.name,exact:true});
+    await action().click();await page.getByRole('button',{name:'Rename',exact:true}).click();
+    const dialog=page.getByRole('dialog');await dialog.getByLabel('Meter name',{exact:true}).fill('Stale rename');
+    changeMeterName('Remote rename');await dialog.getByRole('button',{name:'Rename',exact:true}).click();
+    await dialog.getByText('Change unavailable:',{exact:false}).waitFor();assert.equal(calls.length,1);assert.deepEqual(calls[0].body,{expected_revision:0,step:'source',name:'Stale rename'});
+    await dialog.getByRole('button',{name:'Reload meter list'}).click();await page.getByRole('heading',{name:'Remote rename',exact:true}).waitFor();
+    const remote=()=>page.locator('.mobile-nav').getByRole('button',{name:'Meter actions: Remote rename',exact:true});
+    await remote().click();await page.getByRole('button',{name:'Resume',exact:true}).click();await dialog.getByRole('button',{name:'Resume',exact:true}).click();
+    await page.locator('.detail-head').getByText('Scheduled active',{exact:true}).waitFor();
+    await remote().click();await page.getByRole('button',{name:'Delete',exact:true}).click();
+    await dialog.getByText('Global Home Assistant output must be disabled and its cleanup for this meter finished. Scheduled diagnostics for this meter stop upon deletion.',{exact:true}).waitFor();
+    await dialog.getByRole('button',{name:'Delete permanently',exact:true}).click();
+    await dialog.getByText('Deletion unavailable:',{exact:false}).waitFor();assert.equal(calls.length,3);assert.equal(haCalls.length,0);assert.deepEqual(calls[2].body,{expected_revision:2,confirm_delete:true});
+    await dialog.getByRole('button',{name:'Cancel',exact:true}).click();await page.getByRole('heading',{name:'Remote rename',exact:true}).waitFor();
+  },{haSettings:{enabled:true,url:'mqtt://192.168.10.77',status:'pending'}});
+});
+
+
+test('manual update uses the guarded acquisition endpoint from the actual overview and ingress mount',async()=>{
+  const attempt={observation_id:'dddddddd-dddd-4ddd-8ddd-dddddddddddd',status:'rejected',reason:'clock_unverified',candidate_raw_m3:null,optical_hint_m3:null,quality_ppm:null,consecutive_failures:1,completed_at_ms:1798636805000,has_diagnostic:false};
+  await withPage(1200,'de-DE',async({page,calls,manualCalls,requests,changeMeterName})=>{
+    await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
+    const update=page.getByRole('button',{name:'Jetzt Messwert aktualisieren',exact:true});assert.equal(await update.isEnabled(),true);assert.equal(manualCalls.length,0);
+    // Another configuration revision after overview load must be fetched on the explicit click.
+    changeMeterName('Renamed while open');
+    await update.click();await page.getByText('Neuer Versuch angezeigt.',{exact:true}).waitFor();
+    assert.match(await page.locator('.attempt-status').innerText(),/Diagnose, nicht bestätigt/);
+    assert.deepEqual(manualCalls,[{expected_revision:1}]);assert.equal(calls.length,0);
+    const post=requests.find(r=>r.path.endsWith('/reading/request-now'));assert.equal(post?.method,'POST');assert.equal(post.intent,'same-origin');
+    assert.equal(await page.locator('.readout').filter({hasText:'Noch keine bestätigte Messung'}).count(),1);
+    const box=await update.boundingBox(),readout=await page.locator('.readout').boundingBox();assert(box&&readout&&box.x>=readout.x&&Math.abs(box.y-readout.y)<40,'manual action should be beside the readout at desktop width');
+  },{ingress:true,acquisitionEnabled:true,manualReading:{accepted:null,attempt}});
 });

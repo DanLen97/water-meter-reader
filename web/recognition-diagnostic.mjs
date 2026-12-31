@@ -187,6 +187,19 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
       const {regions,modelId}=parseResponse(response,config,engine,requestedMetadata,requestedLegacy);
       outcome.replaceChildren();
       if(modelId!==null)outcome.append(node('p',t('Ergebnismodell','Result model')+': '+modelId,'muted small'));
+      const complete=regions.length>0&&regions.every(r=>r.status==='candidate'&&r.candidate!==null);
+      const summary=node('div',undefined,'recognition-summary');
+      summary.append(node('strong',complete?t('✓ Optischer Test erfolgreich','✓ Optical test succeeded'):t('Optischer Test: nicht eindeutig','Optical test: uncertain'),complete?'optical-success':'optical-uncertain'));
+      const rawDigits=regions.filter(r=>r.kind==='digit');
+      if(engine==='phase'&&rawDigits.length&&rawDigits.every(r=>typeof r.raw_confidence==='number')){
+        const lowest=Math.min(...rawDigits.map(r=>r.raw_confidence));
+        summary.append(node('p',new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:1}).format(lowest*100)+' / 100','optical-score'),
+          node('p',t('Niedrigster optischer Modellscore (unkalibriert), keine Wahrscheinlichkeit.','Lowest optical model score (uncalibrated), not a probability.'),'muted small'));
+      }
+      summary.append(node('p',t('Kein bestätigter Messwert.','Not a confirmed reading.'),'muted small'));
+      const details=node('details',undefined,'recognition-details');
+      details.append(node('summary',t('Details','Details')));
+      outcome.append(summary,details);
       let digits=0,dials=0;
       for(const r of regions){
         const title=r.kind==='digit'?`${t('Ziffer','Digit')} ${++digits}`:`${t('Zeiger','Dial')} ${++dials}`;
@@ -214,9 +227,9 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
         if(r.kind==='dial'&&typeof r.clockwise==='boolean')row.append(node('p',t('Drehrichtung','Direction')+': '+(r.clockwise?t('Im Uhrzeigersinn','Clockwise'):t('Gegen den Uhrzeigersinn','Counterclockwise')),'small'));
         if(r.kind==='digit'&&r.polarity)row.append(node('p',r.polarity==='dark_on_light'?t('Dunkel auf hell','Dark on light'):t('Hell auf dunkel','Light on dark'),'small'));
         if(r.crop_jpeg_base64!==null){const img=node('img');img.alt=t('Diagnoseausschnitt','Diagnostic crop');img.width=128;img.loading='lazy';img.src='data:image/jpeg;base64,'+r.crop_jpeg_base64;row.append(img);}
-        outcome.append(row);
+        details.append(row);
       }
-      if(!config.dials.length)outcome.append(node('p',t('Keine Zeiger konfiguriert.','No dials configured.'),'muted small'));
+      if(!config.dials.length)details.append(node('p',t('Keine Zeiger konfiguriert.','No dials configured.'),'muted small'));
         }catch(error){if(current()){
       blocked=error.status===409;
       const message=blocked?t('Konfiguration geändert. Gespeicherte Konfiguration neu laden.','Configuration changed. Reload the stored configuration.'):

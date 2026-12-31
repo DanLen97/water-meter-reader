@@ -50,10 +50,18 @@ async function fixture(fn,width=320,options={}){
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
   }finally{await browser.close();}
 }
+async function openDiagnosticDetails(page){
+  const details=page.locator('.recognition-details');
+  await details.waitFor();
+  assert.equal(await details.getAttribute('open'),null,'details are collapsed by default');
+  await details.locator('summary').click();
+  assert.notEqual(await details.getAttribute('open'),null);
+}
 test('explicit diagnostic test shows leading zero candidate and uncertain roller independently; never auto-requests',async()=>{
   await fixture(async(page,calls)=>{
     assert.deepEqual(calls,[]);
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await openDiagnosticDetails(page);
     await page.getByText('Candidate: 0',{exact:true}).waitFor();
     await page.getByText('Partial or clipped digit',{exact:true}).waitFor();
     assert.equal(await page.getByRole('button',{name:/save|accept|publish/i}).count(),0);
@@ -101,6 +109,7 @@ test('dial diagnostic shows calibrated zero, detected angle and boundary uncerta
   const dialReply={...reply,regions:[...reply.regions,{id:'p1',kind:'dial',status:'uncertain',reason:'boundary_ambiguous',candidate:null,confidence:null,crop_jpeg_base64:null,angle_deg:359.4,zero_angle_deg:0,uncertainty_deg:2.1,phase_deg:359.4,clockwise:true}]};
   await fixture(async(page,calls)=>{
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await openDiagnosticDetails(page);
     const dial=page.getByRole('article').filter({has:page.getByRole('heading',{name:'Dial 1',exact:true})});
     await dial.getByText('Near digit boundary (including 9 to 0)',{exact:true}).waitFor();
     await dial.getByText('Detected angle: 359.4°',{exact:true}).waitFor();
@@ -119,6 +128,7 @@ test('quality-rejected raw OCR digit is diagnostic evidence only and has a bound
   const raw={...reply,regions:[reply.regions[0],{...reply.regions[1],reason:'image_quality',raw_candidate:9,confidence:0.93,crop_jpeg_base64:jpeg}]};
   await fixture(async(page,calls)=>{
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await openDiagnosticDetails(page);
     const digit=page.getByRole('article').filter({has:page.getByRole('heading',{name:'Digit 2',exact:true})});
     await digit.getByText('Raw OCR (not a candidate): 9',{exact:true}).waitFor();
     await digit.getByText('Insufficient image quality',{exact:true}).waitFor();
@@ -150,6 +160,7 @@ test('available own local phase model status and exact result identity are visib
     assert.deepEqual(metadataCalls,['GET']);assert.deepEqual(calls,[]);
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Result model: '+modelId,{exact:true}).waitFor();
+    await openDiagnosticDetails(page);
     await page.getByText('Candidate: 2',{exact:true}).waitFor();
     await page.getByText('Window center ambiguous',{exact:true}).waitFor();
     assert.deepEqual(calls,[{method:'POST',body:{expected_revision:7,reference_digest:digest,engine:'phase'}}]);
@@ -165,6 +176,7 @@ test('known missing phase model requires explicit stock choice without changing 
     await page.getByLabel('Erkennungsmodell').selectOption('stock');
     assert.deepEqual(calls,[]);
     await page.getByRole('button',{name:'Erkennung testen',exact:true}).click();
+    await openDiagnosticDetails(page);
     await page.getByText('Kandidat: 0',{exact:true}).waitFor();
     assert.equal(calls[0].body.engine,'stock');
   },320,{language:'de',metadata:{...metadata,phase:{available:false,model_id:null,diagnostic_only:true}},reply:{...reply,model_id:null,diagnostic_only:true},defaultEngine:'phase'});
@@ -174,6 +186,7 @@ test('missing old-backend metadata gives a truthful unknown status and preserves
     await page.getByText('Model status unavailable',{exact:true}).waitFor();
     assert.deepEqual(metadataCalls,['GET']);assert.deepEqual(calls,[]);
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await openDiagnosticDetails(page);
     await page.getByText('Candidate: 0',{exact:true}).waitFor();
     assert.equal(calls.length,1);
   });
@@ -207,6 +220,7 @@ test('metadata loading and malformed model metadata do not authorize a phase req
     assert.deepEqual(calls,[]);
     await page.getByLabel('Recognition engine').selectOption('stock');
     await test.click();
+    await openDiagnosticDetails(page);
     await page.getByText('Candidate: 0',{exact:true}).waitFor();
     assert.equal(calls[0].body.engine,'stock');
   },320,{metadata:{...metadata,phase:{...metadata.phase,diagnostic_only:false}},metadataDelay:750,reply:{...reply,model_id:null,diagnostic_only:true},defaultEngine:'phase'});
@@ -226,6 +240,7 @@ for(const metadataStatus of [404,405]){
       await engine.selectOption('stock');
       assert.deepEqual(calls,[]);
       await test.click();
+      await openDiagnosticDetails(page);
       await page.getByText('Candidate: 0',{exact:true}).waitFor();
       assert.equal(await page.getByText('Result model: '+modelId,{exact:true}).count(),0);
       assert.equal(calls[0].body.engine,'stock');
@@ -250,6 +265,7 @@ for(const language of ['en','de']){
     await fixture(async(page,calls)=>{
       const de=language==='de';
       await page.getByRole('button',{name:de?'Erkennung testen':'Test recognition',exact:true}).click();
+      await openDiagnosticDetails(page);
       const digit=page.getByRole('article').filter({has:page.getByRole('heading',{name:de?'Ziffer 2':'Digit 2',exact:true})});
       await digit.getByText(de?'Kein eindeutiger Kandidat':'No definite candidate',{exact:true}).waitFor();
       await digit.getByText(de?'Modell-Rohhinweis (kein bestätigter Messwert): 7':'Raw model hint (not an accepted reading): 7',{exact:true}).waitFor();
@@ -275,6 +291,7 @@ test('raw optical hint does not resolve a rollover between adjacent digits',asyn
   const transition={...uncertainEvidence,status:'transition_candidate',reason:'observed_adjacent_transition',adjacent:[9,0],phase_tenth:95,raw_phase_tenth:95,group_mass:.95,missing_mass:.02};
   await fixture(async(page,calls)=>{
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await openDiagnosticDetails(page);
     const digit=page.getByRole('article').filter({has:page.getByRole('heading',{name:'Digit 2',exact:true})});
     await digit.getByText('No definite candidate',{exact:true}).waitFor();
     await digit.getByText('Raw model hint (not an accepted reading): 0',{exact:true}).waitFor();
@@ -282,4 +299,35 @@ test('raw optical hint does not resolve a rollover between adjacent digits',asyn
     assert.equal(await digit.getByText('Candidate: 0',{exact:true}).count(),0);
     assert.equal(calls.length,1);
   },320,{metadata,reply:{...phaseReply,regions:[phaseReply.regions[0],{...phaseReply.regions[1],reason:transition.reason,confidence:.95,raw_candidate:0,raw_confidence:.93,phase:transition}]},defaultEngine:'phase'});
+});
+
+test('complete strict optical test has a green-only diagnostic result and lowest raw score, never acceptance',async()=>{
+  const complete={...phaseReply,regions:[
+    {...phaseReply.regions[0],raw_candidate:2,raw_confidence:.97},
+    {...phaseReply.regions[0],id:'d2',raw_candidate:2,raw_confidence:.92}
+  ]};
+  await fixture(async(page,calls)=>{
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('✓ Optical test succeeded',{exact:true}).waitFor();
+    assert.equal(await page.locator('.optical-success').count(),1);
+    await page.getByText('92 / 100',{exact:true}).waitFor();
+    await page.getByText('Lowest optical model score (uncalibrated), not a probability.',{exact:true}).waitFor();
+    await page.getByText('Not a confirmed reading.',{exact:true}).waitFor();
+    await openDiagnosticDetails(page);
+    assert.equal(await page.getByText('Candidate: 2',{exact:true}).count(),2);
+    assert.equal(calls.length,1);
+  },320,{metadata,reply:complete,defaultEngine:'phase'});
+});
+test('a high raw optical score does not color uncertain phase evidence green',async()=>{
+  const mixed={...phaseWithRawHint,regions:[{...phaseWithRawHint.regions[0],raw_candidate:2,raw_confidence:.99},phaseWithRawHint.regions[1]]};
+  await fixture(async(page,calls)=>{
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Optical test: uncertain',{exact:true}).waitFor();
+    assert.equal(await page.locator('.optical-success').count(),0);
+    await page.getByText('98.5 / 100',{exact:true}).waitFor();
+    await page.getByText('Not a confirmed reading.',{exact:true}).waitFor();
+    await openDiagnosticDetails(page);
+    await page.getByText('Raw model hint (not an accepted reading): 7',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Candidate: 7',{exact:true}).count(),0);
+  },320,{metadata,reply:mixed,defaultEngine:'phase'});
 });

@@ -70,10 +70,11 @@ function meterRecord(value) {
      typeof value.id !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value.id) ||
      typeof value.name !== "string" || !value.name.trim() || value.name!==value.name.trim() || /[\p{Cc}]/u.test(value.name) || Array.from(value.name).length > 100 || value.mode !== "demo" ||
      !(value.baseline_m3 === null || canonicalDecimal(value.baseline_m3) === value.baseline_m3) ||
-     !(value.source_id===undefined||value.source_id===null||isId(value.source_id))) {
+     !(value.source_id===undefined||value.source_id===null||isId(value.source_id))||
+     !(value.acquisition_enabled===undefined||typeof value.acquisition_enabled==="boolean")) {
     throw new Error("invalid meter response");
   }
-  return {id:value.id,name:value.name,mode:"demo",baseline_m3:value.baseline_m3,source_id:value.source_id??null};
+  return {id:value.id,name:value.name,mode:"demo",baseline_m3:value.baseline_m3,source_id:value.source_id??null,acquisition_enabled:value.acquisition_enabled??null};
 }
 async function request(path, method = "GET", data, signal) {
   const controller=new AbortController();
@@ -86,12 +87,13 @@ async function request(path, method = "GET", data, signal) {
       ...(data !== undefined ? {body:JSON.stringify(data)} : {})
     });
     if(!response.ok){const error=new Error("API "+response.status);error.status=response.status;throw error;}
+    if(method==="DELETE"&&response.status===204)return null;
     if(!response.headers.get("content-type")?.toLowerCase().includes("application/json"))throw new Error("invalid response type");
     return await response.json();
   }finally{clearTimeout(timeout);signal?.removeEventListener("abort",cancel);}
 }
 const meterUrl = id => API+"/"+encodeURIComponent(id);
-const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,uncertainSaves:new Set(),formError:null,wizard:null,configStep:4};
+const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,uncertainSaves:new Set(),formError:null,wizard:null,configStep:4,meterAction:null};
 let loadSequence = 0, selectionController, toastTimer;
 let haState={loading:false,record:null,draft:null,error:null,blocked:false};
 
@@ -107,12 +109,20 @@ function setLanguage(value) {
 function toggleTheme() {
   theme=theme === "dark" ? "light":"dark";preferences.set("theme",theme);render();
 }
+function brandMark(){
+  const svg=svgElement("svg",{viewBox:"0 0 64 64",width:"28",height:"28","aria-hidden":"true",focusable:"false",class:"brand-mark"});
+  svg.append(svgElement("path",{class:"logo-ink-stroke",fill:"none","stroke-width":7,"stroke-linecap":"square",d:"M10 43a26 26 0 1 1 44 0"}),
+    svgElement("path",{class:"logo-ink",d:"m43 16-15 17 5 5 17-17Z"}),
+    svgElement("path",{class:"logo-accent-stroke",fill:"none","stroke-width":7,"stroke-linecap":"square","stroke-linejoin":"round",d:"M5 51c9.5 0 9.5-6 19-6s10 6 19 6 9.5-6 16-6"}));
+  return svg;
+}
 function renderHeader() {
   document.documentElement.lang=language;document.documentElement.dataset.theme=theme;
   const locale=element("select",{"aria-label":t("Sprache","Language"),onChange:event=>setLanguage(event.target.value)},
     element("option",{value:"de"},"DE"),element("option",{value:"en"},"EN"));
   locale.value=language;
-  header.replaceChildren(element("div",{className:"brand"},"Water Meter Reader"),
+  document.title=t("Wasserzähler-Ausleser","Water Meter Reader");
+  header.replaceChildren(element("div",{className:"brand"},brandMark(),document.title),
     element("div",{className:"top-controls"},locale,button(theme==="dark"?"☀":"☾",toggleTheme,{"aria-label":t("Design wechseln","Toggle theme"),title:t("Design wechseln","Toggle theme")})));
 }
 function replaceRecord(value) {
@@ -164,30 +174,91 @@ function openIntegration() {
   ++loadSequence;selectionController?.abort();
   state.loading=false;state.error=null;if(state.page!=="integration")clearHaSettings();state.page="integration";cameraState.editor=null;render();
 }
+function meterStatus(meter){
+  return meter.acquisition_enabled===true?t("Geplant aktiv","Scheduled active"):meter.acquisition_enabled===false?t("Pausiert","Paused"):t("Lokal","Local");
+}
+function closeMeterAction(){if(state.mutation)return;const id=state.meterAction?.meter.id;state.meterAction=null;render();if(id){const buttons=[...workspace.querySelectorAll(".meter-menu-trigger")];buttons.find(b=>b.offsetParent!==null&&b.getAttribute("data-meter-id")===id)?.focus();}}
+async function openMeterAction(meter,kind){
+  if(state.mutation||state.loading||state.page==="wizard"||state.meterAction)return;
+  if(kind==="edit") {if(state.selectedId!==meter.id||state.page!=="meter")await selectMeter(meter.id);if(state.record?.id===meter.id){state.configStep=0;selectTab("config",true);}return;}
+  const entry=calibrationEntries.get(meter.id);
+  if(Object.values(entry?.dirty??{}).some(Boolean)||state.uncertainSaves.has(meter.id)){
+    showToast(t("Bitte speichere oder verwirf zuerst die Konfigurationsänderungen dieses Zählers.","Save or discard this meter’s configuration changes first."));return;
+  }
+  const action={meter,kind,config:null,loading:true,error:null,name:meter.name};state.meterAction=action;render();
+  try{
+    const config=configurationRecord(await request(configurationUrl(meter.id)),meter.id);
+    if(state.meterAction!==action)return;
+    if(config.name!==meter.name){action.error=t("Der Zähler wurde zwischenzeitlich geändert. Lade die Liste neu.","The meter changed in the meantime. Reload the meter list.");return;}
+    if((kind==="pause"&&!config.operation.enabled)||(kind==="resume"&&config.operation.enabled)){action.error=t("Der Betriebsstatus wurde geändert. Lade die Liste neu.","Acquisition status changed. Reload the meter list.");return;}
+    action.config=config;
+  }catch{if(state.meterAction===action)action.error=t("Konfiguration konnte nicht geladen werden.","Unable to load meter configuration.");}
+  finally{if(state.meterAction===action){action.loading=false;render();}}
+}
+async function confirmMeterAction(action){
+  if(state.meterAction!==action||state.mutation||!action.config||action.error)return;
+  const {kind,meter,config}=action,id=meter.id,name=action.name.trim();
+  if(kind==="rename"&&(!name||Array.from(name).length>100||/[\p{Cc}\p{Cs}]/u.test(name))){action.validation=t("Gib einen Zählernamen mit 1–100 Zeichen ein.","Enter a meter name of 1–100 characters.");render();return;}
+  state.mutation=true;render();
+  try{
+    if(kind==="delete"){
+      const result=await request(meterUrl(id),"DELETE",{expected_revision:config.revision,confirm_delete:true});
+      if(result!==null)throw new Error("unconfirmed deletion");
+      calibrationEntries.delete(id);cameraState.choices.delete(id);state.uncertainSaves.delete(id);state.meters=state.meters.filter(m=>m.id!==id);
+      if(state.selectedId===id){state.record=null;state.selectedId=null;state.page="meter";state.tab="overview";}
+      state.meterAction=null;state.mutation=false;render();showToast(t("Zähler gelöscht.","Meter deleted."));
+      if(!state.selectedId&&state.meters.length)await selectMeter(state.meters[0].id);return;
+    }
+    const enabled=kind==="resume";
+    const update=configurationRecord(await request(kind==="rename"?configurationUrl(id):meterUrl(id)+"/acquisition","PATCH",kind==="rename"?{expected_revision:config.revision,step:"source",name}:{expected_revision:config.revision,enabled}),id);
+    if(update.revision<=config.revision||(kind==="rename"?update.name!==name:update.operation.enabled!==enabled))throw new Error("unconfirmed meter change");
+    const record=configToMeter(update);state.meters=state.meters.map(m=>m.id===id?record:m);if(state.selectedId===id)state.record=record;
+    calibrationEntries.delete(id);cameraState.choices.delete(id);state.meterAction=null;
+    showToast(kind==="rename"?t("Zähler umbenannt.","Meter renamed."):enabled?t("Geplante Diagnosen fortgesetzt.","Scheduled diagnostics resumed."):t("Geplante Diagnosen pausiert.","Scheduled diagnostics paused."));
+  }catch(error){
+    action.error=error.status===409?(kind==="delete"?t("Löschen nicht möglich: Der Zähler wurde geändert, Home Assistant-Ausgabe ist noch aktiv oder die MQTT-Bereinigung nicht abgeschlossen. Prüfe diese Einstellungen separat und lade die Liste neu. Es wurde nichts automatisch deaktiviert.","Deletion unavailable: the meter changed, Home Assistant output is still enabled or its MQTT cleanup incomplete. Check those settings separately and reload the list. Nothing was disabled automatically."):t("Änderung nicht möglich: Konfiguration, Betrieb oder Home Assistant prüfen. Lade die Liste neu, bevor du es erneut versuchst.","Change unavailable: check configuration, operation or Home Assistant. Reload the meter list before retrying.")):t("Änderung nicht bestätigt. Lade die Liste neu und prüfe den gespeicherten Stand.","Change not confirmed. Reload the meter list and check the stored state.");
+    if(state.meters.some(m=>m.id===id)){calibrationEntries.delete(id);cameraState.choices.delete(id);}
+  }finally{state.mutation=false;render();if(state.record?.id===id&&activeConfiguration(id)&&!calibrationEntry(id).loaded)loadCalibration(state.record);}
+}
+function meterActionDialog(){
+  const action=state.meterAction;if(!action)return null;const {kind,meter,config}=action;
+  const label={rename:t("Umbenennen","Rename"),pause:t("Pausieren","Pause"),resume:t("Fortsetzen","Resume"),delete:t("Endgültig löschen","Delete permanently")}[kind];
+  const dialog=element("dialog",{className:"meter-dialog","aria-labelledby":"meter-dialog-title"},
+    element("h2",{id:"meter-dialog-title"},label+": "+meter.name),
+    action.loading?paragraph(t("Konfiguration wird geladen.","Loading configuration."),"muted"):null,
+    action.error?paragraph(action.error,"notice error"):null,
+    config&&kind==="rename"?field(t("Zählername","Meter name"),"meter-rename",action.name,value=>{action.name=value;action.validation=null;},{maxlength:100}):null,
+    config&&kind==="delete"?paragraph(t("Dieser Zähler, seine Konfiguration und seine gespeicherten Messdaten werden unwiderruflich gelöscht. Die Kameraquelle bleibt erhalten.","This meter, its configuration and stored readings will be permanently deleted. Its camera source remains.")):null,
+    config&&kind==="delete"?paragraph(t("Für das Löschen muss die globale Home Assistant-Ausgabe aus sein und ihre Bereinigung für diesen Zähler abgeschlossen sein. Geplante Diagnosen dieses Zählers enden mit dem Löschen.","Global Home Assistant output must be disabled and its cleanup for this meter finished. Scheduled diagnostics for this meter stop upon deletion."),"muted small"):null,
+    config&&kind==="pause"?paragraph(t("Geplante lokale Diagnosen werden angehalten. Gespeicherte Messungen bleiben erhalten.","Scheduled local diagnostics will be paused. Stored readings remain unchanged.")):null,
+    config&&kind==="resume"?paragraph(t("Geplante lokale Diagnosen fortsetzen, sofern alle Sicherheitsvoraussetzungen erfüllt sind. Keine automatische Messwertfreigabe.","Resume scheduled local diagnostics if all safety prerequisites are met. This does not enable automatic reading acceptance.")):null,
+    action.validation?paragraph(action.validation,"notice error"):null,
+    element("div",{className:"form-footer"},button(t("Abbrechen","Cancel"),closeMeterAction,{disabled:state.mutation}),
+      action.error?button(t("Liste neu laden","Reload meter list"),()=>{state.meterAction=null;loadMeters();},{disabled:state.mutation}):button(label,()=>confirmMeterAction(action),{className:kind==="delete"?"danger-button":"primary",disabled:state.mutation||action.loading||!config})));
+  dialog.addEventListener("cancel",event=>{event.preventDefault();closeMeterAction();});return dialog;
+}
+function meterMenu(meter){
+  const pop=element("div",{className:"meter-menu-panel",hidden:""});pop.hidden=true;
+  const trigger=button("⋯",()=>{const wasOpen=!pop.hidden;for(const panel of workspace.querySelectorAll(".meter-menu-panel"))panel.hidden=true;for(const b of workspace.querySelectorAll(".meter-menu-trigger"))b.setAttribute("aria-expanded","false");pop.hidden=wasOpen;trigger.setAttribute("aria-expanded",String(!wasOpen));},{className:"meter-menu-trigger","aria-label":t("Zähleraktionen: ","Meter actions: ")+meter.name,"aria-expanded":"false","data-meter-id":meter.id,disabled:state.mutation});
+  const choice=(label,kind,cls)=>button(label,()=>{pop.hidden=true;trigger.setAttribute("aria-expanded","false");openMeterAction(meter,kind);},{className:cls});
+  pop.append(choice(t("Umbenennen","Rename"),"rename"),choice(t("Konfiguration bearbeiten","Edit configuration"),"edit"));if(meter.acquisition_enabled!==null)pop.append(choice(meter.acquisition_enabled?t("Pausieren","Pause"):t("Fortsetzen","Resume"),meter.acquisition_enabled?"pause":"resume"));pop.append(choice(t("Löschen","Delete"),"delete","danger"));
+  const menu=element("div",{className:"meter-menu"},trigger,pop);menu.addEventListener("keydown",event=>{if(event.key==="Escape"&&!pop.hidden){pop.hidden=true;trigger.setAttribute("aria-expanded","false");trigger.focus();}});return menu;
+}
 function meterNavigation() {
-  const desktop=element("div",{className:"desktop-nav"},
-    element("div",{className:"rail-heading"},element("h2",{},t("Wasserzähler","Water meters")),
-      button("+",openWizard,{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation})));
-  for(const meter of state.meters) desktop.append(button("",()=>selectMeter(meter.id),{
-    className:"meter-nav","aria-current":String(state.page==="meter"&&state.selectedId===meter.id),disabled:state.mutation
-  }));
-  [...desktop.querySelectorAll(".meter-nav")].forEach((item,index)=>{
-    const meter=state.meters[index];item.append(element("strong",{},meter.name),element("small",{},t("Lokal","Local")));
-  });
-  desktop.append(element("div",{className:"rail-footer"},
-    element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),
-    button(t("Home Assistant Integration","Home Assistant Integration"),openIntegration,{"aria-current":String(state.page==="integration"),disabled:state.loading||state.mutation})));
+  const desktop=element("div",{className:"desktop-nav"},element("div",{className:"rail-heading"},element("h2",{},t("Wasserzähler","Water meters"))));
+  for(const meter of state.meters){const selected=state.page==="meter"&&state.selectedId===meter.id;
+    desktop.append(element("div",{className:"meter-entry"+(selected?" selected":"")},button([element("strong",{},meter.name),element("small",{className:meter.acquisition_enabled===true?"meter-active":""},meterStatus(meter))],()=>selectMeter(meter.id),{className:"meter-nav","aria-current":String(selected),disabled:state.mutation}),meterMenu(meter)));
+  }
+  desktop.append(button(t("+  Neuer Zähler","+  New meter"),openWizard,{className:"add-meter","aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),element("div",{className:"rail-footer"},element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),button("Home Assistant Integration",openIntegration,{"aria-current":String(state.page==="integration"),disabled:state.loading||state.mutation})));
   const mobileSelect=element("select",{"aria-label":t("Wasserzähler auswählen","Select water meter"),disabled:state.mutation,onChange:event=>selectMeter(event.target.value)});
   mobileSelect.append(element("option",{value:""},t("Wasserzähler","Water meters")));
-  for(const meter of state.meters) mobileSelect.append(element("option",{value:meter.id},meter.name));
+  for(const meter of state.meters)mobileSelect.append(element("option",{value:meter.id},meter.name));
   mobileSelect.value=state.page==="meter"?state.selectedId||"":"";
-  const mobile=element("div",{className:"mobile-nav"},mobileSelect,
-    button("+",openWizard,{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),
-    button("Home Assistant",openIntegration,{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}));
+  const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",openWizard,{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,button("Home Assistant",openIntegration,{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}));
   return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
 }
 function overviewView(record) {
-  return readingPanel({meterId:record.id,language,request,resourceUrl:appUrl,isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
+  return readingPanel({meterId:record.id,language,request,resourceUrl:appUrl,paused:record.acquisition_enabled===null?null:!record.acquisition_enabled,onHistory:()=>selectTab("history",true),isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
 }
 function historyView(record) {
   return readingPanel({meterId:record.id,language,history:true,request,resourceUrl:appUrl,isCurrent:()=>state.page==='meter'&&state.tab==='history'&&state.record?.id===record.id});
@@ -640,7 +711,7 @@ function configurationRecord(value,id){
   else orientationFrame({width:1,height:1},value.orientation);
   return value;
 }
-function configToMeter(config){return meterRecord({id:config.id,name:config.name,source_id:config.source_id,mode:"demo",baseline_m3:config.operation.baseline_m3});}
+function configToMeter(config){return meterRecord({id:config.id,name:config.name,source_id:config.source_id,mode:"demo",baseline_m3:config.operation.baseline_m3,acquisition_enabled:config.operation.enabled});}
 function operationFromConfig(config){
   const o=config.operation;
   return {...o,baseline_m3:baselineInput(o.baseline_m3),max_rate_m3_per_hour:baselineInput(o.max_rate_m3_per_hour),rollover_capacity_m3:baselineInput(o.rollover_capacity_m3),confirmBaseline:false,refreshBaseline:false};
@@ -996,7 +1067,7 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
   svg.append(svgElement("g",{transform:"matrix("+frame.matrix.join(" ")+")"},svgElement("image",{href:image.dataUrl,x:0,y:0,width:image.width,height:image.height,preserveAspectRatio:"none"})));
   if(reference&&entry.alignmentGuides!==false){
     const grid=svgElement("g",{class:"alignment-guides","aria-hidden":"true"});
-    for(const fraction of [.25,.5,.75]){
+    for(const fraction of [1/8,2/8,3/8,4/8,5/8,6/8,7/8]){
       grid.append(svgElement("line",{x1:0,x2:frame.width,y1:frame.height*fraction,y2:frame.height*fraction}),svgElement("line",{x1:frame.width*fraction,x2:frame.width*fraction,y1:0,y2:frame.height}));
     }
     svg.append(grid);
@@ -1107,14 +1178,15 @@ function referenceView(record,entry){
   return element("div",{className:"source-workspace reference-workspace"+(guidedSetup(entry)?" guided-reference":"")},
     element("div",{"data-calibration-preview":""},canvasGeometry(entry,{reference:true})),
     element("div",{className:"source-main"},
-      element("h2",{},t("Referenz & Ausrichtung","Reference & alignment")),
+      element("h2",{},t("Referenz & Ausrichtung","Reference & alignment")),proposalControls(entry),
       blocked?paragraph(t("Speichere oder verwirf zuerst die ungespeicherten Ziffern- oder Zeigerbereiche.","Save or discard unsaved digit or dial regions first."),"notice"):null,paragraph(t("Das unveränderte JPEG bleibt erhalten. Gedrehte Vorschau ist vorläufig; gespeicherte Originalbereiche werden neu berechnet und müssen erneut geprüft und bestätigt werden.","The original JPEG is retained. The rotated preview is tentative; saved original regions are recalculated and must be reviewed and confirmed again."),"muted small"),
-      element("div",{className:"field"},element("label",{for:"reference-file"},t("JPEG-Referenz hochladen","Upload JPEG reference")),
-        element("input",{id:"reference-file",type:"file",accept:"image/jpeg,.jpg,.jpeg",disabled:state.mutation||entry.referenceLoading||blocked,onChange:e=>localReference(entry,e.target.files?.[0])})),
+      element("div",{className:"reference-sources"},button(t("Kamerabild als Referenz laden","Capture reference image"),()=>captureReference(entry,record),{disabled:!sourceId||state.mutation||entry.referenceLoading||blocked||!!entry.assignmentEdited||!!entry.sourceReviewRequired}),
+        element("span",{className:"reference-or"},t("oder","or")),element("div",{className:"field"},element("label",{for:"reference-file"},t("JPEG-Referenz hochladen","Upload JPEG reference")),
+        element("input",{id:"reference-file",type:"file",accept:"image/jpeg,.jpg,.jpeg",disabled:state.mutation||entry.referenceLoading||blocked,onChange:e=>localReference(entry,e.target.files?.[0])}))),
       entry.pendingImage?.name?paragraph(t("Ausgewählt: ","Selected: ")+entry.pendingImage.name,"muted small"):null,entry.config?.reference&&entry.pendingImage&&entry.pendingImage.dataUrl!==entry.image?.dataUrl?paragraph(t("Beim Speichern einer anderen Referenz werden die bisherigen Bereiche entfernt.","Storing a different reference removes the previous regions."),"notice"):null,
       paragraph(t("Maximal 5 MiB, 4096 Pixel je Seite und 4 Megapixel.","Maximum 5 MiB, 4096 pixels per side and 4 megapixels."),"muted small"),
-      button(t("Kamerabild als Referenz laden","Capture reference image"),()=>captureReference(entry,record),{disabled:!sourceId||state.mutation||entry.referenceLoading||blocked||!!entry.assignmentEdited||!!entry.sourceReviewRequired}),
       wizard&&currentTestFrame(entry,sourceId)?button(t("Kamera-Testbild verwenden","Use camera test image"),()=>captureReference(entry,record,true),{disabled:entry.referenceLoading||state.mutation}):null,
+      element("div",{className:"rotation-controls"},element("h3",{},t("Drehung","Rotation")),
       element("div",{className:"source-actions"},
         button("↶ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns-1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad gegen den Uhrzeigersinn","Rotate 90 degrees counterclockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked}),
         button("↷ 90°",()=>{rotateDraft(entry,entry.orientation.quarter_turns+1,entry.orientation.fine_millidegrees);render();},{"aria-label":t("90 Grad im Uhrzeigersinn","Rotate 90 degrees clockwise"),disabled:!img||state.mutation||entry.referenceLoading||blocked}),
@@ -1125,9 +1197,9 @@ function referenceView(record,entry){
       checkbox(t("Ausrichtungshilfen anzeigen","Show alignment guides"),"alignment-guides",entry.alignmentGuides!==false,v=>{entry.alignmentGuides=v;refresh();},!img),
       element("div",{className:"field"},element("label",{for:"fine-angle"},t("Feinwinkel (°)","Fine angle (°)")),
         element("input",{id:"fine-angle",type:"number",min:"-45",max:"45",step:"0.001",value:entry.orientation.fine_millidegrees/1000,disabled:!img||state.mutation||entry.referenceLoading||blocked,
-          onInput:event=>{const el=event.target;if(el.value!==""&&el.validity.valid){rotateDraft(entry,entry.orientation.quarter_turns,Math.round(Number(el.value)*1000));}else entry.referenceError="fine_angle";refresh();}})),
+          onInput:event=>{const el=event.target;if(el.value!==""&&el.validity.valid){rotateDraft(entry,entry.orientation.quarter_turns,Math.round(Number(el.value)*1000));}else entry.referenceError="fine_angle";refresh();}}))),
       paragraph(entry.referenceError?calibrationErrorMessage(entry.referenceError):entry.referenceLoading?t("Bild wird geladen…","Loading image…"):entry.rotationPreviewUnavailable?t("Vorschau nicht möglich. Beim Speichern werden die Originalbereiche serverseitig geprüft.","Preview unavailable. Saving validates the original regions on the server."):t("Geometrie nach Drehung erneut prüfen.","Review geometry again after rotation."),"muted small"),
-      element("p",{id:"rotation-warning",className:"source-error","aria-live":"polite"}),proposalControls(entry),
+      element("p",{id:"rotation-warning",className:"source-error","aria-live":"polite"}),
       wizard?null:element("div",{className:"source-actions"},
         button(entry.pendingImage?t("Referenz speichern","Store reference"):t("Drehung speichern","Save rotation"),()=>saveReference(record,entry),{id:"save-reference",className:"primary",disabled:!img||state.mutation||entry.referenceLoading||blocked||!!entry.referenceError||(!entry.pendingImage&&sameOrientation(entry.orientation,entry.config.orientation))||state.uncertainSaves.has(record.id)}),
         button(t("Änderungen verwerfen","Discard reference changes"),()=>discardReferenceDraft(entry),{disabled:state.mutation||entry.referenceLoading||!entry.dirty.reference}),button(t("Neu laden","Reload reference"),()=>loadCalibration(record),{disabled:state.mutation||entry.referenceLoading||blocked}))));
@@ -1212,10 +1284,10 @@ function regionEditor(entry,kind){
   const rectField=(name,key,r)=>exact(name,"region-"+key,r.rect[key],n=>edit(old=>({...old,rect:{...old.rect,[key]:n}})),true);
   const pointField=(name,key,axis,r)=>exact(name,"region-"+key+"-"+axis,r[key][axis],n=>edit(old=>({...old,[key]:{...old[key],[axis]:n}})),true);
   const r=selected();
-  return element("div",{className:"source-workspace region-workspace"},
+  return element("div",{className:"region-editor-flow"},proposalControls(entry,kind),element("div",{className:"source-workspace region-workspace"},
     element("div",{},element("h2",{},kind==="digits"?t("Ziffernwerk","Roller digits"):t("Analoge Zeiger","Analog dials")),
       paragraph(guided?t("Vorschläge prüfen oder Manuell markieren wählen und einen Rahmen um jede Stelle ziehen. Rahmen lassen sich verschieben und vergrößern.","Review suggestions or choose Mark manually and drag a box around each place. Boxes can be moved and resized."):t("Bereich ziehen oder an der Ecke skalieren. Exakte Positionen rechts einstellen.","Drag a region or resize its corner. Use the exact position fields."),"muted small"),
-      canvasGeometry(entry,{kind,editable:true}),proposalControls(entry,kind),
+      canvasGeometry(entry,{kind,editable:true}),
       guided?button(t("Manuell markieren","Mark manually"),()=>{entry.drawRegion=kind;render();},{className:entry.drawRegion===kind?"primary":"",disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)}):null,
       button(kind==="digits"?t("Ziffer hinzufügen","Add digit"):t("Zeiger hinzufügen","Add dial"),()=>newRegion(entry,kind),{disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)})),
     element("div",{className:"source-main"},guided?guidedLayoutPanel(entry,kind):null,element("h2",{},guided?t("Markierte Stellen","Marked places"):t("Bereiche","Regions")),
@@ -1238,7 +1310,7 @@ function regionEditor(entry,kind){
               element("option",{value:"",selected:!r.direction},t("Drehrichtung wählen","Choose direction")),element("option",{value:"cw",selected:r.direction==="cw"},t("Im Uhrzeigersinn","Clockwise")),
               element("option",{value:"ccw",selected:r.direction==="ccw"},t("Gegen Uhrzeigersinn","Counterclockwise")))),
           guided?checkbox(t("Mitte, Nullstellung und Drehrichtung geprüft","Center, zero position and direction checked"),"pointer-reviewed",entry.pointerReviewed.has(r.id),value=>{if(value)entry.pointerReviewed.add(r.id);else entry.pointerReviewed.delete(r.id);entry.confirmGeometry=false;entry.operation.confirmBaseline=false;},!dialCalibrationValid(r,frame)):null):null):
-        paragraph(t("Noch kein Bereich.","No regions yet."),"muted")));
+        paragraph(t("Noch kein Bereich.","No regions yet."),"muted"))));
 }
 function calibrationErrorMessage(code){
   const messages={
@@ -1312,22 +1384,40 @@ function guidedOperationView(entry){
     paragraph(t("Lies den aktuellen Wert direkt vom Zähler ab. Er ist der manuelle Ausgangspunkt, keine automatische Messung.","Read the current value directly from the meter. It is the manual starting point, not an automatic reading.")),
     field(t("Manueller Ausgangswert (m³)","Manual baseline (m³)"),"op-baseline_m3",o.baseline_m3,v=>{o.baseline_m3=v;o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;refresh();},{inputmode:"decimal",maxlength:32}),
     paragraph(help,"small muted"),element("p",{id:"guided-baseline-status",className:"small","aria-live":"polite"}),
-    checkbox(t("Ausgangswert bestätigen","Confirm baseline"),"confirm-baseline",o.confirmBaseline,v=>{o.confirmBaseline=v;},!validGeometry||!o.baseline_m3||!!baselineCompatibility(entry,canonicalDecimal(o.baseline_m3.trim().replace(",",".")))),
-    field(t("Maximaler Durchfluss (m³/h)","Maximum rate (m³/h)"),"op-max_rate_m3_per_hour",o.max_rate_m3_per_hour,v=>{o.max_rate_m3_per_hour=v;},{inputmode:"decimal",maxlength:32}),
+    paragraph(t("Mit „Geprüft & anlegen“ bestätigst du Bildbereiche, Stellenwerte und den manuell abgelesenen Ausgangswert.","“Reviewed & create” explicitly confirms image regions, place values and the manually read baseline."),"notice"),
+    operationFieldHelp(field(t("Maximaler Durchfluss (m³/h)","Maximum rate (m³/h)"),"op-max_rate_m3_per_hour",o.max_rate_m3_per_hour,v=>{o.max_rate_m3_per_hour=v;},{inputmode:"decimal",maxlength:32,placeholder:t("z. B. 5","e.g. 5")}),t("Maximaler Durchfluss","Maximum rate"),t("Bekannte Grenze laut Datenblatt. Beispielwert 5 m³/h, bitte prüfen.","Known limit from your meter specification. Example: 5 m³/h; verify your meter.")),
     paragraph(t("Bekannten maximalen Durchfluss zur Plausibilitätsprüfung eintragen. Du kannst ihn später im Betrieb ändern.","Enter the known maximum flow rate for plausibility checks. You can change it later under Operation."),"small muted"),
     paragraph(t("Automatische Messwertübernahme und Home Assistant bleiben aus.","Automatic reading acceptance and Home Assistant publication remain off."),"notice"));
   queueMicrotask(()=>{if(panel.isConnected)refresh();});return panel;
 }
+function operationFieldHelp(fieldNode,label,help){
+  const helpId=fieldNode.querySelector("input").id+"-help";
+  const tip=element("span",{id:helpId,className:"field-tooltip",role:"tooltip"},help);
+  const control=button("i",()=>{}, {className:"field-help","aria-label":t("Info: ","About: ")+label,"aria-describedby":helpId,title:help});
+  const labelNode=fieldNode.querySelector("label"),row=element("div",{className:"field-label-row"});labelNode.before(row);row.append(labelNode,element("span",{className:"field-help-wrap"},control,tip));
+  return fieldNode;
+}
 function operationView(entry,wizard=false){
   const o=entry.operation;
-  const change=(key,value)=>{invalidateProposals(entry,{pendingOnly:true});o[key]=value;if(entry.dirty)entry.dirty.operation=true;if(key==="baseline_m3"){o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&!value){o.refreshBaseline=false;const fresh=document.querySelector("#refresh-baseline");if(fresh)fresh.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&value||key==="refreshBaseline"&&value){o.enabled=false;const enabled=document.querySelector("#enable-acquisition");if(enabled)enabled.checked=false;}};
-  const fieldFor=(label,key,opts={})=>field(label,"op-"+key,String(o[key]),v=>change(key,v),opts);
+  const change=(key,value)=>{invalidateProposals(entry,{pendingOnly:true});o[key]=value;if(entry.dirty)entry.dirty.operation=true;if(key==="baseline_m3"){o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&!value){o.refreshBaseline=false;const fresh=document.querySelector("#refresh-baseline");if(fresh)fresh.setAttribute("aria-pressed","false");const freshStatus=document.querySelector("#baseline-reset-status");if(freshStatus)freshStatus.textContent=t("Neuen Ausgangspunkt nur bei tatsächlichem Bedarf bewusst bestätigen.","Explicitly confirm a fresh starting point only when necessary.");}if(key==="baseline_m3"||key==="confirmBaseline"&&value||key==="refreshBaseline"&&value){o.enabled=false;const enabled=document.querySelector("#enable-acquisition");if(enabled)enabled.checked=false;}};
+  const fieldsHelp={
+    interval_seconds:t("Abstand zwischen Diagnoseversuchen. Standard 300 s = 5 Minuten.","Time between diagnostic attempts. Default 300 s = 5 minutes."),
+    max_rate_m3_per_hour:t("Bekannte Plausibilitätsgrenze laut Datenblatt des Zählers. Beispiel: 5 m³/h, nicht automatisch übernommen.","Known plausibility limit from the meter specification. Example: 5 m³/h, not automatically selected."),
+    frames_per_attempt:t("Anzahl unabhängiger Bilder je Versuch. Standard: 3.","Number of independent images per attempt. Default: 3."),
+    retry_count:t("Maximale Wiederholungen nach einem fehlerhaften Versuch. Standard: 2.","Maximum retries after a failed attempt. Default: 2."),
+    rollover_capacity_m3:t("Nur die exakt bekannte Überlaufgrenze des Zählwerks eingeben. Leer lassen, um Überläufe nicht automatisch zu berücksichtigen.","Enter only the exactly known rollover capacity of the display. Leave blank to disallow rollovers.")
+  };
+  const fieldFor=(label,key,opts={})=>{
+    const f=field(label,"op-"+key,String(o[key]),v=>change(key,v),opts);
+    return fieldsHelp[key]?operationFieldHelp(f,label,fieldsHelp[key]):f;
+  };
   return element("div",{className:"form-area"},
     element("h2",{},t("Ausgangswert & Plausibilität","Baseline & plausibility")),
     fieldFor(t("Manueller Ausgangswert (m³)","Manual baseline (m³)"),"baseline_m3",{inputmode:"decimal",maxlength:32}),
     paragraph(t("Exakter manueller Wert, keine automatische Messung.","Exact manual value, not an automatic reading."),"muted small"),
     checkbox(t("Ausgangswert bestätigen","Confirm baseline"),"confirm-baseline",o.confirmBaseline,v=>change("confirmBaseline",v),!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)),
     !wizard&&entry.config.operation.baseline_m3!==null?paragraph(entry.config.operation.baseline_confirmed&&!entry.config.operation.baseline_confirmation_error&&completeGeometryValid(entry.config,entry.image?orientationFrame(entry.image,entry.config.orientation):null)?t("Gespeicherter Ausgangswert bestätigt.","Stored baseline confirmed."):t("Manueller Ausgangswert gespeichert, für die aktuelle Kalibrierung nicht bestätigt.","Manual baseline stored, not confirmed for the current calibration."),"muted small"):null,!wizard&&entry.config.operation.baseline_confirmation_error?paragraph(calibrationErrorMessage(entry.config.operation.baseline_confirmation_error),"source-error"):null,
+    element("h3",{},t("Zeitplanung & Plausibilität","Schedule & plausibility")),
     element("div",{className:"calibration-fields"},
       fieldFor(t("Intervall (s)","Interval (s)"),"interval_seconds",{type:"number",min:30,max:86400,step:1}),
       fieldFor(t("Maximaler Durchfluss (m³/h)","Maximum rate (m³/h)"),"max_rate_m3_per_hour",{inputmode:"decimal",maxlength:32}),
@@ -1335,7 +1425,15 @@ function operationView(entry,wizard=false){
       fieldFor(t("Wiederholungen","Retries"),"retry_count",{type:"number",min:0,max:5,step:1})),
     fieldFor(t("Überlaufgrenze (m³, leer = aus)","Rollover capacity (m³, empty = off)"),"rollover_capacity_m3",{inputmode:"decimal",maxlength:32}),
     paragraph(t("Überlauf nur bei exakt bekannter Grenze des Zählwerks aktivieren.","Allow rollover only with the exact known display wrap capacity."),"muted small"),
-    !wizard?checkbox(t("Neuen manuellen Ausgangspunkt ausdrücklich speichern","Explicitly save a fresh manual baseline"),"refresh-baseline",o.refreshBaseline,v=>{change("refreshBaseline",v);if(v){change("confirmBaseline",true);const box=document.querySelector("#confirm-baseline");if(box)box.checked=true;}},!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)):null,
+    !wizard?element("div",{className:"baseline-reset"},
+      button(t("Neuen Ausgangswert bestätigen","Confirm fresh manual baseline"),()=>{
+        if(o.refreshBaseline){change("refreshBaseline",false);change("confirmBaseline",false);render();return;}
+        const raw=o.baseline_m3.trim(),baseline=canonicalDecimal(raw.replace(",","."));
+        const error=raw&&baseline===null?"baseline":baselineCompatibility(entry,baseline);
+        if(error){state.formError=error;render();return;}
+        change("refreshBaseline",true);change("confirmBaseline",true);state.formError=null;render();
+      },{id:"refresh-baseline","aria-pressed":String(o.refreshBaseline),disabled:state.mutation||!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)}),
+      element("p",{id:"baseline-reset-status",className:"muted small"},o.refreshBaseline?t("Neuer Ausgangswert bestätigt. Speichern übernimmt ihn; bisherige Messungen bleiben unverändert.","Fresh baseline confirmed. Saving stores it; previous accepted readings are unchanged."):t("Nur bei einem bewusst neu gesetzten Ausgangspunkt verwenden (z. B. Zählertausch). Anschließend speichern.","Use only for an intentional fresh starting point (e.g. meter replacement). Then save."))):null,
     !wizard?checkbox(t("Geplante Diagnosen aktivieren","Enable scheduled diagnostics"),"enable-acquisition",o.enabled,v=>change("enabled",v),!entry.config.source_id||entry.config.calibration_status!=="confirmed"||!entry.config.operation.baseline_confirmed||!!entry.config.operation.baseline_confirmation_error):null,
     !wizard?paragraph(t("Geplante Erfassung speichert nur Diagnosen; keine bestätigten Messungen.","Scheduled acquisition stores diagnostics only; no accepted readings."),"muted small"):null,
     checkbox(t("In Home Assistant aufnehmen","Include in Home Assistant"),"include-ha",o.ha_included,v=>change("ha_included",v)),
@@ -1360,7 +1458,7 @@ function geometryReview(entry,wizard,record){
     element("h2",{},t("Kalibrierung prüfen","Review calibration")),
     canvasGeometry(entry),paragraph(padding?t("Bereiche im leeren Rotationsrand verschieben. Alle Bereiche müssen vollständig im Originalbild liegen.","Move regions out of blank rotation padding. Every region must lie inside the original image."):valid?t("Prüfe alle Ziffern- und Zeigerbereiche im Referenzbild.","Review every digit and dial region in the reference image."):
       t("Geometrie unvollständig oder ungültig. Ziffern und Zeiger müssen aufeinanderfolgende Stellen ohne Überlappung im Originalbild haben.","Geometry is incomplete or invalid. Digits and dials must have consecutive places without overlap inside the original image."),"muted small"),
-    wizard?checkbox(t("Geometrie bestätigen","Confirm geometry"),"confirm-geometry",entry.confirmGeometry,v=>{entry.confirmGeometry=v;},!valid):
+    wizard?(guidedSetup(entry)?null:checkbox(t("Geometrie bestätigen","Confirm geometry"),"confirm-geometry",entry.confirmGeometry,v=>{entry.confirmGeometry=v;},!valid)):
       element("div",{className:"source-actions"},paragraph(dirty?t("Speichere zuerst alle Geometrieänderungen.","Save all geometry changes first."):
         entry.config.calibration_status==="confirmed"?t("Geometrie bestätigt.","Geometry confirmed."):t("Geometrie noch nicht bestätigt.","Geometry not yet confirmed."),"muted small"),
         button(t("Geometrie bestätigen","Confirm geometry"),()=>confirmGeometry(record,entry),{disabled:state.mutation||!valid||dirty||!entry.image||entry.config.calibration_status==="confirmed"||state.uncertainSaves.has(record.id)})));
@@ -1375,8 +1473,8 @@ function diagnosticView(record,entry){
   const config=entry.config;
   const eligible=()=>entry.loaded&&entry.config===config&&!!entry.image&&!entry.referenceError&&!entry.referenceLoading&&!entry.pendingImage&&
     !entry.dirty.source&&!entry.dirty.reference&&!entry.dirty.digits&&!entry.dirty.dials&&!entry.sourceReviewRequired&&!state.uncertainSaves.has(record.id)&&!state.mutation;
-  return recognitionDiagnostic({config,language,eligible:eligible(),request,
-    isCurrent:()=>eligible()&&activeConfiguration(record.id)&&state.configStep===4});
+  return element("div",{className:"diagnostic-workspace"},element("div",{className:"diagnostic-reference"},canvasGeometry(entry)),recognitionDiagnostic({config,language,eligible:eligible(),request,
+    isCurrent:()=>eligible()&&activeConfiguration(record.id)&&state.configStep===4}));
 }
 function configView(record){
   const entry=calibrationEntry(record.id),step=state.configStep,uncertain=state.uncertainSaves.has(record.id);
@@ -1401,9 +1499,7 @@ function configView(record){
     const data=operationData(entry);if(data.error){state.formError=data.error;render();return;}
     saveCalibrationStep(record,entry,{step:"operation",...data},t("Änderungen gespeichert.","Changes saved."));
   })];
-  return element("div",{className:"content"},stepper,content,
-    element("div",{className:"configuration-navigation"},button(t("Zurück","Back"),()=>selectConfigStep(step-1),{disabled:step===0||state.mutation}),
-      button(t("Weiter","Continue"),()=>selectConfigStep(step+1),{disabled:step===4||state.mutation})));
+  return element("div",{className:"content"},stepper,content);
 }
 function selectTab(tab,focus=false) {
   if(state.mutation)return;if(tab!=="config"&&state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
@@ -1433,7 +1529,7 @@ function detailView() {
   if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),openWizard,{className:"primary"}));
   const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
   return element("div",{className:"detail"},
-    element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(t("Lokaler Wasserzähler","Local water meter"))),
+    element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),
     element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
     element("div",{id:"meter-panel",role:"tabpanel","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
 }
@@ -1511,6 +1607,21 @@ async function advanceWizard(){
     else {state.formError="create_uncertain";draft.uncertain=true;}
   }finally{state.mutation=false;render();}
 }
+function confirmGuidedSetup(draft){
+  if(state.wizard!==draft||!guidedSetup(draft)||draft.step!==4||state.mutation||draft.uncertain)return;
+  const invalid=[0,1,2,3].map(i=>wizardStepError(draft,i)).find(Boolean);
+  if(invalid){if(invalid==="source_conflict")draft.step=0;draft.confirmGeometry=false;draft.operation.confirmBaseline=false;state.formError=invalid;render();return;}
+  const raw=draft.operation.baseline_m3.trim(),baseline=canonicalDecimal(raw.replace(",","."));
+  const baselineError=raw&&baseline===null?"baseline":baselineCompatibility(draft,baseline);
+  if(baselineError){draft.confirmGeometry=false;draft.operation.confirmBaseline=false;state.formError=baselineError;render();return;}
+  draft.confirmGeometry=true;
+  draft.operation.confirmBaseline=true;
+  const operation=operationData(draft,true);
+  if(operation.error){draft.confirmGeometry=false;draft.operation.confirmBaseline=false;state.formError=operation.error;render();return;}
+  // The explicitly named final action is the only guided confirmation path.
+  // Preserve all revision and reference read-back checks in advanceWizard().
+  advanceWizard();
+}
 function wizardView(){
   const draft=state.wizard,step=draft.step;
   const guided=guidedSetup(draft),indices=[0,2,3,4],visibleIndex=indices.indexOf(step);
@@ -1524,7 +1635,7 @@ function wizardView(){
     element("div",{className:"content"},steps,step===0?button(guided?t("Erweiterte Einrichtung","Advanced setup"):t("Geführte Einrichtung","Guided setup"),()=>{draft.setupMode=guided?"advanced":"guided";draft.confirmGeometry=false;draft.operation.confirmBaseline=false;draft.operation.ha_included=false;if(!guided)assignGuidedPlaces(draft);state.formError=null;render();},{className:"quiet",disabled:state.mutation||draft.geometry.digits.length>0||draft.geometry.dials.length>0}):null,content,
       element("div",{className:"form-footer"},button(t("Abbrechen","Cancel"),cancelWizard,{className:"quiet",disabled:state.mutation}),
         button(t("Zurück","Back"),wizardBack,{disabled:state.mutation||step===0}),
-        button(step===4?t("Zähler hinzufügen","Add meter"):guided&&step===3&&!draft.geometry.dials.length?t("Zeiger überspringen","Skip pointers"):t("Weiter","Continue"),advanceWizard,
+        button(step===4?(guided?t("Geprüft & anlegen","Reviewed & create"):t("Zähler hinzufügen","Add meter")):guided&&step===3&&!draft.geometry.dials.length?t("Zeiger überspringen","Skip pointers"):t("Weiter","Continue"),step===4&&guided?()=>confirmGuidedSetup(draft):advanceWizard,
           {className:"primary",disabled:state.mutation||draft.uncertain||draft.referenceLoading}))));
 }
 const HA_API='/api/v1/home-assistant';
@@ -1632,9 +1743,15 @@ function renderFormAlert() {
 }
 
 function render() {
+  const detailKey=[state.page,state.selectedId,state.tab,state.tab==="config"?state.configStep:null].join(":");
+  const previous=workspace.querySelector(".detail");
+  const previousScroll=previous?.dataset.viewKey===detailKey?previous.scrollTop:0;
   renderHeader();
   workspace.setAttribute("aria-busy",String(state.loading||state.mutation));
   workspace.replaceChildren(state.page==="wizard"&&state.wizard?wizardView():element("div",{className:"layout"},meterNavigation(),state.page==="integration"?integrationView():detailView()));
+  const detail=workspace.querySelector(".detail");if(detail){detail.dataset.viewKey=detailKey;detail.scrollTop=previousScroll;}
+  const dialog=meterActionDialog();if(dialog){workspace.append(dialog);dialog.showModal();}
   renderFormAlert();
 }
+workspace.addEventListener("click",event=>{if(event.target.closest(".meter-menu"))return;for(const panel of workspace.querySelectorAll(".meter-menu-panel"))panel.hidden=true;for(const trigger of workspace.querySelectorAll(".meter-menu-trigger"))trigger.setAttribute("aria-expanded","false");});
 loadMeters();
