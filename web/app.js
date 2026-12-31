@@ -94,7 +94,71 @@ async function request(path, method = "GET", data, signal) {
 }
 const meterUrl = id => API+"/"+encodeURIComponent(id);
 const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,uncertainSaves:new Set(),formError:null,wizard:null,configStep:4,meterAction:null};
-let loadSequence = 0, selectionController, toastTimer;
+let loadSequence = 0, selectionController, toastTimer, routesReady=false;
+const routeSteps=["source","reference","digits","dials","operation"];
+// View identity only. Strictly allow known route segments and a meter UUID;
+// never serialize drafts, secrets, names, camera URLs, image data or values.
+function parseRoute(hash){
+  if(hash==="#/settings/home-assistant")return {page:"integration"};
+  if(hash==="#/new")return {page:"wizard"};
+  if(hash==="#/meters")return {page:"meter",id:null,tab:"overview",step:4};
+  const match=/^#\/meter\/([0-9a-f-]{36})\/(overview|history|config)(?:\/(source|reference|digits|dials|operation))?$/i.exec(hash);
+  if(!match||!isId(match[1])||!(["overview","history","config"].includes(match[2]))||((match[2]==="config")!==!!match[3]))return null;
+  const step=match[3]?routeSteps.indexOf(match[3]):4;if(step<0)return null;
+  return {page:"meter",id:match[1].toLowerCase(),tab:match[2],step};
+}
+function stateHash(){
+  if(state.page==="wizard")return "#/new";
+  if(state.page==="integration")return "#/settings/home-assistant";
+  if(!state.selectedId)return "#/meters";
+  return "#/meter/"+state.selectedId+"/"+state.tab+(state.tab==="config"?"/"+routeSteps[state.configStep]:"");
+}
+function writeRoute(mode="push"){
+  const hash=stateHash();if(location.hash===hash)return;
+  // A fragment-only URL preserves the current standalone or authenticated
+  // ingress document, including its index.html form. No network navigation.
+  history[mode==="replace"?"replaceState":"pushState"](null,"",hash);
+}
+function exitWizard(){
+  if(!state.wizard)return;
+  invalidateProposals(state.wizard);state.wizard=null;cameraState.editor=null;cameraState.capture=null;
+}
+async function applyRoute(){
+  if(state.mutation){writeRoute("replace");return;}
+  const route=parseRoute(location.hash);
+  if(!routesReady){
+    // During the collection request, its completion reads the latest hash.
+    // After a collection failure, settings can still be opened independently;
+    // returning to a meter retries the collection, never assumes it is empty.
+    if(state.loading)return;
+    if(route?.page==="integration"){openIntegration("replace",true);return;}
+    if(state.page==="integration")clearHaSettings();
+    state.page="meter";state.record=null;state.selectedId=null;
+    await loadMeters();return;
+  }
+  if(state.meterAction)state.meterAction=null;
+  if(route?.page==="wizard"){
+    if(state.page!=="wizard"||!state.wizard)openWizard("replace",true);
+    else render();
+    return;
+  }
+  exitWizard();
+  if(route?.page==="integration"){openIntegration("replace",true);return;}
+  const meter=state.meters.find(m=>m.id.toLowerCase()===route?.id);
+  const chosen=meter??state.meters[0];
+  const tab=meter?route.tab:"overview",step=meter?route.step:4;
+  if(chosen){
+    if(state.page==="meter"&&state.record?.id===chosen.id&&!state.loading&&!state.error){
+      if(tab==="config"){if(state.configStep!==step)cameraState.editor=null;state.configStep=step;}
+      selectTab(tab,false,"replace");
+    }else await selectMeter(chosen.id,{tab,step,routeMode:"replace"});
+  }else{
+    if(state.page==="integration")clearHaSettings();
+    ++loadSequence;selectionController?.abort();state.record=null;state.selectedId=null;state.page="meter";
+    state.tab="overview";state.configStep=4;state.loading=false;state.error=null;state.formError=null;
+    cameraState.editor=null;writeRoute("replace");render();
+  }
+}
 let haState={loading:false,record:null,draft:null,error:null,blocked:false};
 
 function showToast(message) {
@@ -129,13 +193,13 @@ function replaceRecord(value) {
   state.meters=state.meters.map(m=>m.id===value.id?value:m);
   state.record=value;
 }
-async function selectMeter(id) {
-  if(state.mutation || !state.meters.some(m=>m.id===id)) return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
+async function selectMeter(id,{tab="overview",step=4,routeMode="push"}={}) {
+  if(!routesReady||state.mutation || !state.meters.some(m=>m.id===id)) return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
   const turn=++loadSequence;
   selectionController?.abort();
   selectionController=new AbortController();
-  state.selectedId=id;state.record=null;state.error=null;state.loading=true;state.page="meter";state.tab="overview";state.formError=null;state.configStep=4;cameraState.editor=null;
-  render();
+  state.selectedId=id;state.record=null;state.error=null;state.loading=true;state.page="meter";state.tab=tab;state.formError=null;state.configStep=step;cameraState.editor=null;
+  writeRoute(routeMode);render();
   try {
     const value=meterRecord(await request(meterUrl(id),"GET",undefined,selectionController.signal));
     if(turn!==loadSequence)return;
@@ -143,36 +207,40 @@ async function selectMeter(id) {
     replaceRecord(value);
   }catch(error) {
     if(turn!==loadSequence) return;
+    if(error.status===404){
+      state.meters=state.meters.filter(m=>m.id!==id);state.loading=false;
+      // A meter removed since collection read cannot remain selected.
+      // Resolve against the remaining known identities, never against URL input alone.
+      await applyRoute();return;
+    }
     state.error="detail";
   }finally {
-    if(turn===loadSequence){state.loading=false;render();}
+    if(turn===loadSequence){state.loading=false;render();if(state.record&&state.tab==="config")loadCurrentConfiguration();}
   }
 }
 async function loadMeters() {
   const turn=++loadSequence;
   selectionController?.abort();
   selectionController=new AbortController();
-  state.loading=true;state.error=null;render();
+  routesReady=false;state.loading=true;state.error=null;render();
   try{
     const result=await request(API,"GET",undefined,selectionController.signal);
     if(turn!==loadSequence) return;
     if(!result || !Array.isArray(result.meters)) throw new Error("invalid meter collection");
     const records=result.meters.map(meterRecord);
     if(new Set(records.map(m=>m.id)).size!==records.length) throw new Error("duplicate meter");
-    state.meters=records;
-    if(records.length) {
-      state.loading=false;
-      await selectMeter(records[0].id);
-      return;
-    }
-    state.selectedId=null;state.record=null;
-  }catch(error){if(turn===loadSequence)state.error="list";}
+    state.meters=records;state.record=null;state.selectedId=null;
+    routesReady=true;state.loading=false;await applyRoute();
+  }catch(error){if(turn===loadSequence){
+    if(parseRoute(location.hash)?.page==="integration"){state.loading=false;openIntegration("replace",true);}
+    else state.error="list";
+  }}
   finally{if(turn===loadSequence){state.loading=false;render();}}
 }
-function openIntegration() {
-  if(state.loading||state.mutation)return;if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
+function openIntegration(routeMode="push",fromRoute=false) {
+  if((state.loading&&!fromRoute)||state.mutation)return;if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
   ++loadSequence;selectionController?.abort();
-  state.loading=false;state.error=null;if(state.page!=="integration")clearHaSettings();state.page="integration";cameraState.editor=null;render();
+  state.loading=false;state.error=null;if(state.page!=="integration")clearHaSettings();state.page="integration";cameraState.editor=null;writeRoute(routeMode);render();
 }
 function meterStatus(meter){
   return meter.acquisition_enabled===true?t("Geplant aktiv","Scheduled active"):meter.acquisition_enabled===false?t("Pausiert","Paused"):t("Lokal","Local");
@@ -180,7 +248,7 @@ function meterStatus(meter){
 function closeMeterAction(){if(state.mutation)return;const id=state.meterAction?.meter.id;state.meterAction=null;render();if(id){const buttons=[...workspace.querySelectorAll(".meter-menu-trigger")];buttons.find(b=>b.offsetParent!==null&&b.getAttribute("data-meter-id")===id)?.focus();}}
 async function openMeterAction(meter,kind){
   if(state.mutation||state.loading||state.page==="wizard"||state.meterAction)return;
-  if(kind==="edit") {if(state.selectedId!==meter.id||state.page!=="meter")await selectMeter(meter.id);if(state.record?.id===meter.id){state.configStep=0;selectTab("config",true);}return;}
+  if(kind==="edit") {if(state.selectedId!==meter.id||state.page!=="meter")await selectMeter(meter.id,{tab:"config",step:0});else if(state.record?.id===meter.id){state.configStep=0;selectTab("config",true);}return;}
   const entry=calibrationEntries.get(meter.id);
   if(Object.values(entry?.dirty??{}).some(Boolean)||state.uncertainSaves.has(meter.id)){
     showToast(t("Bitte speichere oder verwirf zuerst die Konfigurationsänderungen dieses Zählers.","Save or discard this meter’s configuration changes first."));return;
@@ -207,7 +275,7 @@ async function confirmMeterAction(action){
       calibrationEntries.delete(id);cameraState.choices.delete(id);state.uncertainSaves.delete(id);state.meters=state.meters.filter(m=>m.id!==id);
       if(state.selectedId===id){state.record=null;state.selectedId=null;state.page="meter";state.tab="overview";}
       state.meterAction=null;state.mutation=false;render();showToast(t("Zähler gelöscht.","Meter deleted."));
-      if(!state.selectedId&&state.meters.length)await selectMeter(state.meters[0].id);return;
+      if(!state.selectedId&&state.meters.length)await selectMeter(state.meters[0].id,{routeMode:"replace"});else writeRoute("replace");return;
     }
     const enabled=kind==="resume";
     const update=configurationRecord(await request(kind==="rename"?configurationUrl(id):meterUrl(id)+"/acquisition","PATCH",kind==="rename"?{expected_revision:config.revision,step:"source",name}:{expected_revision:config.revision,enabled}),id);
@@ -249,12 +317,12 @@ function meterNavigation() {
   for(const meter of state.meters){const selected=state.page==="meter"&&state.selectedId===meter.id;
     desktop.append(element("div",{className:"meter-entry"+(selected?" selected":"")},button([element("strong",{},meter.name),element("small",{className:meter.acquisition_enabled===true?"meter-active":""},meterStatus(meter))],()=>selectMeter(meter.id),{className:"meter-nav","aria-current":String(selected),disabled:state.mutation}),meterMenu(meter)));
   }
-  desktop.append(button(t("+  Neuer Zähler","+  New meter"),openWizard,{className:"add-meter","aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),element("div",{className:"rail-footer"},element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),button("Home Assistant Integration",openIntegration,{"aria-current":String(state.page==="integration"),disabled:state.loading||state.mutation})));
+  desktop.append(button(t("+  Neuer Zähler","+  New meter"),()=>openWizard(),{className:"add-meter","aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),element("div",{className:"rail-footer"},element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),button("Home Assistant Integration",()=>openIntegration(),{"aria-current":String(state.page==="integration"),disabled:state.loading||state.mutation})));
   const mobileSelect=element("select",{"aria-label":t("Wasserzähler auswählen","Select water meter"),disabled:state.mutation,onChange:event=>selectMeter(event.target.value)});
   mobileSelect.append(element("option",{value:""},t("Wasserzähler","Water meters")));
   for(const meter of state.meters)mobileSelect.append(element("option",{value:meter.id},meter.name));
   mobileSelect.value=state.page==="meter"?state.selectedId||"":"";
-  const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",openWizard,{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,button("Home Assistant",openIntegration,{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}));
+  const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",()=>openWizard(),{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,button("Home Assistant",()=>openIntegration(),{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}));
   return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
 }
 // A live scheduler readback can supersede an earlier collection/detail read
@@ -408,7 +476,7 @@ async function loadSources() {
 }
 function selectConfigStep(index) {
   if(state.mutation||!Number.isInteger(index)||index<0||index>4)return;
-  cameraState.editor=null;state.formError=null;state.configStep=index;render();
+  cameraState.editor=null;state.formError=null;state.configStep=index;writeRoute();render();
   if(index===0&&!cameraState.loaded&&!cameraState.loading)loadSources();
   if(state.record&&!calibrationEntry(state.record.id).loaded)loadCalibration(state.record);
 }
@@ -1544,13 +1612,15 @@ function configView(record){
   })];
   return element("div",{className:"content"},stepper,content);
 }
-function selectTab(tab,focus=false) {
+function loadCurrentConfiguration(){
+  if(state.tab!=="config"||!state.record)return;
+  const entry=calibrationEntry(state.record.id);if(entry.config&&(entry.config.name!==state.record.name||entry.config.source_id!==state.record.source_id||entry.config.operation.baseline_m3!==state.record.baseline_m3))entry.loaded=false;if(!entry.loaded)loadCalibration(state.record);
+  if(state.configStep===0&&!cameraState.loaded&&!cameraState.loading)loadSources();
+}
+function selectTab(tab,focus=false,routeMode="push") {
   if(state.mutation)return;if(tab!=="config"&&state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
-  state.tab=tab;state.formError=null;if(tab!=="config")cameraState.editor=null;render();
-  if(tab==="config"&&state.record){
-    const entry=calibrationEntry(state.record.id);if(entry.config&&(entry.config.name!==state.record.name||entry.config.source_id!==state.record.source_id||entry.config.operation.baseline_m3!==state.record.baseline_m3))entry.loaded=false;if(!entry.loaded)loadCalibration(state.record);
-    if(state.configStep===0&&!cameraState.loaded&&!cameraState.loading)loadSources();
-  }
+  state.tab=tab;state.formError=null;if(tab!=="config")cameraState.editor=null;writeRoute(routeMode);render();
+  loadCurrentConfiguration();
   if(focus)document.getElementById("tab-"+tab)?.focus();
 }
 function tabKey(event,tabs,key){
@@ -1563,34 +1633,34 @@ function tabKey(event,tabs,key){
 function detailView() {
   if(state.loading)return element("div",{className:"detail"},paragraph(t("Zähler wird geladen…","Loading meter…"),"initial-loading"));
   if(state.error){
-    const retry=state.error==="detail"&&state.selectedId?()=>selectMeter(state.selectedId):loadMeters;
+    const retry=state.error==="detail"&&state.selectedId?()=>selectMeter(state.selectedId,{tab:state.tab,step:state.configStep,routeMode:"replace"}):loadMeters;
     return element("div",{className:"detail empty-area"},
       element("h1",{},t("Zähler konnten nicht geladen werden","Unable to load meters")),
       paragraph(t("Versuche es erneut.","Try again."),"muted"),button(t("Erneut versuchen","Retry"),retry));
   }
   const record=state.record;
-  if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),openWizard,{className:"primary"}));
+  if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),()=>openWizard(),{className:"primary"}));
   const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
   return element("div",{className:"detail meter-detail"},
     element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),
     element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
     element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
 }
-function openWizard(){
-  if(state.loading||state.error||state.mutation)return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
+function openWizard(routeMode="push",fromRoute=false){
+  if((!fromRoute&&(state.loading||state.error))||state.mutation)return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
+  ++loadSequence;selectionController?.abort();state.loading=false;state.error=null;
   cameraState.editor=null;cameraState.capture=null;
   state.wizard={id:"wizard",step:0,name:"",source_id:null,sourceRevision:null,sourceReviewRequired:false,image:null,pendingImage:null,
     orientation:defaultOrientation(),geometry:emptyGeometry(),operation:defaultOperation(),selection:{},confirmGeometry:false,
     setupMode:"guided",wholePlaces:5,fractionPlaces:3,pointerReviewed:new Set(),drawRegion:null,guidedRotationReview:false,guidedRotationReviewed:false,
-    previousPage:state.page,previousTab:state.tab,uncertain:false};
-  state.page="wizard";state.formError=null;render();
+    previousHash:stateHash(),uncertain:false};
+  state.page="wizard";state.formError=null;writeRoute(routeMode);render();
   if(!cameraState.loading)loadSources();
 }
 function cancelWizard(){
   if(state.mutation||!state.wizard)return;
-  const previous=state.wizard;invalidateProposals(previous);
-  state.page=previous.previousPage;state.tab=previous.previousTab;state.wizard=null;
-  cameraState.editor=null;cameraState.capture=null;state.formError=null;render();
+  const previousHash=state.wizard.previousHash;exitWizard();
+  history.replaceState(null,"",previousHash);applyRoute();
 }
 function wizardBack(){
   if(!state.mutation&&state.wizard&&state.wizard.step>0){
@@ -1640,7 +1710,7 @@ async function advanceWizard(){
       confirmed.calibration_status!=="confirmed"||confirmed.confirmed_geometry_revision!==confirmed.geometry_revision||
       !confirmed.operation.baseline_confirmed||state.meters.some(m=>m.id===confirmed.id))throw new Error("unconfirmed setup");
     const stored=await imageExchange(meterUrl(confirmed.id)+"/reference");if(!confirmed.reference||stored.etag!=='"'+confirmed.reference.digest+'"'||base64Image(stored)!==desired.reference_jpeg_base64)throw new Error("setup reference not confirmed");const created=configToMeter(confirmed);state.meters=[...state.meters,created];state.record=created;state.selectedId=created.id;
-    state.page="meter";state.tab="overview";state.configStep=4;state.wizard=null;cameraState.capture=null;
+    state.page="meter";state.tab="overview";state.configStep=4;state.wizard=null;cameraState.capture=null;writeRoute("replace");
     showToast(t("Zähler hinzugefügt.","Meter added."));
   }catch(error){
     if(error.status===409&&draft.source_id!==null){
@@ -1798,4 +1868,5 @@ function render() {
   renderFormAlert();
 }
 workspace.addEventListener("click",event=>{if(event.target.closest(".meter-menu"))return;for(const panel of workspace.querySelectorAll(".meter-menu-panel"))panel.hidden=true;for(const trigger of workspace.querySelectorAll(".meter-menu-trigger"))trigger.setAttribute("aria-expanded","false");});
+window.addEventListener("hashchange",()=>{applyRoute();});
 loadMeters();

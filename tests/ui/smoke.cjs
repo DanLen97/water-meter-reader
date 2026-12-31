@@ -133,6 +133,7 @@ async function fixture(options={}) {
       if(req.method==="GET")return reply(200,previous);
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString("utf8"));calls.push({method:req.method,body});
       if(failPatch){failPatch=false;return reply(422,{detail:"simulated rejection"});}
+      if(options.configPatchDelay)await new Promise(resolve=>setTimeout(resolve,options.configPatchDelay));
       if(body.expected_revision!==previous.revision)return reply(409,{detail:"stale revision"});
       const c=structuredClone(previous);c.revision++;
       if(req.method==="POST"){c.confirmed_geometry_revision=c.geometry_revision;c.calibration_status="confirmed";}
@@ -180,7 +181,9 @@ async function fixture(options={}) {
       const updated={...previous,...body};meterRecords.set(id,updated);if(uncertainPatch){uncertainPatch=false;return reply(503,{detail:"simulated uncertain result"});}return reply(200,updated);
     }
     if (url.pathname.startsWith("/api/v1/meters/") && req.method === "GET") {
-      const meter=meterRecords.get(decodeURIComponent(url.pathname.slice("/api/v1/meters/".length)));
+      const id=decodeURIComponent(url.pathname.slice("/api/v1/meters/".length));
+      if(options.detailDelay?.id===id)await new Promise(resolve=>setTimeout(resolve,options.detailDelay.ms));
+      const meter=meterRecords.get(id);
       if(mismatchDetail&&meter){mismatchDetail=false;return reply(200,{...meter,id:"33333333-3333-4333-8333-333333333333"});}
       return meter?reply(200,meter):reply(404,{error:"not_found"});
     }
@@ -203,7 +206,7 @@ async function withPage(width,language,run,fixtureOptions={}){
     page.setDefaultTimeout(5000); const errors=[],external=[];
     page.on("pageerror",error=>errors.push(String(error)));
     await page.route("**/*",route=>{if(route.request().url().startsWith(f.origin+"/"))return route.continue();/* Windows antivirus may inject this URL into an HTTP document. Abort it too; only omit the known host from application-initiated URL assertions. */ if(!(process.platform==="win32"&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==="1"&&new URL(route.request().url()).hostname==="me.kis.v2.scr.kaspersky-labs.com"))external.push(route.request().url());return route.abort();});
-    await page.goto(f.origin+f.prefix+"/"+(fixtureOptions.indexPath?"index.html":""));
+    await page.goto(f.origin+f.prefix+"/"+(fixtureOptions.indexPath?"index.html":"")+(fixtureOptions.hash??""));
     await run({page,...f});
     assert.deepEqual(errors,[]);
     assert.deepEqual(external,[]);
@@ -250,6 +253,8 @@ test("edits source name and demo baseline independently, preserves exact value a
     assert.equal(calls[2].body.confirm_baseline,false);
     assert.equal(await page.getByRole("button",{name:"5 Betrieb",exact:true}).getAttribute("aria-current"),"step");
     await page.reload();await page.getByRole("heading",{name:"Test Wasser",exact:true}).waitFor();
+    assert.equal(await page.getByRole("button",{name:"5 Betrieb",exact:true}).getAttribute("aria-current"),"step");
+    await page.getByRole("tab",{name:"Übersicht"}).click();
     await page.getByText("Noch keine bestätigte Messung",{exact:true}).waitFor();
     assert.equal(await page.getByText("9223372036854,775807 m³",{exact:true}).count(),0);
     await page.getByRole("tab",{name:"Konfiguration"}).click();
@@ -1719,4 +1724,114 @@ test('live scheduler transitions reconcile meter header, navigation and guarded 
     await status.getByText('Paused',{exact:true}).waitFor();await head.getByText('Paused',{exact:true}).waitFor();await rail.getByText('Paused',{exact:true}).waitFor();assert(await manual.isDisabled());
     assert.equal(calls.length+manualCalls.length,0);assert.equal(await page.getByRole('button',{name:'Refresh reading status'}).count(),0);
   },{ingress:true,schedule:paused,clock:true});
+});
+
+
+test('workspace URL restores views and supports browser history on standalone and HA ingress',async()=>{
+  const second="66666666-6666-4666-8666-666666666666";
+  const first=initial.id,base=id=>`#/meter/${id}/`;
+  for(const [width,ingress,indexPath] of [[1200,false,false],[320,true,true]]){
+    await withPage(width,'en-US',async({page,requests,meterRecords,prefix})=>{
+      const heading=name=>page.getByRole('heading',{name,exact:true}).waitFor();
+      const hash=()=>new URL(page.url()).hash;
+      const waitHash=value=>page.waitForFunction(value=>location.hash===value,value);
+      const step=async(label,slug,id=second)=>{
+        const node=page.getByRole('button',{name:label,exact:true});await node.waitFor();
+        await page.waitForFunction(label=>[...document.querySelectorAll('.stepper button')].some(b=>b.textContent===label&&b.getAttribute('aria-current')==='step'),label);
+        assert.equal(hash(),base(id)+'config/'+slug);
+      };
+      await heading('Second meter');await step('2 Reference','reference');
+      for(const [label,slug] of [['1 Image source','source'],['3 Roller digits','digits'],['4 Analog dials','dials'],['5 Operation','operation']]){
+        await page.getByRole('button',{name:label,exact:true}).click();await step(label,slug);
+        await page.reload();await heading('Second meter');await step(label,slug);
+      }
+      await page.goBack();await step('4 Analog dials','dials');
+      await page.goForward();await step('5 Operation','operation');
+      await page.getByRole('tab',{name:'History',exact:true}).click();await waitHash(base(second)+'history');
+      await page.reload();await heading('Second meter');assert.equal(await page.getByRole('tab',{name:'History',exact:true}).getAttribute('aria-selected'),'true');
+      if(width<600)await page.getByLabel('Select water meter',{exact:true}).selectOption(first);
+      else await page.locator('.meter-nav').filter({hasText:initial.name}).click();
+      await heading(initial.name);assert.equal(hash(),base(first)+'overview');
+      await page.goBack();await heading('Second meter');assert.equal(hash(),base(second)+'history');
+      await page.goForward();await heading(initial.name);
+      await page.getByRole('button',{name:'Home Assistant Integration',exact:true}).click();await heading('Home Assistant Integration');
+      assert.equal(hash(),'#/settings/home-assistant');await page.reload();await heading('Home Assistant Integration');
+      await page.goBack();await heading(initial.name);await page.goForward();await heading('Home Assistant Integration');
+      assert.equal(new URL(page.url()).pathname,prefix+'/'+(indexPath?'index.html':''));
+      // Wizard state is never serialized or resumed after reload, only its entry point.
+      await page.getByRole('button',{name:'New meter',exact:true}).click();await heading('Set up water meter');
+      await page.getByLabel('Meter name',{exact:true}).fill('Unsaved secret draft');assert.equal(hash(),'#/new');
+      await page.reload();await heading('Set up water meter');assert.equal(await page.getByLabel('Meter name',{exact:true}).inputValue(),'');
+      await page.goBack();await heading('Home Assistant Integration');await page.goForward();await heading('Set up water meter');
+      assert.equal(await page.getByLabel('Meter name',{exact:true}).inputValue(),'');
+      // A present, then deleted identity and unrecognized fragments are inert.
+      meterRecords.delete(second);
+      for(const invalid of [base(second)+'history',base(first)+'config/unknown', '#/meter/malicious/overview','#/settings/home-assistant?password=secret','#/meter/'+first+'/overview/extra']){
+        await page.goto(page.url().split('#')[0]+invalid);await heading(initial.name);await waitHash(base(first)+'overview');
+        assert.equal(await page.getByRole('tab',{name:'Overview',exact:true}).getAttribute('aria-selected'),'true');
+      }
+      assert.equal(requests.filter(r=>!['GET','HEAD'].includes(r.method)).length,0,'navigation and reload never write');
+      assert(!requests.some(r=>r.path.includes('malicious')||r.path.includes('password')));
+    },{second:true,ingress,indexPath,hash:base(second)+'config/reference'});
+  }
+});
+
+
+test('workspace URL ignores obsolete detail responses and falls back when a listed meter disappears',async()=>{
+  const second="66666666-6666-4666-8666-666666666666",base=id=>`#/meter/${id}/`;
+  await withPage(320,'en-US',async({page,requests,meterRecords})=>{
+    const heading=()=>page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    const navigate=hash=>page.evaluate(hash=>{location.hash=hash;},hash);
+    const pending=()=>page.waitForFunction(()=>document.querySelector('.initial-loading')!==null);
+    await heading();await navigate(base(second)+'config/digits');await pending();
+    await navigate(base(initial.id)+'history');await heading();
+    await page.waitForTimeout(500); // delayed obsolete detail must not repaint the newer route
+    assert.equal(new URL(page.url()).hash,base(initial.id)+'history');
+    assert.equal(await page.getByRole('tab',{name:'History',exact:true}).getAttribute('aria-selected'),'true');
+    assert.equal(await page.getByRole('heading',{name:'Second meter',exact:true}).count(),0);
+    // Collection still includes the removed meter; detail now returns 404.
+    meterRecords.delete(second);await navigate(base(second)+'overview');await pending();await heading();
+    assert.equal(new URL(page.url()).hash,base(initial.id)+'overview');
+    assert.equal(await page.getByRole('option',{name:'Second meter',exact:true}).count(),0);
+    assert.equal(requests.filter(r=>!['GET','HEAD'].includes(r.method)).length,0);
+  },{second:true,detailDelay:{id:second,ms:350}});
+  await withPage(320,'en-US',async({page,requests})=>{
+    await page.getByRole('heading',{name:'No meters',exact:true}).waitFor();
+    assert.equal(new URL(page.url()).hash,'#/meters');
+    await page.getByRole('button',{name:'Home Assistant Integration',exact:true}).click();
+    await page.getByRole('heading',{name:'Home Assistant Integration',exact:true}).waitFor();
+    await page.goBack();await page.getByRole('heading',{name:'No meters',exact:true}).waitFor();
+    assert.equal(new URL(page.url()).hash,'#/meters');
+    assert.equal(requests.filter(r=>!['GET','HEAD'].includes(r.method)).length,0);
+  },{empty:true,hash:base(second)+'history'});
+});
+
+
+test('workspace browser Back cannot redirect an explicit in-flight configuration save',async()=>{
+  await withPage(320,'en-US',async({page,calls})=>{
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+    await page.getByRole('button',{name:'1 Image source',exact:true}).click();
+    await page.getByLabel('Meter name',{exact:true}).fill('Explicit saved name');
+    const request=page.waitForRequest(r=>r.method()==='PATCH'&&r.url().endsWith('/configuration'));
+    await page.getByRole('button',{name:'Save assignment',exact:true}).click();await request;
+    await page.goBack();
+    await page.getByRole('heading',{name:'Explicit saved name',exact:true}).waitFor();
+    assert.equal(new URL(page.url()).hash,`#/meter/${initial.id}/config/source`);
+    assert.equal(await page.getByRole('button',{name:'1 Image source',exact:true}).getAttribute('aria-current'),'step');
+    assert.deepEqual(calls,[{method:'PATCH',body:{expected_revision:0,step:'source',name:'Explicit saved name'}}]);
+  },{configPatchDelay:600});
+});
+
+
+test('workspace settings route remains accessible after a failed meter list and returning retries the list',async()=>{
+  await withPage(320,'en-US',async({page,requests})=>{
+    await page.getByRole('heading',{name:'Home Assistant Integration',exact:true}).waitFor();
+    assert.equal(new URL(page.url()).hash,'#/settings/home-assistant');
+    await page.evaluate(id=>{location.hash=`#/meter/${id}/history`;},initial.id);
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    assert.equal(await page.getByRole('tab',{name:'History',exact:true}).getAttribute('aria-selected'),'true');
+    assert.equal(requests.filter(r=>r.path==='/api/v1/meters'&&r.method==='GET').length,2);
+    assert.equal(requests.filter(r=>!['GET','HEAD'].includes(r.method)).length,0);
+  },{failList:true,hash:'#/settings/home-assistant'});
 });
