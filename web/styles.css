@@ -267,3 +267,8 @@ input,select {width:100%;min-width:0;padding:8px}
 @media(max-width:620px){.history-reason{flex-basis:100%;margin-left:0;order:3}}
 
 .baseline-summary{padding:10px 0 15px;border-bottom:1px solid var(--line);margin:8px 0 15px}.baseline-editor{margin-top:7px}.baseline-editor summary{cursor:pointer;color:var(--accent);font-weight:600;overflow-wrap:anywhere}.baseline-editor[open]{padding-bottom:6px}.baseline-editor[open] summary{margin-bottom:10px}.baseline-editor button{margin:8px 0 3px}.baseline-editor button[aria-pressed=true]{border-color:var(--accent);background:var(--soft);color:var(--accent)}#baseline-draft-marker{color:var(--warn);font-size:12px;font-weight:600}
+
+/* Reserve inline baseline feedback space across draft/review states. Keep
+   reset instructions unchanged through input updates and validation rerenders. */
+#baseline-review-status{min-block-size:3em;overflow-wrap:anywhere}
+#baseline-draft-marker{display:inline-block;min-inline-size:7.5em;min-block-size:1.5em;white-space:nowrap;vertical-align:middle}

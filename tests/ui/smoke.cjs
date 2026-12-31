@@ -1608,3 +1608,36 @@ test('existing baseline is separately disclosed, explicitly reviewed and only st
     assert.equal(calls[3].body.operation.enabled,false);
   },{empty:true});
 });
+
+
+test('baseline validation preserves explanatory copy and control geometry on narrow German and English views',async()=>{
+  for(const [locale,config,save,error] of [
+    ['de-DE','Konfiguration','Speichern','Gib einen gültigen nichtnegativen Dezimalwert mit höchstens sechs Nachkommastellen ein.'],
+    ['en-US','Configuration','Save','Enter a valid nonnegative decimal with at most six fractional digits.']
+  ])for(const font of [null,'Arial, sans-serif'])await withPage(320,locale,async({page,calls})=>{
+    // Stress alternate platform text metrics as well as the actual UI font.
+    if(font)await page.evaluate(value=>{document.body.style.fontFamily=value;},font);
+    await page.getByRole('tab',{name:config,exact:true}).click();
+    await page.locator('#baseline-editor-summary').click();
+    const baseline=page.locator('#op-baseline_m3'),freshHelp=page.locator('#baseline-reset-status'),reviewStatus=page.locator('#baseline-review-status');
+    // Use fixed document coordinates to avoid conflating viewport scrolling
+    // with an actual movement of controls; the original viewport assertion
+    // is preserved in the existing regression above.
+    const control=page.getByRole('button',{name:save,exact:true});
+    const box=el=>el.evaluate(n=>{const r=n.getBoundingClientRect();return {x:r.x+window.scrollX,y:r.y+window.scrollY,width:r.width,height:r.height};});
+    const initialHelp=await freshHelp.innerText();
+    const initialReview=await box(reviewStatus);
+    const cleanPosition=await box(control);
+    await baseline.fill('9223372036854.775808');
+    const draftHelp=await freshHelp.innerText();
+    const draftReview=await box(reviewStatus);
+    assert.deepEqual(await box(control),cleanPosition,"draft feedback must not move form controls");
+    await control.scrollIntoViewIfNeeded();const originalPosition=await control.boundingBox();
+    await control.click();await page.getByText(error,{exact:true}).waitFor();
+    assert.equal(calls.length,0);
+    assert.equal(await freshHelp.innerText(),draftHelp,'validation must not swap the explanation for a differently wrapping string');
+    assert.equal(draftHelp,initialHelp,'fresh reset help must remain stable when editing the baseline');
+    assert.equal(draftReview.height,initialReview.height,'inline review feedback has reserved height');
+    assert.deepEqual(await control.boundingBox(),originalPosition,'validation must not move form controls');
+  });
+});
