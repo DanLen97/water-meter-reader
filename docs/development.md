@@ -58,8 +58,14 @@ repository or image and there is no remote inference or automatic download.
    back to another model for phase recognition.
 
 The adapter verifies the manifest and artifact, loads the CPU model once,
-and recognizes the full calibrated roller window. It does not publish
-measurements. Changing to a new compatible model requires a separate local
+and recognizes the full calibrated roller window. Explicitly enabled scheduled
+acquisition can also use this local window model for registered diagnostic
+overlays with raw digit hints. Registration failures abstain instead of
+inventing aligned evidence. No automatic acceptance or MQTT publication is
+enabled by these diagnostics. To help registration, keep the camera rigidly
+mounted and provide sharply visible static meter-face details outside the
+changing rollers and dials; poor texture, glare or movement can cause a
+rejected observation. Changing to a new compatible model requires a separate local
 package, trusted manifest hash and a service restart. A model with a different
 tensor contract requires a new adapter, without changing the UI or domain
 logic. Any replacement must be independently qualified; see
