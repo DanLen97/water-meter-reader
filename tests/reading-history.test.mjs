@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText} from '../web/reading-history.mjs';
+import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const accepted={observation_id:observation,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
@@ -61,5 +61,28 @@ test('optical hints are optional exact diagnostic values and never accepted read
   for(const optical_hint_m3 of ['01','1.200','1e3','1.0000001','-1','9223372036854.775808',12.34,true,{},'https://example.test/secret']){
     assert.throws(()=>readingSnapshot({...snapshot,latest_attempt:{...hinted,optical_hint_m3}},meter));
     assert.throws(()=>historySnapshot({meter_id:meter,readings:[],attempts:[{...hinted,optical_hint_m3}]},meter));
+  }
+});
+
+
+test('scheduler readback validates future/nonfuture states without invalidating evidence',()=>{
+  const unavailable={state:'unavailable',next_attempt_at_ms:null,next_attempt_in_ms:null};
+  for(const state of ['scheduled','retry_wait','corroboration_wait']){
+    for(const next_attempt_at_ms of [null,1798636800000]){
+      const valid={state,next_attempt_at_ms,next_attempt_in_ms:1};
+      assert.deepEqual(scheduleSnapshot(valid),valid);
+    }
+  }
+  for(const state of ['paused','unavailable','running','due']){
+    const valid={state,next_attempt_at_ms:null,next_attempt_in_ms:null};
+    assert.deepEqual(scheduleSnapshot(valid),valid);
+    assert.deepEqual(scheduleSnapshot({...valid,next_attempt_in_ms:1}),unavailable);
+  }
+  const future={state:'scheduled',next_attempt_at_ms:null,next_attempt_in_ms:5};
+  for(const value of [undefined,null,{},'scheduled',{...future,state:'__proto__'},{...future,next_attempt_in_ms:0},{...future,next_attempt_in_ms:1.5},{...future,next_attempt_in_ms:Number.MAX_SAFE_INTEGER+1},{...future,next_attempt_in_ms:'5'},{...future,next_attempt_at_ms:-1},{...future,next_attempt_at_ms:253402300800000}]){
+    assert.deepEqual(scheduleSnapshot(value),unavailable);
+    const parsed=readingSnapshot({...snapshot,schedule:value},meter);
+    assert.equal(parsed.last_accepted.total_m3,accepted.total_m3);
+    assert.deepEqual(parsed.schedule,unavailable);
   }
 });

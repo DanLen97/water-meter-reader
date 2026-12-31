@@ -1562,10 +1562,10 @@ function detailView() {
   const record=state.record;
   if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),openWizard,{className:"primary"}));
   const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
-  return element("div",{className:"detail"},
+  return element("div",{className:"detail meter-detail"},
     element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),
     element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
-    element("div",{id:"meter-panel",role:"tabpanel","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
+    element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
 }
 function openWizard(){
   if(state.loading||state.error||state.mutation)return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
@@ -1777,13 +1777,14 @@ function renderFormAlert() {
 }
 
 function render() {
-  const detailKey=[state.page,state.selectedId,state.tab,state.tab==="config"?state.configStep:null].join(":");
-  const previous=workspace.querySelector(".detail");
+  const detailKey=[state.page,state.selectedId,state.tab,state.tab==="config"?state.configStep:null,state.wizard?.step??null].join(":");
+  const currentScroller=()=>workspace.querySelector("#meter-panel")||workspace.querySelector(".wizard,.detail");
+  const previous=currentScroller();
   const previousScroll=previous?.dataset.viewKey===detailKey?previous.scrollTop:0;
   renderHeader();
   workspace.setAttribute("aria-busy",String(state.loading||state.mutation));
   workspace.replaceChildren(state.page==="wizard"&&state.wizard?wizardView():element("div",{className:"layout"},meterNavigation(),state.page==="integration"?integrationView():detailView()));
-  const detail=workspace.querySelector(".detail");if(detail){detail.dataset.viewKey=detailKey;detail.scrollTop=previousScroll;}
+  const detail=currentScroller();if(detail){detail.dataset.viewKey=detailKey;detail.scrollTop=previousScroll;}
   const dialog=meterActionDialog();if(dialog){workspace.append(dialog);dialog.showModal();}
   renderFormAlert();
 }
