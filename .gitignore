@@ -41,3 +41,6 @@ htmlcov/
 node_modules/
 dist/
 build/
+
+# Offline model training environment
+/.venv-training/

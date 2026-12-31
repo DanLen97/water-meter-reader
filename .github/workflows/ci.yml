@@ -1,0 +1,172 @@
+name: CI
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-dev.txt
+      - run: python -m pip install -r requirements-dev.txt
+      - run: python -m unittest discover -s tests -v
+      - name: Verify the Docker context excludes private files
+        run: |
+          context_dir=$(mktemp -d)
+          output_dir=$(mktemp -d)
+          cp .dockerignore "$context_dir/"
+          sed -n 's/^!//p' .dockerignore | LC_ALL=C sort > "$context_dir.expected"
+          while IFS= read -r path; do
+            mkdir -p "$context_dir/$(dirname "$path")"
+            printf 'synthetic public build file\n' > "$context_dir/$path"
+          done < "$context_dir.expected"
+          for path in AGENTS.md .env .git/config prototype/index.html secrets/mqtt.txt \
+            uploads/image.jpg captures/image.jpg cache/image.png data/reader.sqlite3 \
+            reader/.env reader/__pycache__/store.pyc reader/private.py reader/nested/app.py \
+            web/camera.jpg web/private/index.html web/.secret web/app.js.bak reader/model.onnx models/manifest.json models/model.onnx; do
+            mkdir -p "$context_dir/$(dirname "$path")"
+            printf 'synthetic private canary\n' > "$context_dir/$path"
+          done
+          printf 'FROM scratch\nCOPY . /\n' | docker buildx build --file - \
+            --output "type=local,dest=$output_dir" "$context_dir"
+          find "$output_dir" -type f -printf '%P\n' | LC_ALL=C sort > "$context_dir.actual"
+          diff -u "$context_dir.expected" "$context_dir.actual"
+      - name: Build and start the container
+        run: docker compose up --build --wait --wait-timeout 120
+      - name: Verify the served workspace and demo API
+        run: |
+          curl --fail --silent --show-error http://127.0.0.1:8080/healthz
+          curl --fail --silent --show-error http://127.0.0.1:8080/ >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/app.js >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/styles.css >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/calibration-geometry.mjs >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/recognition-diagnostic.mjs >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/reading-history.mjs >/dev/null
+          curl --fail --silent --show-error http://127.0.0.1:8080/api/v1/meters
+      - name: Verify bundled stock OCR against a synthetic digit
+        run: |
+          test -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf || (sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core)
+          python - <<'PY' | docker compose exec -T reader python -c 'from pathlib import Path; import sys; from PIL import Image; from reader.roller import RollerPolicy, recognize_roller; from reader.tesseract_roller import TesseractDigitEngine; image=Image.open(sys.stdin.buffer).convert("RGB"); result=recognize_roller(image,"dark_on_light",TesseractDigitEngine(Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata")),RollerPolicy(min_confidence=90),alignment_valid=True); assert result.candidate == 7 and result.status == "settled_candidate", result; print("Bundled local stock OCR returned a candidate only")'
+          import sys
+          from PIL import Image, ImageDraw, ImageFont
+          image = Image.new("RGB", (32, 48), "white")
+          font = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 34)
+          ImageDraw.Draw(image).text((16,24), "7", font=font, anchor="mm", fill="black")
+          image.save(sys.stdout.buffer, "PNG")
+          PY
+      - name: Verify no selected phase model through saved-reference diagnostic
+        run: |
+          docker compose exec -T reader sh -c 'test ! -e /opt/wmr-model-package'
+          python - <<'PY'
+          import base64, io, json, urllib.request
+          from PIL import Image, ImageDraw
+          base = "http://127.0.0.1:8080/api/v1"
+          with urllib.request.urlopen(base + "/recognition-engine", timeout=15) as response:
+              assert json.load(response) == {"phase":{"available":False,"model_id":None,"diagnostic_only":True},
+                                             "stock":{"available":True,"diagnostic_only":True}}
+          def post(path, body):
+              request = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                  headers={"Content-Type": "application/json"}, method="POST")
+              with urllib.request.urlopen(request, timeout=15) as response:
+                  return json.load(response)
+          image = Image.new("RGB", (200, 120), "white")
+          ImageDraw.Draw(image).line([(27,35), (44,35), (33,60)], fill="black", width=5)
+          payload = io.BytesIO()
+          image.save(payload, "JPEG", quality=95)
+          config = post("/meters/setup", {
+              "name": "Synthetic phase CI", "source_id": None, "source_revision": None,
+              "reference_jpeg_base64": base64.b64encode(payload.getvalue()).decode(),
+              "orientation": {"quarter_turns":0,"fine_millidegrees":0},
+              "digits": [{"id":"digit-one","rect":{"x":100000,"y":200000,
+                  "width":160000,"height":400000},"exponent":0}], "dials": [],
+              "operation": {"interval_seconds":300,"frames_per_attempt":3,
+                  "retry_count":2,"max_rate_m3_per_hour":"1","baseline_m3":"0","ha_included":False},
+              "confirm_calibration":True,"confirm_baseline":True})
+          result = post("/meters/" + config["id"] + "/configuration/test-recognition",
+              {"expected_revision":config["revision"],"reference_digest":config["reference"]["digest"]})
+          row = result["regions"][0]
+          phase = row["phase"]
+          assert result["engine"] == "phase" and result["revision"] == config["revision"], result
+          assert result["model_id"] is None and result["diagnostic_only"] is True, result
+          assert row["status"] == "unreadable" and row["reason"] == "phase_engine_unavailable", row
+          assert row["candidate"] is None and row["confidence"] is None, row
+          assert phase["raw_phase_tenth"] is None and phase["masses"] is None, phase
+          assert phase["missing_mass"] is None and phase["adjacent"] is None, phase
+          print("No selected phase model: explicit unavailable evidence, no automatic fallback")
+          PY
+      - name: Synthetic acquisition and MQTT lifecycle inside the built image
+        timeout-minutes: 5
+        run: |
+          set -euo pipefail
+          image=$(docker compose images -q reader)
+          test -n "$image"
+          fixture_dir=$(mktemp -d)
+          trap 'rm -rf -- "$fixture_dir"' EXIT
+          chmod 755 "$fixture_dir"
+          # Export only three exact committed public test files; never mount
+          # the checkout, an existing database or private image directory.
+          for file in test_mvp_end_to_end.py test_calibration_api.py test_mqtt_transport.py; do
+            git show "HEAD:tests/$file" > "$fixture_dir/$file"
+            chmod 644 "$fixture_dir/$file"
+          done
+          # No network route outside this disposable container. The protocol
+          # fixture uses only its own loopback, and SQLite lives in tmpfs.
+          docker run --rm -i --network none --read-only --no-healthcheck \
+            --cap-drop ALL --security-opt no-new-privileges:true \
+            --memory 512m --pids-limit 128 \
+            --tmpfs /tmp:rw,noexec,nosuid,nodev,size=64m,mode=1777 \
+            --mount "type=bind,src=$fixture_dir,dst=/qualification,readonly" \
+            --env PYTHONPATH=/app:/qualification \
+            --env WMR_DATABASE=/tmp/unused-default.sqlite3 \
+            --entrypoint python "$image" - <<'PY'
+          import os, socket, sys, unittest
+          assert {name for _, name in socket.if_nameindex()} == {"lo"}, "External interface present"
+          assert os.access("/tmp", os.W_OK), "Synthetic tmpfs is not writable"
+          assert not any(os.access(path, os.W_OK) for path in ("/data", "/app", "/qualification"))
+          assert not os.path.exists("/opt/wmr-models"), "Unexpected selected model"
+          suite = unittest.defaultTestLoader.discover("/qualification", pattern="test_mvp_end_to_end.py")
+          result = unittest.TextTestRunner(verbosity=2).run(suite)
+          sys.exit(not result.wasSuccessful())
+          PY
+      - name: Container logs
+        if: failure()
+        run: docker compose logs
+      - name: Stop test containers
+        if: always()
+        run: docker compose down --volumes
+      - name: Bounded isolated no-model resource qualification (synthetic only)
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          test -f /usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf || (sudo apt-get update && sudo apt-get install -y --no-install-recommends fonts-dejavu-core)
+          python -u tests/release/qualify.py --requests 6 --interval 2 --memory-mib 512 \
+            | tee "$RUNNER_TEMP/wmr-resource-qualification.json"
+  frontend:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "24"
+          cache: npm
+      - run: npm ci
+      - name: Install pinned Playwright Chromium and system dependencies
+        run: npx --no-install playwright-core install --with-deps chromium
+      - name: Calibration geometry and browser UI regression tests
+        run: npm test
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements.txt
+      - run: python -m pip install -r requirements.txt
+      - name: Browser against real local service, calibration and SQLite restart
+        run: npm run test:service

@@ -1,0 +1,12 @@
+# Explicit local opt-in. No model content is part of the build context.
+services:
+  reader:
+    environment:
+      WMR_WINDOW_MODEL_MANIFEST_SHA256: "${WMR_WINDOW_MODEL_MANIFEST_SHA256:?Set a trusted manifest SHA-256}"
+    volumes:
+      - type: bind
+        source: "${WMR_WINDOW_MODEL_PACKAGE_DIR:?Set the absolute trusted local package path}"
+        target: /opt/wmr-model-package
+        read_only: true
+        bind:
+          create_host_path: false

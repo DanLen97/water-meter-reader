@@ -1,0 +1,143 @@
+{
+  "fonts": [
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/anton-OFL.txt",
+      "sha256": "ee67e6ee22790b7929f1a3769ca2801d565c64b5a9096942c1adf5596de9c9e4"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/anton.ttf",
+      "sha256": "a4ba3a92350ebb031da0cb47630ac49eb265082ca1bc0450442f4a83ab947cab"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/atkinsonhyperlegible-OFL.txt",
+      "sha256": "f32d22b3908fcad2c86a74000614ec22e6a7f66ea7e867e616026a27aebdc143"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/atkinsonhyperlegible.ttf",
+      "sha256": "7fb917c89019896d0b52ee84b7cbb3304c18cb90b19a62f5e32712bd23e97669"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/barlow-OFL.txt",
+      "sha256": "186d750eb496a4c17a76385f82be6aea2ac1cf2de074a811d63786cf374ea73f"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/barlow.ttf",
+      "sha256": "95aa02c7c43096e0dd44d787ba6216864a67157e402adab59b35572e0c1577ea"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/ibmplexmono-OFL.txt",
+      "sha256": "7e6b2818edbd8f6a01ae80641cc8f16a51080d08fb4e532be3a0b6f74adb07da"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/ibmplexmono.ttf",
+      "sha256": "6a3412f058c7d8dfd9170c41e85ade48e5156ecb89356110ca57a0a27734af46"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/oswald-OFL.txt",
+      "sha256": "0fd731a904b729a4e02eaf5e8ebd06783edd9abe400e8882760160230675b652"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/oswald.ttf",
+      "sha256": "5b38c246e255a12f5712d640d56bcced0472466fc68983d2d0410ec0457c2817"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/oxanium-OFL.txt",
+      "sha256": "fe17c0f2581d71b4e1ea7e636e7f4877c29223e11bb1dd1a871e8c3f2a86336b"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/oxanium.ttf",
+      "sha256": "2ce01d946e1e1ffc8d7eecfffbda8623bedd63eaf811a20488c4b69af45babb0"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/roboto-OFL.txt",
+      "sha256": "061402327a96aadb0bfb694a960ed289ecd38d383e396243831ab81feb109c41"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/roboto.ttf",
+      "sha256": "d7598e12c5dbef095ff8272cfc55da0250bd07fbdecbac8a530b9b277872a134"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/robotomono-OFL.txt",
+      "sha256": "50ab8dd54680d3473f649c9db86fece88434d097c7834475c1c72d2f8c429215"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/robotomono.ttf",
+      "sha256": "66a80e79d17e4c7cabd162e2916578a4cc08fd19eef6e2a643305eae9c567b2b"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/sharetechmono-OFL.txt",
+      "sha256": "9d96f445b6e9c701428811d0177f894874f8d6f07ecc30d568c506542368f3ff"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/sharetechmono.ttf",
+      "sha256": "9ceab1f87414829af259c0f537573ae03ef7dd3147c0b27a36a1a0beb6732677"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/spacegrotesk-OFL.txt",
+      "sha256": "564ce565c371c5e5bbf286006565a7c9aa55a9f56e7ca58d56e05d649dd61a72"
+    },
+    {
+      "license": "SIL OFL 1.1",
+      "path": "fonts/spacegrotesk.ttf",
+      "sha256": "acad6de1fc93436f5c0f1f4137751ef04f1aea3063e7036535970ffcfbd79f72"
+    }
+  ],
+  "datasets": [
+    {
+      "license": "CC BY 4.0",
+      "sha256": "cc66049ac19d35eba94ea16a119962a454d372a530932d676422e4ef64ec301a",
+      "role": "grouped train/validation/test",
+      "path": "datasets/badger-55/slots.parquet",
+      "author": "Three (S3CUR)",
+      "url": "https://huggingface.co/datasets/S3CUR/badger-55-watermeter/resolve/b49bf7505cf1212de4e4e803bc39e8ce70c6d37e/slots.parquet",
+      "size_bytes": 29511245
+    },
+    {
+      "license": "CC BY 4.0",
+      "sha256": "93d9c8d912ac2bb5bef83b15957de0288340d41b956259d901beae5acc92742d",
+      "role": "holdout only",
+      "path": "datasets/nliaudat-licensed/GWF_watermeter.parquet",
+      "author": "nliaudat",
+      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/GWF_watermeter.parquet",
+      "size_bytes": 861585
+    },
+    {
+      "license": "CC BY 4.0",
+      "sha256": "99cbdd1e0506e97b5a5b3bacfc3ff09804b70b7d9bc0822eb3c3999d0529eee2",
+      "role": "grouped train/validation/test",
+      "path": "datasets/nliaudat-licensed/real_integra.parquet",
+      "author": "nliaudat",
+      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/real_integra.parquet",
+      "size_bytes": 2440126
+    },
+    {
+      "license": "CC BY 4.0",
+      "sha256": "7f66f9501fa79219ab9d5e9a176de21164e448bbcac10cf7612c099195f07fdc",
+      "role": "grouped train/validation/test",
+      "path": "datasets/nliaudat-licensed/real_integra_bad_predictions.parquet",
+      "author": "nliaudat",
+      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/real_integra_bad_predictions.parquet",
+      "size_bytes": 2540833
+    }
+  ],
+  "schema_version": 1
+}
