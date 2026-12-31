@@ -52,7 +52,7 @@ a prior reading or a fused/assisted accepted reading. Weak visible classes
 remain unconfirmed. This mask is not a validated raw value or human label and
 cannot be used as a partial confirmation. Existing exact per-image
 `suggested_raw_m3` semantics are unchanged. Only the displayed exact capture
-is used; the mask is retained with the learning copy after ordinary diagnostic
+is used to produce the optical mask; the mask is retained with the learning copy after ordinary diagnostic
 pruning. Schema v14 adds this nullable field; existing pending examples can
 derive it only at upgrade from exact same-meter/observation/capture sequence
 and digest plus matching calibration/acquisition identities and captured
@@ -88,6 +88,20 @@ background upload.
 Download never deletes, marks exported or edits examples. It contains private
 images: handle it locally and share only with explicit owner authorization.
 Training, dataset split and model publication are intentionally separate work.
+
+## Training data review
+
+The German UI is named **Trainingsdaten**, the English UI **Training data**.
+For examples without a complete optical raw suggestion, the list can provide
+a separate, display-only fallback from the most recent *earlier* retained
+accepted raw reading for the same meter and capture revisions. This uses the
+raw display, not the cumulative total, never future measurements or manual
+baselines. The fallback is not persisted as optical evidence or exported as
+a label. The editor keeps known optical digits, fills unknown positions from
+that prior reading only when the shape and resolution match, and explicitly
+identifies the unconfirmed fallback. The user must verify against the exact
+stored image and confirm manually. After a successful confirmation and
+authoritative refreshed snapshot, the next pending example opens automatically.
 
 ## Local API
 

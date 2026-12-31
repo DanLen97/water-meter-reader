@@ -32,6 +32,24 @@ export function partialMaskComplete(value,mask){
   const minimumWhole=Math.max(1,maskWhole.replace(/^0+/,'').length);
   return whole.length>=minimumWhole&&fraction.length===maskFraction.length;
 }
+export function learningPrefill(example){
+  if(example.label_m3!=null)return {value:example.label_m3,source:'label'};
+  if(example.suggested_raw_m3!=null)return {value:example.suggested_raw_m3,source:'optical'};
+  const mask=example.suggested_display??null,previous=example.previous_raw_m3??null;
+  if(mask!==null&&!mask.includes('?'))return {value:mask,source:'optical'};
+  if(previous===null)return {value:mask,source:mask===null?null:'optical'};
+  const [whole,fraction='']=previous.split('.');
+  if(mask===null){
+    const decimals=(example.resolution_m3.split('.')[1]??'').length;
+    return {value:whole+(decimals?'.'+fraction.padEnd(decimals,'0'):''),source:'previous'};
+  }
+  const [maskWhole,maskFraction='']=mask.split('.');
+  if(whole.length>maskWhole.length||fraction.length>maskFraction.length)return {value:mask,source:'optical'};
+  const fill=(m,p)=>[...m].map((c,i)=>c==='?'?p[i]:c).join('');
+  const value=fill(maskWhole,whole.padStart(maskWhole.length,'0'))+
+    (maskFraction?'.'+fill(maskFraction,fraction.padEnd(maskFraction.length,'0')):'');
+  return canonicalLearningValue(value,example.resolution_m3)!==null?{value,source:'combined'}:{value:mask,source:'optical'};
+}
 export function parseLearningExample(v){
   if(!object(v)||!id(v.id)||!statuses.includes(v.status)||!integer(v.revision)||!attempts.includes(v.attempt_status)||
      !isCode(v.attempt_reason)||!integer(v.attempt_completed_at_ms,253402300799999)||typeof v.sha256!=='string'||!HASH.test(v.sha256)||
@@ -40,9 +58,15 @@ export function parseLearningExample(v){
      !(v.suggested_raw_m3===null||canonicalLearningValue(v.suggested_raw_m3,v.resolution_m3)===v.suggested_raw_m3)||
      !(v.label_m3===null||canonicalLearningValue(v.label_m3,v.resolution_m3)===v.label_m3)||
      (v.status==='confirmed')!==(v.label_m3!==null)||
-     (Object.hasOwn(v,'suggested_display')&&v.suggested_display!==null&&!displayMask(v.suggested_display)))invalid();
+     (Object.hasOwn(v,'suggested_display')&&v.suggested_display!==null&&!displayMask(v.suggested_display))||
+     (Object.hasOwn(v,'previous_raw_m3')!==Object.hasOwn(v,'previous_reading_at_ms'))||
+     (Object.hasOwn(v,'previous_raw_m3')&&
+       !(v.previous_raw_m3===null&&v.previous_reading_at_ms===null||
+         canonicalLearningValue(v.previous_raw_m3,v.resolution_m3)===v.previous_raw_m3&&v.previous_raw_m3!==null&&
+         integer(v.previous_reading_at_ms,v.attempt_completed_at_ms))))invalid();
   const {id:exampleId,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,sha256,width,height,suggested_raw_m3,label_m3,resolution_m3}=v;
-  return {id:exampleId,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,sha256,width,height,suggested_raw_m3,label_m3,resolution_m3,...(Object.hasOwn(v,'suggested_display')?{suggested_display:v.suggested_display}:{})};
+  return {id:exampleId,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,sha256,width,height,suggested_raw_m3,label_m3,resolution_m3,...(Object.hasOwn(v,'suggested_display')?{suggested_display:v.suggested_display}:{}),
+    ...(Object.hasOwn(v,'previous_raw_m3')?{previous_raw_m3:v.previous_raw_m3,previous_reading_at_ms:v.previous_reading_at_ms}:{})};
 }
 export function parseLearningStatus(v,meterId,{examples=false}={}){
   if(!id(meterId)||!object(v)||v.meter_id!==meterId||typeof v.enabled!=='boolean'||!integer(v.revision)||!integer(v.pending_count,MAX_ROWS)||!object(v.usage))invalid();
@@ -104,7 +128,7 @@ function useBadge(badge,language,status){
   badge.textContent=status===null?'—':String(status.pending_count);
   const title=status===null?text(language,'Offene Bilder: nicht verfügbar','Pending images: unavailable'):
     text(language,'Offene Bilder: ','Pending images: ')+status.pending_count;
-  badge.title=title;badge.setAttribute('aria-label',title);badge.parentElement?.setAttribute('aria-label',text(language,'Lernphase','Learning phase')+', '+title);
+  badge.title=title;badge.setAttribute('aria-label',title);badge.parentElement?.setAttribute('aria-label',text(language,'Trainingsdaten','Training data')+', '+title);
   badge.dataset.known=String(status!==null);
 }
 export function learningBadge(language){
@@ -122,7 +146,7 @@ export function watchLearningBadge({meterId,language,resourceUrl,badge,isCurrent
 }
 function bytesText(language,n){const divisor=n>=1048576?1048576:1024;return new Intl.NumberFormat(language==='de'?'de-AT':'en-GB',{maximumFractionDigits:1}).format(n/divisor)+(divisor===1048576?' MiB':' KiB');}
 function usageLabel(language,s){const u=s.usage;return text(language,'Bilder dieses Zählers: ','Images for this meter: ')+u.meter_count+' / '+u.max_meter_count+' · '+text(language,'Gesamtspeicher: ','Total storage: ')+bytesText(language,u.total_image_bytes)+' / '+bytesText(language,u.max_total_image_bytes);}
-function fullText(language){return text(language,'Speichergrenze erreicht. Neue Lernbilder werden nicht gespeichert; Messungen laufen unverändert weiter. Bestehende Bilder bleiben erhalten.','Storage limit reached. New learning images are not stored; measurement operation is unchanged. Existing images are retained.');}
+function fullText(language){return text(language,'Speichergrenze erreicht. Neue Trainingsbilder werden nicht gespeichert; Messungen laufen unverändert weiter. Bestehende Bilder bleiben erhalten.','Storage limit reached. New training images are not stored; measurement operation is unchanged. Existing images are retained.');}
 function errorText(language,error){return error?.status===409?text(language,'Daten wurden geändert. Lade den gespeicherten Stand neu und prüfe ihn vor einem weiteren Versuch.','Data has changed. Reload and review the stored state before trying again.'):text(language,'Vorgang nicht bestätigt. Lade den gespeicherten Stand neu, bevor du es erneut versuchst.','Action not confirmed. Reload the stored state before trying again.');}
 function confirmAction(root,language,title,message,action){
   const dialog=el('dialog',undefined,'meter-dialog learning-confirm');
@@ -199,7 +223,7 @@ function downloadZip(bytes){
 }
 export function learningSettings({meters,language,resourceUrl,isCurrent,onOpenMeter}){
   const t=(a,b)=>text(language,a,b),root=el('div',undefined,'detail learning-settings');
-  const head=el('header',undefined,'detail-head');head.append(el('h1',t('Lernphase','Learning phase')),el('p',t('Pro Zähler · standardmäßig deaktiviert','Per meter · off by default')));
+  const head=el('header',undefined,'detail-head');head.append(el('h1',t('Trainingsdaten','Training data')),el('p',t('Pro Zähler · standardmäßig deaktiviert','Per meter · off by default')));
   const content=el('div',undefined,'content'),intro=el('p',t('Wenn aktiv, sammelt der Zähler lokale Originalbilder aus Messversuchen zur manuellen Beschriftung. Das ändert keine Messwerte und trainiert kein Modell auf dem Server. Beim Deaktivieren bleiben Bilder erhalten.','When enabled, the meter collects local original images from measurement attempts for manual labeling. This does not change readings or train a model on the server. Disabling retains saved images.'),'muted');
   const list=el('div',undefined,'learning-settings-list');content.append(intro,list);root.append(head,content);
   const controller=new AbortController(),active=()=>!controller.signal.aborted&&root.isConnected&&isCurrent();
@@ -208,8 +232,8 @@ export function learningSettings({meters,language,resourceUrl,isCurrent,onOpenMe
   const rows=meters.map(meter=>{
     const row=el('section',undefined,'learning-setting-row'),name=el('h2',meter.name),summary=el('p',t('Wird geladen…','Loading…'),'muted small'),notice=el('p',undefined,'learning-action-status small');notice.setAttribute('role','status');
     const toggle=el('input');toggle.type='checkbox';toggle.disabled=true;
-    const label=el('label',undefined,'learning-toggle');label.append(toggle,el('span',t('Lernphase aktiv','Learning phase enabled')));toggle.setAttribute('aria-label',t('Lernphase aktiv: ','Learning phase enabled: ')+meter.name);
-    const open=btn(t('Lernbilder ansehen','View learning images'),()=>onOpenMeter(meter.id),'quiet');
+    const label=el('label',undefined,'learning-toggle');label.append(toggle,el('span',t('Trainingsdaten erfassen','Training data collection enabled')));toggle.setAttribute('aria-label',t('Trainingsdaten erfassen: ','Training data collection enabled: ')+meter.name);
+    const open=btn(t('Trainingsbilder ansehen','View training images'),()=>onOpenMeter(meter.id),'quiet');
     row.append(name,label,summary,notice,open);list.append(row);
     let status=null,busy=false,epoch=0;
     const paint=()=>{if(!status){toggle.disabled=true;summary.textContent=t('Status nicht verfügbar.','Status unavailable.');return;}
@@ -232,14 +256,14 @@ export function learningSettings({meters,language,resourceUrl,isCurrent,onOpenMe
 }
 export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings,badge}){
   const t=(a,b)=>text(language,a,b),root=el('div',undefined,'content learning-panel');
-  const controller=new AbortController();let timer=null,loading=false,busy=false,status=null,filter='pending',selected=null,editor=null,imageController=null,blocked=false,mutationEpoch=0;
+  const controller=new AbortController();let timer=null,loading=false,busy=false,status=null,filter='pending',selected=null,editor=null,imageController=null,blocked=false,mutationEpoch=0,advanceAfterConfirm=false;
   const active=()=>root.isConnected&&isCurrent()&&!controller.signal.aborted;
-  const heading=el('div',undefined,'learning-heading');heading.append(el('h2',t('Lernbilder','Learning images')));
+  const heading=el('div',undefined,'learning-heading');heading.append(el('h2',t('Trainingsbilder','Training images')));
   const refresh=btn(t('Aktualisieren','Refresh'),()=>load());heading.append(refresh);
   const info=el('p',undefined,'muted small'),cap=el('p',undefined,'learning-cap notice');cap.hidden=true;
-  const stateLine=el('p',t('Lernbilder werden geladen…','Loading learning images…'),'muted small');stateLine.setAttribute('role','status');
+  const stateLine=el('p',t('Trainingsbilder werden geladen…','Loading training images…'),'muted small');stateLine.setAttribute('role','status');
   const actionStatus=el('p',undefined,'learning-action-status small');actionStatus.setAttribute('role','status');
-  const controls=el('div',undefined,'learning-controls'),select=el('select');select.setAttribute('aria-label',t('Lernbilder filtern','Filter learning images'));
+  const controls=el('div',undefined,'learning-controls'),select=el('select');select.setAttribute('aria-label',t('Trainingsbilder filtern','Filter training images'));
   const filters=Object.entries({pending:t('Offen','Pending'),confirmed:t('Bestätigt','Confirmed'),uncertain:t('Unsicher','Uncertain'),all:t('Alle','All')});
   for(const [key,label] of filters){const o=el('option',label);o.value=key;select.append(o);}select.value=filter;
   const exportButton=btn(t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'),exportConfirmed,'primary');
@@ -253,8 +277,8 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     refresh.disabled=loading||busy;
     if(!status){info.textContent='';controls.hidden=true;lower.hidden=true;cap.hidden=true;exportButton.disabled=true;bulkButton.disabled=true;select.disabled=true;return;}
     controls.hidden=false;lower.hidden=false;info.replaceChildren(el('span',usageLabel(language,status)));
-    if(status.enabled)info.append(el('span',t(' · Lernphase aktiv',' · Learning phase enabled')));
-    if(!status.enabled){info.append(el('span',t(' · Lernphase deaktiviert. Gespeicherte Bilder bleiben verfügbar. ',' · Learning phase disabled. Saved images remain available. ')));
+    if(status.enabled)info.append(el('span',t(' · Trainingsdatenerfassung aktiv',' · Training data collection enabled')));
+    if(!status.enabled){info.append(el('span',t(' · Trainingsdatenerfassung deaktiviert. Gespeicherte Bilder bleiben verfügbar. ',' · Training data collection disabled. Saved images remain available. ')));
       info.append(btn(t('In Einstellungen aktivieren','Enable in Settings'),onSettings,'quiet learning-settings-link'));}
     cap.hidden=!status.usage.full;cap.textContent=status.usage.full?fullText(language):'';
     const confirmed=status.examples.filter(x=>x.status==='confirmed').length;
@@ -272,9 +296,9 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
       const value=example.status==='confirmed'?formatVolume(language,example.label_m3):suggestion===null?'—':t('Vorschlag: ','Suggestion: ')+formatVolume(language,suggestion);
       row.append(label,time,el('span',value,'learning-example-value'));return row;
     });
-    list.replaceChildren(...(rows.length?rows:[el('p',status.examples.length?t('Keine Bilder in diesem Filter.','No images in this filter.'):status.enabled?t('Noch keine Lernbilder gespeichert. Neue Bilder erscheinen nach einem Messversuch.','No learning images yet. New images appear after measurement attempts.'):t('Noch keine Lernbilder. Aktiviere die Lernphase in den Einstellungen, um neue Bilder zu sammeln.','No learning images yet. Enable Learning phase in Settings to collect new images.'),'muted small')]));
+    list.replaceChildren(...(rows.length?rows:[el('p',status.examples.length?t('Keine Bilder in diesem Filter.','No images in this filter.'):status.enabled?t('Noch keine Trainingsbilder gespeichert. Neue Bilder erscheinen nach einem Messversuch.','No training images yet. New images appear after measurement attempts.'):t('Noch keine Trainingsbilder. Aktiviere die Trainingsdaten in den Einstellungen, um neue Bilder zu sammeln.','No training images yet. Enable Training data in Settings to collect new images.'),'muted small')]));
   }
-  select.addEventListener('change',()=>{filter=select.value;paintList();if(selected&&!status?.examples.some(e=>e.id===selected&&(filter==='all'||e.status===filter)))closeEditor();});
+  select.addEventListener('change',()=>{advanceAfterConfirm=false;filter=select.value;paintList();if(selected&&!status?.examples.some(e=>e.id===selected&&(filter==='all'||e.status===filter)))closeEditor();});
   function resetEditorMessage(){
     if(!editor)return;editor.notice.textContent='';editor.notice.className='learning-action-status small';
   }
@@ -287,8 +311,8 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   function openExample(example){
     if(!active()||busy||!status?.examples.some(x=>x.id===example.id&&x.revision===example.revision))return;
     if(selected===example.id&&editor&&!editor.stale)return;
-    closeEditor();selected=example.id;examplesArea.classList.add('has-selection');paintList();
-    const title=el('h3',t('Lernbild prüfen','Review learning image')),meta=el('p',statusLabel(language,example.status)+' · '+timestampText(example.attempt_completed_at_ms,language),'muted small');
+    advanceAfterConfirm=false;closeEditor();selected=example.id;examplesArea.classList.add('has-selection');paintList();
+    const title=el('h3',t('Trainingsbild prüfen','Review training image')),meta=el('p',statusLabel(language,example.status)+' · '+timestampText(example.attempt_completed_at_ms,language),'muted small');
     const reason=el('p',t('Messversuch: ','Measurement attempt: ')+reasonText(example.attempt_reason,language),'muted small');
     const imageBox=el('div',undefined,'learning-image'),imageNote=el('p',undefined,'learning-image-note muted small');imageNote.setAttribute('role','status');
     const zoom=btn(t('Vergrößern','Zoom in'),()=>{const enlarged=imageBox.classList.toggle('zoomed');zoom.textContent=enlarged?t('Einpassen','Fit image'):t('Vergrößern','Zoom in');zoom.setAttribute('aria-pressed',String(enlarged));},'quiet');zoom.disabled=true;zoom.setAttribute('aria-pressed','false');
@@ -300,7 +324,14 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     else if(example.suggested_display!=null)form.append(el('p',t('Optische Anzeige (nicht bestätigt): ','Optical display (unconfirmed): ')+formatVolume(language,example.suggested_display),'muted small'));
     const label=el('label',t('Abgelesener Rohstand (m³)','Observed raw display (m³)'));label.htmlFor='learning-label-value';
     const input=el('input');input.id=label.htmlFor;input.type='text';input.inputMode='decimal';input.maxLength=21;input.autocomplete='off';
-    const initial=example.label_m3??example.suggested_raw_m3??example.suggested_display??null;
+    const prefill=learningPrefill(example),initial=prefill.value;
+    if(prefill.source==='previous'||prefill.source==='combined'){
+      const message=prefill.source==='combined'?t('Fehlende Ziffern aus der letzten gültigen Messung ergänzt. Bitte am Bild prüfen.',
+        'Missing digits filled from the previous accepted reading. Verify against the image.'):
+        t('Vorbefüllt aus letzter gültiger Messung. Kein OCR-Ergebnis. Bitte am Bild prüfen.',
+          'Prefilled from the previous accepted reading. Not an OCR result. Verify against the image.');
+      form.append(el('p',message,'learning-unknown small'));
+    }
     const partialMask=example.label_m3===null&&example.suggested_raw_m3===null&&example.suggested_display?.includes('?')?example.suggested_display:null;
     input.value=initial===null?'':language==='de'?initial.replace('.',','):initial;
     const resolution=el('p',t('Auflösung: ','Resolution: ')+formatVolume(language,example.resolution_m3),'muted small');
@@ -309,7 +340,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     const buttons=el('div',undefined,'learning-label-actions');
     const confirm=btn(example.status==='confirmed'?t('Beschriftung speichern','Save label'):t('Wert bestätigen','Confirm value'),()=>saveLabel('confirmed'),'primary');
     const uncertain=btn(t('Als unsicher markieren','Mark uncertain'),()=>saveLabel('uncertain'),'quiet');
-    const remove=btn(t('Bild löschen','Delete image'),()=>confirmAction(root,language,t('Lernbild löschen?','Delete learning image?'),t('Dieses Bild und seine Beschriftung werden endgültig gelöscht. Messwertverlauf und Einstellungen bleiben unverändert.','This image and label will be permanently deleted. Reading history and settings are unchanged.'),()=>deleteExample(example)),'danger-button');
+    const remove=btn(t('Bild löschen','Delete image'),()=>confirmAction(root,language,t('Trainingsbild löschen?','Delete training image?'),t('Dieses Bild und seine Beschriftung werden endgültig gelöscht. Messwertverlauf und Einstellungen bleiben unverändert.','This image and label will be permanently deleted. Reading history and settings are unchanged.'),()=>deleteExample(example)),'danger-button');
     const valueEntry=el('div',undefined,'learning-value-entry');valueEntry.append(input,confirm);
     buttons.append(uncertain,remove);form.append(label,valueEntry,resolution,unknownWarning,notice,buttons);
     detail.append(title,meta,reason,form,imageHead,imageNote,imageBox);
@@ -361,7 +392,15 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
           }}
         paintList();
       }
-    }catch{if(active()&&!busy&&turn===mutationEpoch){blocked=true;useBadge(badge,language,null);stateLine.textContent=t('Lernbilder konnten nicht aktualisiert werden. Gespeicherter Stand nicht bestätigt.','Learning images could not be refreshed. Stored state not confirmed.');}}
+      if(advanceAfterConfirm){
+        advanceAfterConfirm=false;
+        const nextPending=status.examples.find(x=>x.status==='pending');
+        if(nextPending){
+          if(filter!=='pending'&&filter!=='all'){filter='pending';select.value=filter;}
+          openExample(nextPending);
+        }
+      }
+    }catch{if(active()&&!busy&&turn===mutationEpoch){blocked=true;useBadge(badge,language,null);stateLine.textContent=t('Trainingsbilder konnten nicht aktualisiert werden. Gespeicherter Stand nicht bestätigt.','Training images could not be refreshed. Stored state not confirmed.');}}
     finally{loading=false;if(active()){showState();setEditorBusy();if(turn!==mutationEpoch&&!busy)queueMicrotask(load);else schedule();}}
   }
   function openExampleAfterRefresh(item){closeEditor();openExample(item);}
@@ -380,7 +419,10 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     mutate(async()=>{
       const updated=parseLearningExample(await bounded(examplePath(meterId,example.id)+'/label',{resourceUrl,method:'PATCH',data:{expected_revision:example.revision,status:kind,label_m3:label},signal:controller.signal}));
       if(updated.id!==example.id||updated.revision<=example.revision||updated.status!==kind||updated.label_m3!==label||updated.sha256!==example.sha256)invalid();
-      if(active())closeEditor();
+      if(active()){
+        advanceAfterConfirm=kind==='confirmed'&&example.status!=='confirmed';
+        closeEditor();
+      }
     });
   }
   function deleteExample(example){mutate(async()=>{
@@ -390,7 +432,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   function bulkDelete(){
     if(!status||busy||blocked)return;const examples=status.examples.filter(x=>x.status==='confirmed').map(x=>({id:x.id,expected_revision:x.revision}));
     if(!examples.length)return;
-    confirmAction(root,language,t('Bestätigte Lernbilder löschen?','Delete confirmed learning images?'),
+    confirmAction(root,language,t('Bestätigte Trainingsbilder löschen?','Delete confirmed training images?'),
       examples.length+t(' bestätigte Bilder werden endgültig gelöscht. Speichere zuerst die ZIP-Datei, wenn du sie behalten möchtest. Offene und unsichere Bilder, Messwertverlauf und Einstellungen bleiben unverändert.',' confirmed images will be permanently deleted. Save the ZIP first if you want to keep them. Pending and uncertain images, reading history, and settings are unchanged.'),
       ()=>mutate(async()=>{parseLearningStatus(await bounded(meterPath(meterId)+'/delete-confirmed',{resourceUrl,method:'POST',data:{confirm_delete:true,examples},signal:controller.signal}),meterId);if(active()&&examples.some(e=>e.id===selected))closeEditor();}));
   }
@@ -398,7 +440,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     if(!active()||busy||blocked||!status?.examples.some(x=>x.status==='confirmed'))return;
     busy=true;clearTimeout(timer);showState();setEditorBusy();paintList();actionStatus.textContent=t('ZIP wird vorbereitet…','Preparing ZIP…');
     try{const bytes=await bounded(meterPath(meterId)+'/export',{resourceUrl,signal:controller.signal,type:'application/zip',limit:MAX_ZIP,timeout:60000});
-      if(active()){downloadZip(bytes);actionStatus.textContent=t('ZIP-Download gestartet. Alle Lernbilder bleiben gespeichert.','ZIP download started. All learning images remain stored.');}}
+      if(active()){downloadZip(bytes);actionStatus.textContent=t('ZIP-Download gestartet. Alle Trainingsbilder bleiben gespeichert.','ZIP download started. All training images remain stored.');}}
     catch{if(active())actionStatus.textContent=t('ZIP konnte nicht heruntergeladen werden. Es wurde nichts gelöscht.','ZIP could not be downloaded. Nothing was deleted.');}
     finally{busy=false;if(active()){showState();setEditorBusy();paintList();schedule();}}
   }

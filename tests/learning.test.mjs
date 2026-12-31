@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {canonicalLearningValue,parseLearningExample,parseLearningStatus,previewSha256Fallback,partialMaskComplete} from '../web/learning.mjs';
+import {canonicalLearningValue,parseLearningExample,parseLearningStatus,previewSha256Fallback,partialMaskComplete,learningPrefill} from '../web/learning.mjs';
 const meter='11111111-1111-4111-8111-111111111111',id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const example={id,status:'pending',revision:0,attempt_status:'rejected',attempt_reason:'unresolved_region',attempt_completed_at_ms:1798636800000,sha256:'a'.repeat(64),width:640,height:96,suggested_raw_m3:'12.3',label_m3:null,resolution_m3:'0.001'};
 const snapshot={meter_id:meter,enabled:false,revision:0,pending_count:1,usage:{meter_count:1,max_meter_count:200,total_image_bytes:12000,max_total_image_bytes:67108864,full:false},examples:[example]};
@@ -61,4 +61,18 @@ test('partial mask requires explicit position count, including trailing and unkn
     ['0','000?',true],['1.0','000?',false],['0.1','000.1?',false],['0.10','000.1?',true],
     ['123.456','123.456',false],['1','?',false]
   ])assert.equal(partialMaskComplete(input,mask),valid,input+' / '+mask);
+});
+
+
+test('previous raw fallback is separate from optical evidence and preserves known roller positions',()=>{
+  const base={...example,suggested_raw_m3:null,previous_raw_m3:'288.835',previous_reading_at_ms:1798636799000};
+  assert.deepEqual(parseLearningExample(base),base);
+  assert.deepEqual(learningPrefill(base),{value:'288.835',source:'previous'});
+  assert.deepEqual(learningPrefill({...base,suggested_display:'00288.85?'}),{value:'00288.855',source:'combined'});
+  assert.deepEqual(learningPrefill({...base,suggested_display:'00288.857'}),{value:'00288.857',source:'optical'});
+  assert.deepEqual(learningPrefill({...base,suggested_raw_m3:'288.851'}),{value:'288.851',source:'optical'});
+  assert.deepEqual(learningPrefill({...base,status:'confirmed',label_m3:'288.85'}),{value:'288.85',source:'label'});
+  assert.deepEqual(learningPrefill({...base,previous_raw_m3:null,previous_reading_at_ms:null,suggested_display:'00288.85?'}),{value:'00288.85?',source:'optical'});
+  assert.throws(()=>parseLearningExample({...base,previous_raw_m3:'288.8351'}));
+  assert.throws(()=>parseLearningExample({...base,previous_reading_at_ms:base.attempt_completed_at_ms+1}));
 });
