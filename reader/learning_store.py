@@ -473,9 +473,8 @@ class LearningStore:
             except Exception:display=None
             if not current():return False
             meter=fence.snapshot.meter_id
-            with self.store.connect(timeout=0) as db:
-                db.set_progress_handler(lambda:0 if current() else 1,1000)
-                db.execute("BEGIN IMMEDIATE")
+            with self.store.optional_write(deadline,current) as db:
+                if db is None:return False
                 enabled,rev=self._setting(db,meter)
                 if not enabled or rev!=token:return False
                 context=_context(db,meter,fence.generation,fence.layout.capacity_ml)

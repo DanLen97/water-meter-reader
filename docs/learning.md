@@ -17,6 +17,9 @@ and exact original still exist after the mandatory reading transaction commits.
 A paused, re-enabled, replaced or pruned parent is not copied. The separate
 process-wide nonwaiting daemon (one reserve, one-second optional deadline, no
 queue) can skip if busy; it never gates accepted reading, next schedule or MQTT.
+The learning and digit-detail workers serialize only their optional SQLite
+write transactions through a deadline-bounded gate; neither waits for the
+mandatory writer, and rendering, recognition and the scheduler stay independent.
 
 The queue retains difficult/rejected/provisional/failed/context-assisted
 attempts and up to 40 distinct normal accepted cumulative totals per meter.
