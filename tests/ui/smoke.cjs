@@ -1569,7 +1569,12 @@ test('manual update has a readable beside-readout layout with wider translated f
   for(const [width,language] of [[1200,'de-DE'],[320,'de-DE'],[1200,'en-US']])await withPage(width,language,async({page,calls,manualCalls})=>{
     const action=page.locator('.reading-update'),readout=page.locator('.readout');await action.waitFor();
     assert(await action.locator('.reading-reload-icon').isVisible());
-    if(width===1200){const lines=await action.evaluate(el=>{const text=[...el.childNodes].find(n=>n.nodeType===Node.TEXT_NODE);const range=document.createRange();range.selectNodeContents(text);return range.getClientRects().length;});assert.equal(lines,1,'desktop normal-font update label should use one line when there is room');}
+    if(width===1200){
+      const lines=()=>action.evaluate(el=>{const text=[...el.childNodes].find(n=>n.nodeType===Node.TEXT_NODE);const range=document.createRange();range.selectNodeContents(text);return range.getClientRects().length;});
+      assert.equal(await lines(),1,'desktop normal-font update label should use one line when there is room');
+      // Linux system-font metrics are wider than the Windows test browser's.
+      await action.evaluate(el=>{el.style.fontSize='15px';});assert.equal(await lines(),1,'desktop should reserve useful room for slightly wider translated labels');
+    }
     // Stress wider font metrics independent of the platform font fallback.
     await action.evaluate(el=>{el.style.fontSize='18px';});assert.equal(await action.evaluate(el=>getComputedStyle(el).fontSize),'18px');
     const {row,button,value,clipped}=await page.locator('.readout-actions').evaluate(el=>{

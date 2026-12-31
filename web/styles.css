@@ -229,7 +229,8 @@ input,select {width:100%;min-width:0;padding:8px}
 .meter-dialog::backdrop{background:#07152280}.meter-dialog h2{margin-bottom:14px;overflow-wrap:anywhere}.danger-button{color:var(--bad);border-color:var(--bad);font-weight:650}
 .detail-head{padding-bottom:12px}.detail-head p.meter-active{color:var(--good)}.content{max-width:1220px;margin:0 auto}
 /* Reading layout A: summary and attached local evidence, with history below. */
-.overview-a{display:grid;grid-template-columns:minmax(250px,.85fr) minmax(0,1.15fr);gap:30px;align-items:start}
+/* Keep enough desktop summary width for the localized single-line action while the photo remains the larger column. */
+.overview-a{display:grid;grid-template-columns:minmax(250px,.95fr) minmax(0,1.05fr);gap:30px;align-items:start}
 .reading-summary,.photo-block{min-width:0}.reading-summary .readout{font-size:clamp(28px,4vw,44px);line-height:1.2;letter-spacing:-1px}
 .reading-summary .section{padding:14px 0}.photo-block{border-left:1px solid var(--line);padding-left:22px}
 .photo-header{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-bottom:8px}
