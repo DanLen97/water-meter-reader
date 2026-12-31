@@ -208,7 +208,7 @@ async function withPage(width,language,run,fixtureOptions={}){
   if(process.env.PLAYWRIGHT_EXECUTABLE)options.executablePath=process.env.PLAYWRIGHT_EXECUTABLE;
   const browser=await chromium.launch(options);
   try{
-    const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:fixtureOptions.colorScheme??"light",timezoneId:fixtureOptions.timezoneId});
+    const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:fixtureOptions.colorScheme??"light",timezoneId:fixtureOptions.timezoneId,hasTouch:fixtureOptions.hasTouch??false});
     if(fixtureOptions.clock)await page.clock.install();
     page.setDefaultTimeout(5000); const errors=[],external=[];
     page.on("pageerror",error=>errors.push(String(error)));
@@ -1906,9 +1906,9 @@ test('History diagnostic graph uses exact retained totals, local ranges, actual 
     assert.equal(await page.locator('.reading-chart').count(),0);assert.equal(requests.filter(r=>r.path.endsWith('/reading-series')).length,0);
     assert.equal(await page.locator('html').getAttribute('data-theme'),dark?'dark':'light');
     await page.getByRole('tab',{name:de?'Verlauf':'History',exact:true}).click();
-    const chart=page.locator('.reading-chart'),plot=chart.locator('svg'),detail=chart.locator('.reading-chart-detail'),coverage=chart.locator('.reading-chart-coverage');
+    const chart=page.locator('.reading-chart'),plot=chart.locator('svg'),detail=chart.locator('.reading-chart-announcement'),coverage=chart.locator('.reading-chart-coverage');
     const total=(v)=>de?v.replace('.',',')+' m³':v+' m³';
-    await detail.getByText(new RegExp(total('288.853').replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))).waitFor();
+    await detail.getByText(new RegExp(total('288.853').replace(/[.*+?^${}()|[\]\\]/g,'\\$&'))).waitFor({state:'attached'});
     assert.equal(await chart.getByRole('button',{name:'24 h',exact:true}).getAttribute('aria-pressed'),'true');
     assert.match(await coverage.innerText(),/6 .*8/);assert(await chart.locator('.reading-chart-line').isVisible());
     await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));
@@ -1928,8 +1928,8 @@ test('History diagnostic graph uses exact retained totals, local ranges, actual 
     await chart.getByRole('button',{name:de?'7 Tage':'7 d',exact:true}).click();assert.match(await coverage.innerText(),/7 .*8/);
     const newest={observed_at_ms:now-1000,total_m3:'288.854'};setChartData(id,{meter_id:id,points:[...points,newest]});
     const refresh=page.getByRole('button',{name:de?'Angezeigte Daten aktualisieren':'Refresh displayed data',exact:true});await page.locator('.meter-data-refresh:not([disabled])').waitFor();await refresh.click();
-    await detail.getByText(new RegExp(total('288.854').replace('.','\\.'))).waitFor();assert.equal(await chart.getByRole('button',{name:de?'7 Tage':'7 d',exact:true}).getAttribute('aria-pressed'),'true');
-    const later={observed_at_ms:now+20000,total_m3:'288.855'};setChartData(id,{meter_id:id,points:[...points,newest,later]});await page.clock.runFor(30000);await detail.getByText(new RegExp(total('288.855').replace('.','\\.'))).waitFor();
+    await detail.getByText(new RegExp(total('288.854').replace('.','\\.'))).waitFor({state:'attached'});assert.equal(await chart.getByRole('button',{name:de?'7 Tage':'7 d',exact:true}).getAttribute('aria-pressed'),'true');
+    const later={observed_at_ms:now+20000,total_m3:'288.855'};setChartData(id,{meter_id:id,points:[...points,newest,later]});await page.clock.runFor(30000);await detail.getByText(new RegExp(total('288.855').replace('.','\\.'))).waitFor({state:'attached'});
     // A malformed foreign response can neither replace this graph nor mark
     // the independent History readback stale. Previous graph is labeled stale.
     setChartData(id,{meter_id:'66666666-6666-4666-8666-666666666666',points:[{observed_at_ms:now,total_m3:'9999'}]});await refresh.click();
@@ -1950,7 +1950,7 @@ test('History graph aborts detached meter request, shows honest unavailable and 
     assert.equal(await chart.locator('.reading-chart-selected').count(),0);assert.doesNotMatch(await chart.innerText(),/12345|invalid/);
     const older={observed_at_ms:now-2*86400000,total_m3:'3.1'};setChartData(second,{meter_id:second,points:[older]});
     await page.getByRole('button',{name:'Refresh displayed data',exact:true}).click();await chart.getByText('No readings in this range',{exact:true}).waitFor();assert.equal(await chart.locator('.reading-chart-selected').count(),0);
-    await chart.getByRole('button',{name:'All',exact:true}).click();await chart.getByText('Only one reading in this range.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-detail').innerText(),/3\.1 m³/);assert.equal(await chart.locator('.reading-chart-line').count(),0);assert.equal(await chart.locator('.reading-chart-measured-band,.reading-chart-gap-band').count(),0);
+    await chart.getByRole('button',{name:'All',exact:true}).click();await chart.getByText('Only one reading in this range.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-announcement').innerText(),/3\.1 m³/);assert.equal(await chart.locator('.reading-chart-line').count(),0);assert.equal(await chart.locator('.reading-chart-measured-band,.reading-chart-gap-band').count(),0);
     await page.getByRole('tab',{name:'Overview',exact:true}).click();await page.getByText('No confirmed reading yet',{exact:true}).waitFor();const before=requests.filter(r=>r.path.endsWith('/reading-series')).length;await page.clock.runFor(30000);assert.equal(requests.filter(r=>r.path.endsWith('/reading-series')).length,before);assert.equal(await page.locator('.reading-chart').count(),0);assert.equal(calls.length,0);
   },{second:true,ingress:true,clock:true,chartDelay:{id:first,ms:1500}});
 });
@@ -1963,7 +1963,7 @@ test('History chart regular local ticks remain legible responsively and distingu
     await page.clock.setFixedTime(new Date(to+600000));
     setChartData(id,{meter_id:id,points:[{observed_at_ms:from,total_m3:'288.85'},{observed_at_ms:from+300000,total_m3:'288.851'},{observed_at_ms:to-300000,total_m3:'288.852'},{observed_at_ms:to,total_m3:'288.853'}]});
     await page.getByRole('tab',{name:'Verlauf',exact:true}).click();const chart=page.locator('.reading-chart'),ticks=chart.locator('.reading-chart-time-tick');
-    await chart.locator('.reading-chart-detail').getByText(/288,853/).waitFor();await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));
+    await chart.locator('.reading-chart-announcement').getByText(/288,853/).waitFor({state:'attached'});await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));
     const localTicks=await ticks.allTextContents();
     if(width===1440){desktopCount=localTicks.length;assert(localTicks.includes('15:30')&&localTicks.includes('18:00'));assert(desktopCount>=6);}else{assert(localTicks.length<desktopCount);assert(localTicks.length>=1);}
     let lastRight=-1;for(const tick of await ticks.evaluateAll(nodes=>nodes.map(el=>({time:Number(el.dataset.timeMs),x:el.getBoundingClientRect().x,right:el.getBoundingClientRect().right})))){assert(tick.time>=from&&tick.time<=to);assert(tick.x>=0&&tick.right<=width);assert(tick.x>=lastRight,'tick labels must not overlap');lastRight=tick.right;}
@@ -1973,9 +1973,32 @@ test('History chart regular local ticks remain legible responsively and distingu
     if(width===1440){
       const a=Date.parse('2026-10-25T01:45:00+02:00'),b=Date.parse('2026-10-25T03:15:00+01:00');
       await page.clock.setFixedTime(new Date(b+600000));setChartData(id,{meter_id:id,points:[{observed_at_ms:a,total_m3:'288.85'},{observed_at_ms:b,total_m3:'288.86'}]});
-      await page.getByRole('button',{name:'Angezeigte Daten aktualisieren',exact:true}).click();await chart.locator('.reading-chart-detail').getByText(/288,86/).waitFor();
-      const labels=await ticks.allTextContents();assert(labels.some(l=>l.includes('02:00')&&l.includes('+2')));assert(labels.some(l=>l.includes('02:00')&&l.includes('+1')));assert.equal(new Set(labels).size,labels.length);await chart.locator('svg').focus();await page.keyboard.press('Home');assert.match(await chart.locator('.reading-chart-detail').innerText(),/GMT\+2/);await page.keyboard.press('End');assert.match(await chart.locator('.reading-chart-detail').innerText(),/GMT\+1/);
+      await page.getByRole('button',{name:'Angezeigte Daten aktualisieren',exact:true}).click();await chart.locator('.reading-chart-announcement').getByText(/288,86/).waitFor({state:'attached'});
+      const labels=await ticks.allTextContents();assert(labels.some(l=>l.includes('02:00')&&l.includes('+2')));assert(labels.some(l=>l.includes('02:00')&&l.includes('+1')));assert.equal(new Set(labels).size,labels.length);await chart.locator('svg').focus();await page.keyboard.press('Home');assert.match(await chart.locator('.reading-chart-announcement').innerText(),/GMT\+2/);await page.keyboard.press('End');assert.match(await chart.locator('.reading-chart-announcement').innerText(),/GMT\+1/);
     }
     assert.equal(calls.length,0);
   },{ingress,clock:true,timezoneId:'Europe/Vienna'});
+});
+
+
+test('History chart tooltip anchors exact retained point on hover, keyboard and touch without layout shifts',async()=>{
+  for(const [width,language,ingress,touch] of [[1200,'en-US',false,false],[320,'de-DE',true,true]])await withPage(width,language,async({page,calls,setChartData})=>{
+    const de=language==='de-DE',id=initial.id,a=Date.parse('2026-10-25T02:05:07.123+02:00'),b=Date.parse('2026-10-25T02:05:07.456+01:00');
+    await page.clock.setFixedTime(new Date(b+600000));setChartData(id,{meter_id:id,points:[{observed_at_ms:a,total_m3:'288.853001'},{observed_at_ms:b,total_m3:'288.853002'}]});
+    await page.getByRole('tab',{name:de?'Verlauf':'History',exact:true}).click();
+    const chart=page.locator('.reading-chart'),plot=chart.locator('svg'),tooltip=chart.locator('.reading-chart-tooltip'),marker=chart.locator('.reading-chart-selected');
+    await marker.waitFor();await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));
+    assert.equal(await tooltip.count(),1);assert.equal(await tooltip.isVisible(),false);assert.equal(await chart.locator('.reading-chart-detail').count(),0);
+    const before=await chart.boundingBox(),latest=await marker.boundingBox();
+    if(touch)await page.touchscreen.tap(latest.x+latest.width/2,latest.y+latest.height/2);else await page.mouse.move(latest.x+latest.width/2,latest.y+latest.height/2);
+    await tooltip.waitFor();assert.match(await tooltip.innerText(),/25.*(?:Oct|Okt|10).*2026/);assert.match(await tooltip.innerText(),/02:05:07[.,]456/);assert.match(await tooltip.innerText(),/GMT\+1/);assert.match(await tooltip.innerText(),de?/288,853002/:/288\.853002/);
+    const announcement=chart.locator('.reading-chart-announcement');assert.match(await announcement.textContent(),/GMT\+1/);assert.equal(await plot.getAttribute('aria-describedby'),await announcement.getAttribute('id'));assert.equal(await tooltip.evaluate(el=>getComputedStyle(el).pointerEvents),'none');
+    const tip=await tooltip.boundingBox();assert(tip.x>=0&&tip.x+tip.width<=width&&tip.y>=0&&tip.y+tip.height<=900,'tooltip stays within viewport');
+    assert.deepEqual(await chart.boundingBox(),before,'tooltip must not shift history layout');
+    if(touch){await page.touchscreen.tap(1,1);assert.equal(await tooltip.isVisible(),false);}else{await page.keyboard.press('Escape');assert.equal(await tooltip.isVisible(),false,'Escape dismisses hover even without chart focus');}
+    await plot.focus();await page.keyboard.press('Home');assert.match(await tooltip.innerText(),/02:05:07[.,]123/);assert.match(await tooltip.innerText(),/GMT\+2/);assert.match(await tooltip.innerText(),de?/288,853001/:/288\.853001/);
+    const first=await marker.boundingBox(),firstTip=await tooltip.boundingBox();assert(firstTip.x>=0&&firstTip.x+firstTip.width<=width&&firstTip.y>=0&&firstTip.y+firstTip.height<=900,'first-point tooltip stays within viewport');await page.keyboard.press('Escape');assert.equal(await tooltip.isVisible(),false);
+    if(!touch){await page.mouse.move((first.x+latest.x)/2,(first.y+latest.y)/2);assert.equal(await tooltip.isVisible(),false,'hovering an empty gap must not invent a point');await page.mouse.move(first.x+first.width/2,first.y+first.height/2);await tooltip.waitFor();assert.match(await tooltip.innerText(),/GMT\+2/);await page.mouse.move(1,1);assert.equal(await tooltip.isVisible(),false);await page.mouse.move(first.x+first.width/2,first.y+first.height/2);await tooltip.waitFor();await page.setViewportSize({width:width-20,height:900});await tooltip.waitFor({state:'hidden'});await page.setViewportSize({width,height:900});assert.equal(await tooltip.isVisible(),false);}
+    await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));assert.deepEqual(await chart.boundingBox(),before);await plot.focus();await page.keyboard.press('Home');await tooltip.waitFor();await chart.getByRole('button',{name:'6 h',exact:true}).click();assert.equal(await tooltip.isVisible(),false,'range change clears tooltip');assert.equal(calls.length,0);
+  },{ingress,clock:true,timezoneId:'Europe/Vienna',hasTouch:touch});
 });

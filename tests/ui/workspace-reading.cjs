@@ -389,7 +389,7 @@ test('history periodically refreshes visible data, retaining expanded rows, reve
   const firstPoint={observed_at_ms:accepted.observed_at_ms,total_m3:accepted.total_m3};
   await withPanel({history:true,historyData:base,seriesData:{meter_id:meter,points:[firstPoint]},clock:true},async(page,requests,setReading,setModel,setHistory,setSeries)=>{
     const refresh=page.locator('#refresh-test'),filter=page.getByLabel('Filter history');await filter.waitFor();
-    const chart=page.locator('.reading-chart');await chart.getByRole('button',{name:'All',exact:true}).click();await chart.locator('.reading-chart-detail').getByText(/1234\.56 m/).waitFor();
+    const chart=page.locator('.reading-chart');await chart.getByRole('button',{name:'All',exact:true}).click();await chart.locator('.reading-chart-announcement').getByText(/1234\.56 m/).waitFor({state:'attached'});
     const first=await refresh.getAttribute('data-last');assert(Number(first)>0);
     await filter.selectOption('diagnostic');
     const row=page.locator('.history-row').filter({hasText:'12.345678 m³'}),summary=row.locator('summary');await summary.click();await row.getByRole('button',{name:'Show diagnostic images'}).click();await row.getByRole('img',{name:'Recognition overlay'}).waitFor();
@@ -399,7 +399,7 @@ test('history periodically refreshes visible data, retaining expanded rows, reve
     const latestAccepted={...accepted,observation_id:'ffffffff-ffff-4fff-8fff-ffffffffffff',total_m3:'1234.567',observed_at_ms:accepted.observed_at_ms+300000};
     setSeries({meter_id:meter,points:[firstPoint,{observed_at_ms:latestAccepted.observed_at_ms,total_m3:latestAccepted.total_m3}]});
     setHistory({...base,readings:[latestAccepted,...base.readings],attempts:[newer,...base.attempts]});await page.clock.runFor(30000);
-    await chart.locator('.reading-chart-detail').getByText(/1234\.567 m/).waitFor();assert.equal(await chart.getByRole('button',{name:'All',exact:true}).getAttribute('aria-pressed'),'true');
+    await chart.locator('.reading-chart-announcement').getByText(/1234\.567 m/).waitFor({state:'attached'});assert.equal(await chart.getByRole('button',{name:'All',exact:true}).getAttribute('aria-pressed'),'true');
     await page.locator('.history-row').filter({hasText:'12.345679 m³'}).waitFor();
     assert.equal(await filter.inputValue(),'diagnostic');assert.equal(await row.getAttribute('open'),'');
     assert(await row.evaluate(el=>el===window.savedHistoryRow&&el.querySelector('img')===window.savedHistoryImage));
@@ -461,9 +461,9 @@ test('chart-only deadline releases a stalled adapter and preserves truthful Hist
     const headerTime=Number(await refresh.getAttribute('data-last'));assert(headerTime>0);await chart.getByRole('button',{name:'All',exact:true}).click();
     await page.clock.runFor(12000);await chart.getByText('Reading trend unavailable.',{exact:true}).waitFor();
     assert.equal(await refresh.getAttribute('data-failed'),'false');assert.equal(Number(await refresh.getAttribute('data-last')),headerTime);assert.equal(await chart.locator('.reading-chart-selected').count(),0);
-    setDelay(0);const recovery=page.waitForResponse(r=>r.url().endsWith('/reading-series'));await refresh.click();await recovery;await chart.locator('.reading-chart-detail').getByText(/1234\.56 m/).waitFor();assert.equal(await chart.locator('.reading-chart-status').innerText(),'Only one reading in this range.');
+    setDelay(0);const recovery=page.waitForResponse(r=>r.url().endsWith('/reading-series'));await refresh.click();await recovery;await chart.locator('.reading-chart-announcement').getByText(/1234\.56 m/).waitFor({state:'attached'});assert.equal(await chart.locator('.reading-chart-status').innerText(),'Only one reading in this range.');
     setDelay(60000);const next={observed_at_ms:first.observed_at_ms+300000,total_m3:'1234.567'};setSeries({meter_id:meter,points:[first,next]});await refresh.click();await page.locator('#refresh-test:not([disabled])').waitFor();
-    await page.clock.runFor(12000);await chart.getByText('Graph refresh failed. Showing previously fetched readings.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-detail').innerText(),/1234\.56 m/);assert.equal(await refresh.getAttribute('data-failed'),'false');
-    setDelay(0);await refresh.click();await chart.locator('.reading-chart-detail').getByText(/1234\.567 m/).waitFor();assert.equal(await chart.locator('.reading-chart-status').innerText(),'');assert(requests.every(r=>r.method==='GET'));
+    await page.clock.runFor(12000);await chart.getByText('Graph refresh failed. Showing previously fetched readings.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-announcement').innerText(),/1234\.56 m/);assert.equal(await refresh.getAttribute('data-failed'),'false');
+    setDelay(0);await refresh.click();await chart.locator('.reading-chart-announcement').getByText(/1234\.567 m/).waitFor({state:'attached'});assert.equal(await chart.locator('.reading-chart-status').innerText(),'');assert(requests.every(r=>r.method==='GET'));
   });
 });

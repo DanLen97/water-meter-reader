@@ -107,6 +107,19 @@ export function nearestPoint(geometry,x,y){
   for(let i=first;i<points.length&&points[i].x===bestX;i++){const d=Math.abs(points[i].y-y);if(d<dist){best=i;dist=d;}}
   return best;
 }
+// A point tooltip is available only within a small CSS-pixel hit radius.
+// This also rejects hovering an interpolated line or an empty long gap.
+export function pointNear(geometry,x,y,scaleX,scaleY,radius){
+  const points=geometry.points;if(!points.length||scaleX<=0||scaleY<=0)return -1;
+  const left=x-radius/scaleX,right=x+radius/scaleX;let lo=0,hi=points.length;
+  while(lo<hi){const mid=(lo+hi)>>1;if(points[mid].x<left)lo=mid+1;else hi=mid;}
+  let best=-1,distance=radius*radius;
+  for(let i=lo;i<points.length&&points[i].x<=right;i++){
+    const dx=(points[i].x-x)*scaleX,dy=(points[i].y-y)*scaleY,d=dx*dx+dy*dy;
+    if(d<=distance&&(best<0||d<distance)){best=i;distance=d;}
+  }
+  return best;
+}
 const dom=(tag,cls,text)=>{const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;};
 const svgNode=(tag,attrs={},text)=>{const el=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))el.setAttribute(k,String(v));if(text!==undefined)el.textContent=text;return el;};
 const key=p=>`${p.observed_at_ms}:${p.total_m3}`;
@@ -116,32 +129,55 @@ export function readingChart({meterId,language='en',request,isCurrent=()=>true})
   const header=dom('div','reading-chart-header');header.append(dom('h3',null,t('Messverlauf','Reading trend')));
   const controls=dom('div','reading-chart-ranges');controls.setAttribute('role','group');controls.setAttribute('aria-label',t('Zeitraum','Range'));
   const options=new Map();let range='24h';
-  const plot=svgNode('svg',{class:'reading-chart-svg',role:'group',preserveAspectRatio:'none','aria-label':t('Gesamtstand in Kubikmetern. Pfeiltasten wählen eine tatsächlich gespeicherte Messung.','Cumulative total in cubic metres. Arrow keys select an actual retained reading.')});
+  const plot=svgNode('svg',{class:'reading-chart-svg',role:'group',preserveAspectRatio:'none','aria-label':t('Gesamtstand in Kubikmetern. Pfeiltasten wählen eine gespeicherte Messung, Escape schließt den Tooltip.','Cumulative total in cubic metres. Arrow keys select a retained reading; Escape closes the tooltip.')});
   const coverage=dom('p','muted small reading-chart-coverage');
-  const detail=dom('p','small reading-chart-detail');detail.setAttribute('aria-live','polite');
+  const frame=dom('div','reading-chart-plot'),tooltip=dom('div','reading-chart-tooltip'),tooltipTime=dom('span','reading-chart-tooltip-time'),tooltipValue=dom('strong','reading-chart-tooltip-value');
+  tooltip.hidden=true;tooltip.setAttribute('aria-hidden','true');tooltip.append(tooltipTime,tooltipValue);frame.append(plot,tooltip);
+  const announcement=dom('span','reading-chart-announcement');announcement.id='reading-chart-point-'+meterId;announcement.setAttribute('aria-live','off');announcement.setAttribute('aria-atomic','true');plot.setAttribute('aria-describedby',announcement.id);
   const status=dom('p','muted small reading-chart-status');status.setAttribute('role','status');
   for(const [id,label] of [['6h','6 h'],['24h','24 h'],['7d',t('7 Tage','7 d')],['all',t('Alle','All')]]){
-    const button=dom('button',null,label);button.type='button';button.setAttribute('aria-pressed',String(id===range));button.addEventListener('click',()=>{if(disposed||id===range)return;range=id;selectedKey=null;render();});options.set(id,button);controls.append(button);
+    const button=dom('button',null,label);button.type='button';button.setAttribute('aria-pressed',String(id===range));button.addEventListener('click',()=>{if(disposed||id===range)return;range=id;setMode('idle');selectedKey=null;render();});options.set(id,button);controls.append(button);
   }
   const legend=dom('div','reading-chart-legend');legend.setAttribute('role','group');legend.setAttribute('aria-label',t('Legende','Legend'));
   for(const [kind,label] of [['measured',t('Bestätigte Messungen','Confirmed readings')],['gap',t('Lücke ohne bestätigte Messung','Gap without confirmed readings')]]){
     const item=dom('span','reading-chart-legend-item'),swatch=dom('span','reading-chart-swatch '+kind);swatch.setAttribute('aria-hidden','true');if(kind==='gap')item.title=t('Längere Lücken relativ zu den sichtbaren Messabständen, kein Nachweis eines Fehlers.','Longer gaps relative to visible reading intervals, not proof of a failure.');item.append(swatch,dom('span',null,label));legend.append(item);
   }
-  header.append(controls);element.append(header,plot,legend,coverage,detail,status);
+  header.append(controls);element.append(header,frame,legend,coverage,announcement,status);
   const fullTime=new Intl.DateTimeFormat(locale,{dateStyle:'medium',timeStyle:'medium'}),shortDate=new Intl.DateTimeFormat(locale,{month:'short',day:'numeric'}),yearDate=new Intl.DateTimeFormat(locale,{year:'numeric',month:'short',day:'numeric'}),shortTime=new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit'}),secondTime=new Intl.DateTimeFormat(locale,{hour:'2-digit',minute:'2-digit',second:'2-digit'}),offsetTime=new Intl.DateTimeFormat(locale,{timeZoneName:'shortOffset'});
+  const fractionalTime=new Intl.DateTimeFormat(locale,{year:'numeric',month:'short',day:'numeric',hour:'2-digit',minute:'2-digit',second:'2-digit',fractionalSecondDigits:3});
   const offsetText=time=>offsetTime.formatToParts(time).find(p=>p.type==='timeZoneName')?.value??'';
-  let width=360,all=[],visible=[],geometry=chartGeometry([],width,language),selected=-1,selectedKey=null,marker=null;
+  let width=360,all=[],visible=[],geometry=chartGeometry([],width,language),selected=-1,selectedKey=null,marker=null,interaction='idle',lastPointer=null;
   let loaded=false,failed=false,pending=false,queued=false,disposed=false,controller=null;
   const current=()=>!disposed&&element.isConnected&&isCurrent();
   const updateText=(el,value)=>{if(el.textContent!==value)el.textContent=value;};
-  const pointText=p=>`${fullTime.format(p.observed_at_ms)} ${offsetText(p.observed_at_ms)} · ${formatMl(p.ml,language)} m³`;
+  const pointTime=p=>`${(p.observed_at_ms%1000?fractionalTime:fullTime).format(p.observed_at_ms)} ${offsetText(p.observed_at_ms)}`;
+  const pointValue=p=>`${formatMl(p.ml,language)} m³`;
+  function setMode(mode){interaction=mode;if(mode!=='pointer')lastPointer=null;announcement.setAttribute('aria-live',mode==='idle'?'off':'polite');if(mode==='idle')tooltip.hidden=true;}
+  function positionTooltip(){
+    const p=geometry.points[selected];if(!p||interaction==='idle'||!current()){tooltip.hidden=true;return;}
+    const bounds=frame.getBoundingClientRect(),rect=plot.getBoundingClientRect(),panel=frame.closest('#meter-panel')?.getBoundingClientRect(),viewport=window.visualViewport;
+    const viewportLeft=viewport?.offsetLeft??0,viewportTop=viewport?.offsetTop??0;
+    const viewportRight=viewportLeft+(viewport?.width??document.documentElement.clientWidth),viewportBottom=viewportTop+(viewport?.height??document.documentElement.clientHeight);
+    const left=Math.max(bounds.left,viewportLeft,panel?.left??-Infinity),right=Math.min(bounds.right,viewportRight,panel?.right??Infinity);
+    const top=Math.max(bounds.top,viewportTop,panel?.top??-Infinity),bottom=Math.min(bounds.bottom,viewportBottom,panel?.bottom??Infinity);
+    const x=rect.left+p.x*rect.width/geometry.width,y=rect.top+p.y*rect.height/HEIGHT,pad=4,gap=8;
+    if(x<left||x>right||y<top||y>bottom||right-left<=2*pad||bottom-top<=2*pad){tooltip.hidden=true;return;}
+    tooltip.style.maxWidth=`${right-left-2*pad}px`;tooltip.hidden=false;
+    const box=tooltip.getBoundingClientRect();if(box.height>bottom-top-2*pad){tooltip.hidden=true;return;}
+    const clamp=(n,min,max)=>Math.max(min,Math.min(max,n));
+    const tx=clamp(x-box.width/2,left+pad,right-pad-box.width),above=y-gap-box.height,below=y+gap;
+    const ty=clamp(above>=top+pad?above:below,top+pad,bottom-pad-box.height);
+    tooltip.style.left=`${tx-bounds.left}px`;tooltip.style.top=`${ty-bounds.top}px`;
+  }
   function select(index,pin=false){
     selected=index;
-    if(index<0||index>=geometry.points.length){selectedKey=null;updateText(detail,'');return;}
+    if(index<0||index>=geometry.points.length){selectedKey=null;setMode('idle');updateText(announcement,'');return;}
     const p=geometry.points[index];if(pin)selectedKey=key(p.point);
     if(marker){marker.setAttribute('cx',String(p.x));marker.setAttribute('cy',String(p.y));}
-    updateText(detail,pointText(p.point));
+    const time=pointTime(p.point),value=pointValue(p.point);updateText(announcement,`${time} · ${value}`);
+    if(interaction!=='idle'){updateText(tooltipTime,time);updateText(tooltipValue,value);positionTooltip();}
   }
+  function dismiss(){setMode('idle');selectedKey=null;select(visible.length-1);}
   function render(){
     for(const [id,b] of options)b.setAttribute('aria-pressed',String(id===range));
     visible=seriesRange(all,range);geometry=chartGeometry(visible,width,language);const {left,right,top,bottom}=geometry;
@@ -188,17 +224,29 @@ export function readingChart({meterId,language='en',request,isCurrent=()=>true})
     plot.setAttribute('aria-description',t('Grün hinterlegt nahe bestätigte Messungen. Rot markiert längere Lücken relativ zu den sichtbaren Messabständen, nicht zwingend einen Fehler.','Green shades nearby confirmed readings. Red marks longer gaps relative to visible reading intervals, not necessarily a failure.'));
     const extent=fullTime.format(first.observed_at_ms)+(first.observed_at_ms===last.observed_at_ms?'':' – '+fullTime.format(last.observed_at_ms));
     updateText(coverage,count+(all.length!==visible.length?t(' von ',' of ')+all.length+t(' gespeichert',' retained'):'')+' · '+extent);
-    const restored=selectedKey===null?-1:visible.findIndex(p=>key(p)===selectedKey);if(restored<0)selectedKey=null;select(restored>=0?restored:visible.length-1);
+    const restored=selectedKey===null?-1:visible.findIndex(p=>key(p)===selectedKey);if(restored<0){selectedKey=null;setMode('idle');}select(restored>=0?restored:visible.length-1);
+    if(interaction==='pointer'&&lastPointer)pointer(lastPointer,'pointer');
   }
-  function pointer(event){
+  function pointer(event,mode){
     if(!geometry.points.length)return;const rect=plot.getBoundingClientRect();if(!rect.width||!rect.height)return;
-    select(nearestPoint(geometry,(event.clientX-rect.left)*geometry.width/rect.width,(event.clientY-rect.top)*HEIGHT/rect.height),true);
+    const sx=rect.width/geometry.width,sy=rect.height/HEIGHT,index=pointNear(geometry,(event.clientX-rect.left)/sx,(event.clientY-rect.top)/sy,sx,sy,mode==='touch'?26:18);
+    if(index<0){dismiss();return;}setMode(mode);if(mode==='pointer')lastPointer={clientX:event.clientX,clientY:event.clientY};select(index,true);
   }
-  plot.addEventListener('pointermove',pointer);plot.addEventListener('pointerdown',event=>{if(geometry.points.length){plot.focus({preventScroll:true});pointer(event);}});
-  plot.addEventListener('pointerleave',()=>{if(document.activeElement!==plot&&visible.length){selectedKey=null;select(visible.length-1);}});
+  plot.addEventListener('pointermove',event=>{if(event.pointerType!=='touch')pointer(event,'pointer');});
+  plot.addEventListener('pointerdown',event=>{if(geometry.points.length){plot.focus({preventScroll:true});pointer(event,event.pointerType==='touch'?'touch':'pointer');}});
+  plot.addEventListener('pointerleave',()=>{if(interaction==='pointer')dismiss();});
+  plot.addEventListener('pointercancel',()=>{if(interaction==='touch')dismiss();});
+  plot.addEventListener('focus',()=>{if(visible.length){setMode('keyboard');select(selected<0?visible.length-1:selected,true);}});
+  plot.addEventListener('blur',()=>{if(interaction!=='pointer')dismiss();});
   plot.addEventListener('keydown',event=>{if(!visible.length)return;let next=selected;
+    if(event.key==='Escape'){event.preventDefault();dismiss();return;}
     if(event.key==='ArrowLeft')next--;else if(event.key==='ArrowRight')next++;else if(event.key==='Home')next=0;else if(event.key==='End')next=visible.length-1;else return;
-    event.preventDefault();select(Math.max(0,Math.min(visible.length-1,next)),true);});
+    event.preventDefault();setMode('keyboard');select(Math.max(0,Math.min(visible.length-1,next)),true);});
+  const outside=event=>{if(interaction==='touch'&&!frame.contains(event.target))dismiss();};
+  const reposition=()=>{if(interaction==='pointer')dismiss();else if(interaction!=='idle')positionTooltip();};
+  const escape=event=>{if(event.key==='Escape'&&interaction==='pointer')dismiss();};
+  document.addEventListener('pointerdown',outside);document.addEventListener('keydown',escape);document.addEventListener('scroll',reposition,true);window.addEventListener('resize',reposition);
+  window.visualViewport?.addEventListener('resize',reposition);window.visualViewport?.addEventListener('scroll',reposition);
   const observer=typeof ResizeObserver==='function'?new ResizeObserver(entries=>{if(disposed)return;const next=Math.round(entries[0].contentRect.width);if(next>=240&&Math.abs(width-next)>=1){width=next;render();}}):null;
   observer?.observe(plot);render();
   async function refresh(){
@@ -213,5 +261,5 @@ export function readingChart({meterId,language='en',request,isCurrent=()=>true})
     }catch{if(current()&&(timedOut||!signal.aborted)){failed=true;render();}}
     finally{clearTimeout(deadline);signal.removeEventListener('abort',abort);pending=false;controller=null;if(queued&&current()){queued=false;queueMicrotask(refresh);}}
   }
-  return {element,refresh,dispose(){disposed=true;queued=false;controller?.abort();observer?.disconnect();}};
+  return {element,refresh,dispose(){disposed=true;queued=false;controller?.abort();observer?.disconnect();document.removeEventListener('pointerdown',outside);document.removeEventListener('keydown',escape);document.removeEventListener('scroll',reposition,true);window.removeEventListener('resize',reposition);window.visualViewport?.removeEventListener('resize',reposition);window.visualViewport?.removeEventListener('scroll',reposition);}};
 }
