@@ -86,7 +86,8 @@ function parseMetadata(value){
 }
 function parseResponse(value,config,engine,metadata,legacy){
   if(!object(value)||value.engine!==engine||value.meter_id!==config.id||value.revision!==config.revision||value.reference_digest!==config.reference.digest||!Array.isArray(value.regions))throw new Error('invalid diagnostic result');
-  const old=legacy&&value.diagnostic_only===undefined&&value.model_id===undefined;
+  const old=engine==='stock'&&legacy&&value.diagnostic_only===undefined&&value.model_id===undefined;
+  if(engine==='phase'&&metadata?.available!==true)throw new Error('unverified phase model');
   if(!old&&(value.diagnostic_only!==true||
       (engine==='phase' ? !nullable(value.model_id,validModelId) : value.model_id!==null)||
       (engine==='phase'&&metadata?.available&&value.model_id!==metadata.model_id)))throw new Error('invalid diagnostic model identity');
@@ -151,7 +152,7 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
   panel.append(field,modelStatus,node('p',t('Nur Diagnose. Nicht für bestätigte Messwerte oder die Veröffentlichung an Home Assistant qualifiziert.','Diagnostic only. Not qualified for accepted readings or Home Assistant publication.'),'muted small'),button,outcome);
   let pending=false,blocked=false,metadata=null,statusLoading=true,legacy=false;
   const current=()=>panel.isConnected&&isCurrent();
-  const phaseReady=()=>!statusLoading&&(metadata?.available===true||legacy);
+  const phaseReady=()=>!statusLoading&&metadata?.available===true;
   const refreshControls=()=>{select.disabled=!ready||pending||blocked;button.disabled=!ready||pending||blocked||statusLoading||(select.value==='phase'&&!phaseReady());};
   function updateStatus(text,modelId=null){
     status.textContent=text;
@@ -169,9 +170,11 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
       updateStatus(metadata.available?t('Lokales Phasenmodell verfügbar','Local phase model available'):t('Lokales Phasenmodell nicht verfügbar','Local phase model unavailable'),metadata.model_id);
     }catch(error){
       if(!panel.isConnected)return;
-      // Older backends lack this GET endpoint; their explicit diagnostic remains usable.
+      // An older backend may still support explicit stock OCR, but never trust
+      // a phase model whose diagnostic-only identity cannot be verified.
       legacy=error.status===404||error.status===405;
       updateStatus(t('Modellstatus nicht verfügbar','Model status unavailable'));
+      modelStatus.append(node('p',t('Phasentest deaktiviert, da das Modell nicht verifiziert werden kann. Tesseract kann manuell gewählt werden.','Phase test disabled: model identity could not be verified. Select stock comparison manually.'),'muted small'));
     }finally{statusLoading=false;if(panel.isConnected)refreshControls();}
   });
   refreshControls();

@@ -26,7 +26,7 @@ async function fixture(fn,width=320,options={}){
       if(url.pathname==='/api/v1/recognition-engine'){
         metadataCalls.push(route.request().method());
         if(options.metadataDelay)await new Promise(r=>setTimeout(r,options.metadataDelay));
-        return route.fulfill({status:options.metadata?200:404,contentType:'application/json',body:JSON.stringify(options.metadata||{detail:'not found'})});
+        return route.fulfill({status:options.metadataStatus??(options.metadata?200:404),contentType:'application/json',body:JSON.stringify(options.metadata||{detail:'not found'})});
       }
       if(url.pathname===`/api/v1/meters/${id}/configuration/test-recognition`){
         calls.push({method:route.request().method(),body:route.request().postDataJSON()});
@@ -213,15 +213,34 @@ test('metadata loading and malformed model metadata do not authorize a phase req
 });
 
 
-test('legacy backend phase diagnostic stays explicit and never invents model identity',async()=>{
+for(const metadataStatus of [404,405]){
+  test('legacy backend cannot authorize phase test, but stock remains explicit ('+metadataStatus+')',async()=>{
+    await fixture(async(page,calls,metadataCalls)=>{
+      await page.getByText('Model status unavailable',{exact:true}).waitFor();
+      await page.getByText('Phase test disabled: model identity could not be verified. Select stock comparison manually.',{exact:true}).waitFor();
+      const test=page.getByRole('button',{name:'Test recognition',exact:true});
+      const engine=page.getByLabel('Recognition engine');
+      assert.equal(await engine.inputValue(),'phase');
+      assert.equal(await test.isEnabled(),false);
+      assert.deepEqual(metadataCalls,['GET']);assert.deepEqual(calls,[]);
+      await engine.selectOption('stock');
+      assert.deepEqual(calls,[]);
+      await test.click();
+      await page.getByText('Candidate: 0',{exact:true}).waitFor();
+      assert.equal(await page.getByText('Result model: '+modelId,{exact:true}).count(),0);
+      assert.equal(calls[0].body.engine,'stock');
+    },320,{metadataStatus,defaultEngine:'phase'});
+  });
+}
+test('verified model metadata cannot authorize a legacy phase response missing identity',async()=>{
   const {model_id,diagnostic_only,...legacyPhaseReply}=phaseReply;
   await fixture(async(page,calls)=>{
-    await page.getByText('Model status unavailable',{exact:true}).waitFor();
+    await page.getByText('Local phase model available',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
-    await page.getByText('Candidate: 2',{exact:true}).waitFor();
-    assert.equal(await page.getByText('Result model: '+modelId,{exact:true}).count(),0);
-    assert.equal(calls[0].body.engine,'phase');
-  },320,{reply:legacyPhaseReply,defaultEngine:'phase'});
+    await page.getByText('Recognition test unavailable.',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Candidate: 2',{exact:true}).count(),0);
+    assert.equal(calls.length,1);
+  },320,{metadata,reply:legacyPhaseReply,defaultEngine:'phase'});
 });
 
 
