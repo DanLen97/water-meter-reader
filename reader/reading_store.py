@@ -1111,9 +1111,10 @@ class ReadingStore:
             points=[]
             for row in rows:
                 stamp,total=row["observed_at_ms"],row["total_ml"]
-                # Browser Date's representable UTC range is smaller than the
-                # SQLite integer domain; never return a lossy or invented point.
-                if not _integer(stamp,0,8_640_000_000_000_000) or not _integer(total):
+                # The UI's reading DTO supports UTC through year 9999, a
+                # narrower display domain than SQLite or JavaScript Date.
+                # Never silently skip or convert an unsupported point.
+                if not _integer(stamp,0,253_402_300_799_999) or not _integer(total):
                     raise ReadingConflict("Accepted reading series is unavailable")
                 points.append({"observed_at_ms":stamp,"total_m3":format_m3(total)})
             return {"meter_id":meter_id,"points":points}

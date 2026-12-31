@@ -143,11 +143,16 @@ export function readingChart({meterId,language='en',request,isCurrent=()=>true})
   const observer=typeof ResizeObserver==='function'?new ResizeObserver(entries=>{if(disposed)return;const next=Math.round(entries[0].contentRect.width);if(next>=240&&Math.abs(width-next)>=1){width=next;render();}}):null;
   observer?.observe(plot);render();
   async function refresh(){
-    if(!current())return;if(pending){queued=true;return;}pending=true;controller=new AbortController();const signal=controller.signal;
-    try{const response=await request('/api/v1/meters/'+encodeURIComponent(meterId)+'/reading-series','GET',undefined,signal);if(!current()||signal.aborted)return;
-      all=parseSeries(response,meterId);loaded=true;failed=false;render();}
-    catch{if(current()&&!signal.aborted){failed=true;render();}}
-    finally{pending=false;controller=null;if(queued&&current()){queued=false;queueMicrotask(refresh);}}
+    if(!current())return;if(pending){queued=true;return;}pending=true;const flight=new AbortController();controller=flight;const signal=flight.signal;
+    // The app transport also has a timeout, but this chart's own lifecycle
+    // must release its gate even if an adapter never settles after abort.
+    let timedOut=false,deadline,abort;
+    const stopped=new Promise((_,reject)=>{abort=()=>reject(new Error('chart read stopped'));signal.addEventListener('abort',abort,{once:true});deadline=setTimeout(()=>{timedOut=true;flight.abort();},12000);});
+    try{
+      const response=await Promise.race([request('/api/v1/meters/'+encodeURIComponent(meterId)+'/reading-series','GET',undefined,signal),stopped]);
+      if(!current()||signal.aborted)return;all=parseSeries(response,meterId);loaded=true;failed=false;render();
+    }catch{if(current()&&(timedOut||!signal.aborted)){failed=true;render();}}
+    finally{clearTimeout(deadline);signal.removeEventListener('abort',abort);pending=false;controller=null;if(queued&&current()){queued=false;queueMicrotask(refresh);}}
   }
   return {element,refresh,dispose(){disposed=true;queued=false;controller?.abort();observer?.disconnect();}};
 }

@@ -103,7 +103,8 @@ no-store, meter-scoped snapshot of the currently retained accepted history.
 The response contains only `meter_id` and `points` (each with the actual
 `observed_at_ms` and canonical exact decimal `total_m3`). It is bounded by the
 configured history count (at most 10,000), ordered ascending by observation
-time with storage row ID as an internal tie-break. Manual baseline events,
+time with storage row ID as an internal tie-break. Observation timestamps must
+fit the same UTC year-9999 display domain as the existing reading DTO. Manual baseline events,
 provisional/rejected/failed attempts, images and diagnostic hints are not part
 of this series. The read does not alter retention or acceptance.
 
@@ -117,5 +118,6 @@ not separated by a long gap relative to the visible median positive spacing
 (the visual gap threshold is clamped between 15 minutes and one hour).
 Connecting lines are a diagnostic visual aid, not interpolated measurements
 or a consumption calculation. Chart readback refreshes with visible History,
-is independently cancellable on navigation, and never changes measurement
+has an independent 12-second readback deadline, is cancellable on navigation,
+and never changes measurement
 acceptance, retention, or Home Assistant output.

@@ -93,7 +93,10 @@ class ReadingSeriesTests(unittest.TestCase):
                 {"observed_at_ms":4000,"total_m3":"9223372036854.775807"}])
             # A row outside the browser's exact date domain is not silently
             # skipped, rounded or fabricated as an apparently valid point.
-            self.insert_events(self.meter,[(2,8640000000000001,1)])
+            self.insert_events(self.meter,[(2,253402300799999,9223372036854775807)])
+            self.assertEqual(client.get(self.path).json()['points'][-1],
+                             {'observed_at_ms':253402300799999,'total_m3':'9223372036854.775807'})
+            self.insert_events(self.meter,[(3,253402300800000,1)])
             response=client.get(self.path)
             self.assertEqual(response.status_code,409)
             self.assertEqual(response.headers["cache-control"],"no-store")
