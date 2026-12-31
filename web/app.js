@@ -537,9 +537,43 @@ function sourceConflictView(record){
 function activeCameraView() {
   return (state.page==="wizard"&&state.wizard?.step===0)||(state.page==="meter"&&state.tab==="config"&&state.configStep===0&&!!state.record);
 }
+// Source-list responses can rebuild the workspace while someone is typing.
+// Keep focus and selection only for a still-current, state-backed text field.
+// Credential inputs are intentionally excluded: they are transient, write-only
+// form data, not a draft that an asynchronous refresh may copy or revive.
+function sourceListTextOwner(input) {
+  if(!activeCameraView()||state.mutation||state.meterAction||state.formError||cameraState.error||
+      !(input instanceof HTMLInputElement)||input.type!=="text"||input.disabled||!workspace.contains(input)||
+      document.querySelector("dialog[open]"))return null;
+  const meterId=state.page==="meter"?state.record.id:null;
+  const draft=meterId?calibrationEntries.get(meterId):state.wizard;
+  const editor=cameraState.editor;
+  if(!draft||(meterId&&(!draft.loaded||state.uncertainSaves.has(meterId)))||editor?.uncertain)return null;
+  let value;
+  if(input.id==="meter-name")value=draft.name;
+  else if(input.id==="camera-name"&&editor&&input.closest(".source-editor"))value=editor.name;
+  else if(input.id==="camera-url"&&editor&&input.closest(".source-editor"))value=editor.url;
+  else return null;
+  if(value!==input.value)return null; // never replay a value from a stale DOM node
+  return {page:state.page,meterId,draft,editor};
+}
+function renderSourceList() {
+  if(!activeCameraView())return;
+  const previous=document.activeElement,owner=sourceListTextOwner(previous);
+  const selection=owner?[previous.selectionStart,previous.selectionEnd,previous.selectionDirection]:null;
+  const value=owner?previous.value:null;
+  render();
+  if(!owner)return;
+  const current=document.getElementById(previous.id),next=sourceListTextOwner(current);
+  if(!next||next.page!==owner.page||next.meterId!==owner.meterId||next.draft!==owner.draft||
+      next.editor!==owner.editor||current.value!==value||!current.getClientRects().length)return;
+  current.focus({preventScroll:true});
+  if(Number.isInteger(selection[0])&&Number.isInteger(selection[1]))current.setSelectionRange(...selection);
+}
+
 async function loadSources() {
   if(cameraState.loading)return;
-  cameraState.loading=true;cameraState.error=false;if(activeCameraView())render();
+  cameraState.loading=true;cameraState.error=false;renderSourceList();
   try{
     const result=await request(SOURCES_API);
     if(!result||!Array.isArray(result.sources))throw new Error("invalid camera collection");
@@ -547,7 +581,7 @@ async function loadSources() {
     if(new Set(sources.map(s=>s.id)).size!==sources.length)throw new Error("duplicate camera");
     cameraState.sources=sources;cameraState.loaded=true;revokeStaleCameraFrames();
   }catch{cameraState.error=true;cameraState.loaded=false;}
-  finally{cameraState.loading=false;if(activeCameraView())render();}
+  finally{cameraState.loading=false;renderSourceList();}
 }
 function selectConfigStep(index) {
   if(state.mutation||!Number.isInteger(index)||index<0||index>4)return;
