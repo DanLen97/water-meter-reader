@@ -234,6 +234,32 @@ class OperationalStoreTests(unittest.TestCase):
             self.assertEqual(sampler.reason,"wall_clock_discontinuity")
             self.assertEqual(transport.messages,[])
 
+    def test_clock_jump_during_writer_snapshot_is_detected_before_send(self):
+        self.enable_global();self.include();self.accepted()
+        clock=SyntheticClock();sampler=clock.sampler()
+        sampler()
+        for _ in range(2):clock.advance(SECOND);sampler()
+        self.assertTrue(sampler.ready)
+        transport=MockTransport()
+        runtime=MqttRuntime(self.settings,qualified=lambda config:sampler.ready,
+                            operational_identity=IDENTITY,qualification_lease=sampler.qualification_lease,
+                            qualification_sample=sampler)
+        def reconcile(settings,reconciler,load,**kwargs):
+            snapshot=load();transport.broker_key=snapshot.authorized_broker
+            transport.gate=lambda:kwargs["send_gate"](snapshot)
+            return reconciler.reconcile(transport,load)
+        def snapshot_and_jump(*args,**kwargs):
+            result=publication_snapshot(*args,**kwargs)
+            if kwargs.get("connection") is not None:
+                self.assertTrue(sampler.ready)
+                clock.advance(SECOND,10*SECOND)
+            return result
+        with patch("reader.mqtt_runtime.reconcile_local",side_effect=reconcile),patch("reader.mqtt_runtime.publication_snapshot",side_effect=snapshot_and_jump):
+            self.assertEqual(runtime.tick().status,"superseded")
+            self.assertFalse(sampler.ready)
+            self.assertEqual(sampler.reason,"wall_clock_discontinuity")
+            self.assertEqual(transport.messages,[])
+
     def test_mock_mqtt_publishes_only_fresh_current_exact_operational_events(self):
         transport=MockTransport();model_ready=True;clock_ready=True;clock_epoch=0;lock=RLock()
         def lease_factory():

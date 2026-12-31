@@ -224,10 +224,13 @@ class MqttRuntime:
                         if needs_clock(expected) and (clock_lease is None or not callable(getattr(clock_lease,"guard",None))):
                             raise _Superseded
                         with clock_lease.guard() if needs_clock(expected) else nullcontext():
-                            if needs_clock(expected) and not sample_clock():
-                                raise _Superseded
                             current,value=publication_snapshot(self.settings,qualified,connection=db,operational_identity=self.operational_identity)
-                            if self._stop.is_set() or current!=private or value!=expected or not clock_current(expected):
+                            if self._stop.is_set() or current!=private or value!=expected:
+                                raise _Superseded
+                            # The read-only snapshot itself may take time. Take
+                            # the actual clock observation last, and revalidate
+                            # the bound epoch before admitting the send.
+                            if (needs_clock(expected) and not sample_clock()) or not clock_current(expected):
                                 raise _Superseded
                             yield True
                 broker_revision=(private.broker_key,private.revision)
