@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "scripts": {
-    "test": "node --test tests/calibration-geometry.test.mjs tests/reading-history.test.mjs tests/attempt-evidence.test.mjs tests/reading-chart.test.mjs tests/ui/smoke.cjs tests/ui/recognition-diagnostic.cjs tests/ui/workspace-reading.cjs tests/ui/header-actions.cjs tests/ui/header-refresh.cjs tests/ui/attempt-evidence.cjs",
+    "test": "node --test tests/calibration-geometry.test.mjs tests/reading-history.test.mjs tests/attempt-evidence.test.mjs tests/reading-chart.test.mjs tests/learning.test.mjs tests/ui/smoke.cjs tests/ui/recognition-diagnostic.cjs tests/ui/workspace-reading.cjs tests/ui/header-actions.cjs tests/ui/header-refresh.cjs tests/ui/attempt-evidence.cjs tests/ui/learning.cjs",
     "test:service": "node --test tests/ui/real-service.cjs tests/ui/calibration-real.cjs"
   },
   "devDependencies": {

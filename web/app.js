@@ -4,6 +4,7 @@ import {orientationFrame,reprojectGeometry,pointFromClient,moveRegion,resizeRegi
   from "./calibration-geometry.mjs";
 import {recognitionDiagnostic} from "./recognition-diagnostic.mjs";
 import {readingPanel,resumeReview} from "./reading-history.mjs";
+import {learningBadge,watchLearningBadge,learningPanel,learningSettings} from "./learning.mjs";
 
 // The module's directory is the authenticated ingress mount (or "/" standalone).
 // Only resolve internal, app-owned API route strings; never use forwarded headers,
@@ -94,22 +95,24 @@ async function request(path, method = "GET", data, signal) {
 }
 const meterUrl = id => API+"/"+encodeURIComponent(id);
 const state = {meters:[],selectedId:null,record:null,page:"meter",tab:"overview",loading:true,error:null,mutation:false,uncertainSaves:new Set(),formError:null,wizard:null,configStep:4,meterAction:null};
-let loadSequence = 0, selectionController, toastTimer, routesReady=false;
+let loadSequence = 0, selectionController, toastTimer, routesReady=false, stopLearningBadge=null;
 const routeSteps=["source","reference","digits","dials","operation"];
 // View identity only. Strictly allow known route segments and a meter UUID;
 // never serialize drafts, secrets, names, camera URLs, image data or values.
 function parseRoute(hash){
   if(hash==="#/settings/home-assistant")return {page:"integration"};
+  if(hash==="#/settings/learning")return {page:"learning-settings"};
   if(hash==="#/new")return {page:"wizard"};
   if(hash==="#/meters")return {page:"meter",id:null,tab:"overview",step:4};
-  const match=/^#\/meter\/([0-9a-f-]{36})\/(overview|history|config)(?:\/(source|reference|digits|dials|operation))?$/i.exec(hash);
-  if(!match||!isId(match[1])||!(["overview","history","config"].includes(match[2]))||((match[2]==="config")!==!!match[3]))return null;
+  const match=/^#\/meter\/([0-9a-f-]{36})\/(overview|history|config|learning)(?:\/(source|reference|digits|dials|operation))?$/i.exec(hash);
+  if(!match||!isId(match[1])||!(["overview","history","config","learning"].includes(match[2]))||((match[2]==="config")!==!!match[3]))return null;
   const step=match[3]?routeSteps.indexOf(match[3]):4;if(step<0)return null;
   return {page:"meter",id:match[1].toLowerCase(),tab:match[2],step};
 }
 function stateHash(){
   if(state.page==="wizard")return "#/new";
   if(state.page==="integration")return "#/settings/home-assistant";
+  if(state.page==="learning-settings")return "#/settings/learning";
   if(!state.selectedId)return "#/meters";
   return "#/meter/"+state.selectedId+"/"+state.tab+(state.tab==="config"?"/"+routeSteps[state.configStep]:"");
 }
@@ -144,6 +147,7 @@ async function applyRoute(){
   }
   exitWizard();
   if(route?.page==="integration"){openIntegration("replace",true);return;}
+  if(route?.page==="learning-settings"){openLearningSettings("replace",true);return;}
   const meter=state.meters.find(m=>m.id.toLowerCase()===route?.id);
   const chosen=meter??state.meters[0];
   const tab=meter?route.tab:"overview",step=meter?route.step:4;
@@ -241,6 +245,12 @@ function openIntegration(routeMode="push",fromRoute=false) {
   if((state.loading&&!fromRoute)||state.mutation)return;if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
   ++loadSequence;selectionController?.abort();
   state.loading=false;state.error=null;if(state.page!=="integration")clearHaSettings();state.page="integration";cameraState.editor=null;writeRoute(routeMode);render();
+}
+function openLearningSettings(routeMode="push",fromRoute=false){
+  if((state.loading&&!fromRoute)||state.mutation||!routesReady)return;
+  if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
+  ++loadSequence;selectionController?.abort();state.loading=false;state.error=null;
+  if(state.page==="integration")clearHaSettings();state.page="learning-settings";cameraState.editor=null;writeRoute(routeMode);render();
 }
 function meterStatus(meter){
   return meter.acquisition_enabled===true?t("Geplant aktiv","Scheduled active"):meter.acquisition_enabled===false?t("Pausiert","Paused"):t("Lokal","Local");
@@ -350,12 +360,12 @@ function meterNavigation() {
   for(const meter of state.meters){const selected=state.page==="meter"&&state.selectedId===meter.id;
     desktop.append(element("div",{className:"meter-entry"+(selected?" selected":"")},button([element("strong",{},meter.name),element("small",{className:meter.acquisition_enabled===true?"meter-active":""},meterStatus(meter))],()=>selectMeter(meter.id),{className:"meter-nav","aria-current":String(selected),disabled:state.mutation}),meterMenu(meter)));
   }
-  desktop.append(button(t("+  Neuer Zähler","+  New meter"),()=>openWizard(),{className:"add-meter","aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),element("div",{className:"rail-footer"},element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),button("Home Assistant Integration",()=>openIntegration(),{"aria-current":String(state.page==="integration"),disabled:state.loading||state.mutation})));
+  desktop.append(button(t("+  Neuer Zähler","+  New meter"),()=>openWizard(),{className:"add-meter","aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),element("div",{className:"rail-footer"},element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),button("Home Assistant Integration",()=>openIntegration(),{"aria-current":String(state.page==="integration"),disabled:state.loading||state.mutation}),button(t("Lernphase","Learning phase"),()=>openLearningSettings(),{"aria-current":String(state.page==="learning-settings"),disabled:state.loading||state.mutation||!routesReady})));
   const mobileSelect=element("select",{"aria-label":t("Wasserzähler auswählen","Select water meter"),disabled:state.mutation,onChange:event=>selectMeter(event.target.value)});
   mobileSelect.append(element("option",{value:""},t("Wasserzähler","Water meters")));
   for(const meter of state.meters)mobileSelect.append(element("option",{value:meter.id},meter.name));
   mobileSelect.value=state.page==="meter"?state.selectedId||"":"";
-  const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",()=>openWizard(),{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,button("Home Assistant",()=>openIntegration(),{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}));
+  const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",()=>openWizard(),{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,element("div",{className:"mobile-settings"},button("Home Assistant",()=>openIntegration(),{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}),button(t("Lernphase","Learning phase"),()=>openLearningSettings(),{"aria-label":t("Lernphase Einstellungen","Learning phase settings"),"aria-current":String(state.page==="learning-settings"),disabled:state.loading||state.mutation||!routesReady})));
   return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
 }
 // A live scheduler readback can supersede an earlier collection/detail read
@@ -1705,12 +1715,14 @@ function detailView() {
   }
   const record=state.record;
   if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),()=>openWizard(),{className:"primary"}));
-  const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
+  const badge=learningBadge(language);
+  const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")],["learning",[t("Lernphase","Learning phase"),badge]]];
+  if(state.tab!=="learning")stopLearningBadge=watchLearningBadge({meterId:record.id,language,resourceUrl:appUrl,badge,isCurrent:()=>state.page==="meter"&&state.record?.id===record.id&&state.tab!=="learning"});
   const dataRefresh=state.tab==="overview"||state.tab==="history"?meterDataRefresh(record,state.tab):null;
   return element("div",{className:"detail meter-detail"},
     element("header",{className:"detail-head meter-title-head"},element("div",{className:"meter-title"},element("div",{className:"meter-title-line"},element("h1",{},record.name),dataRefresh?.control),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),meterTitleActions(record)),
     element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
-    element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record,dataRefresh?.options):state.tab==="history"?historyView(record,dataRefresh?.options):configView(record)));
+    element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record,dataRefresh?.options):state.tab==="history"?historyView(record,dataRefresh?.options):state.tab==="learning"?learningPanel({meterId:record.id,language,resourceUrl:appUrl,badge,isCurrent:()=>state.page==="meter"&&state.record?.id===record.id&&state.tab==="learning",onSettings:()=>openLearningSettings()}):configView(record)));
 }
 function openWizard(routeMode="push",fromRoute=false){
   if((!fromRoute&&(state.loading||state.error))||state.mutation)return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
@@ -1929,7 +1941,9 @@ function render() {
   renderHeader();
   workspace.setAttribute("aria-busy",String(state.loading||state.mutation));
   workspace.querySelector(".reading-panel")?.disposeRefresh?.();
-  workspace.replaceChildren(state.page==="wizard"&&state.wizard?wizardView():element("div",{className:"layout"},meterNavigation(),state.page==="integration"?integrationView():detailView()));
+  workspace.querySelector(".learning-panel,.learning-settings")?.disposeLearning?.();
+  stopLearningBadge?.();stopLearningBadge=null;
+  workspace.replaceChildren(state.page==="wizard"&&state.wizard?wizardView():element("div",{className:"layout"},meterNavigation(),state.page==="integration"?integrationView():state.page==="learning-settings"?learningSettings({meters:state.meters,language,resourceUrl:appUrl,isCurrent:()=>state.page==="learning-settings",onOpenMeter:id=>selectMeter(id,{tab:"learning"})}):detailView()));
   const detail=currentScroller();if(detail){detail.dataset.viewKey=detailKey;detail.scrollTop=previousScroll;}
   const dialog=meterActionDialog();if(dialog){workspace.append(dialog);dialog.showModal();}
   renderFormAlert();
