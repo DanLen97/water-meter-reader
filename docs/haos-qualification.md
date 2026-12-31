@@ -32,6 +32,6 @@ A follow-up changes **only** the HA OS Docker health check to a 90-second start 
 - No arm64 build or real HA OS ARM hardware test was performed. No public image/app-store release is available yet.
 - No real meter, camera, MQTT broker, selected ONNX model, reading accuracy, automatic acceptance or production publication was tested in the HA OS VM.
 - Backup/restore, upgrades/migrations, other HA versions, external proxy configurations and target-hardware resource measurements remain unqualified. The restart check is persistence evidence only, not a backup/restore test.
-- V2 remains optical diagnostic-only. Keep automatic measurement and MQTT publication gates closed until their separate physical/model/clock qualifications pass.
+- This historical HA OS VM test predates the restricted V2 operational policy. The newer exact V2 policy requires a correctly synchronized host and existing measurement gates; actual HA OS model inference/accepted reading and MQTT output were not demonstrated by this VM test.
 
 Use the [app's local staging and release instructions](../water_meter_reader/DOCS.md) for controlled development. The synthetic committed-source container smoke (`python tests/release/haos_smoke.py`) verifies staged image construction, isolated ingress behavior, non-root startup and persistence without starting a real Home Assistant installation, publishing ports or accessing private data.

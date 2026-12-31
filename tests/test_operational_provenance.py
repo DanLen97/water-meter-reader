@@ -1,0 +1,336 @@
+"""Deterministic operational provenance; synthetic frames and in-memory MQTT only."""
+from dataclasses import replace
+from io import BytesIO
+import hashlib
+from PIL import Image,ImageDraw
+from reader.scheduler_runtime import ClockSample
+from test_host_clock import SyntheticClock,SECOND
+from pathlib import Path
+from tempfile import TemporaryDirectory
+import unittest
+from threading import RLock
+from unittest.mock import patch
+
+from fastapi.testclient import TestClient
+from reader.app import create_app
+from reader.consensus import Attempt,Frame,RegionEvidence,Status,evaluate_burst
+from reader.images import verify_jpeg
+from reader.mqtt_runtime import MqttRuntime,publication_snapshot
+from reader.mqtt_settings import MqttSettingsStore
+from reader.operational_identity import V2_OPERATIONAL_POLICY as IDENTITY,V2_OPERATIONAL_SPEC,approved_operational_identity,operational_layout_supported
+from reader.reading_store import DiagnosticPair,ReadingStore
+from reader.store import Store
+from reader.scheduler import GuardedLease
+from test_calibration_api import OPERATION,BASE_ORIENTATION,reference
+from test_reading_store import METER,SOURCE,POLICY
+
+JPEG=verify_jpeg(reference(384,96))
+DIGITS=[{"id":f"roller-{i}","rect":{"x":50_000+i*112_000,"y":250_000,"width":95_000,"height":400_000},"exponent":4-i} for i in range(8)]
+
+
+class MockTransport:
+    def __init__(self):self.broker_key=None;self.messages=[];self.connections=0;self.gate=None;self.before_send=None
+    def connect(self):self.connections+=1;return True
+    def publish(self,topic,payload,*,qos,retain):
+        assert qos==1 and retain is True
+        if self.before_send is not None:self.before_send()
+        with self.gate() as authorized:
+            if authorized is not True:return False
+            self.messages.append((topic,payload))
+        return True
+
+
+class OperationalStoreTests(unittest.TestCase):
+    def setUp(self):
+        temp=TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.store=Store(Path(temp.name)/"db.sqlite3");self.store.initialize()
+        self.store.create_source(SOURCE,"Synthetic camera","http://192.168.10.2/image",None,None)
+        self.config=self.store.create_setup(METER,"Synthetic eight",SOURCE,0,JPEG,BASE_ORIENTATION,DIGITS,[],{
+            **OPERATION,"baseline_m3":"1.234","max_rate_m3_per_hour":"360","enabled":True,"ha_included":False})
+        with self.store.connect() as db:
+            db.execute("UPDATE manual_baseline_events SET recorded_at=? WHERE meter_id=?",("2025-01-01T00:00:00+00:00",METER))
+        self.readings=ReadingStore(self.store,operational_identity=IDENTITY)
+        self.settings=MqttSettingsStore(self.store.path);self.settings.initialize()
+
+    def decision(self,readings=None,*,operational=True,verified=True,raw=None,miss=False):
+        readings=readings or self.readings
+        config=self.store.get_configuration(METER)
+        frame_count=config["operation"]["frames_per_attempt"]
+        fence=readings.prepare(METER,config["revision"],frame_count)
+        value=fence.snapshot.confirmed.raw_ml+1000 if raw is None else raw
+        started=max(fence.snapshot.confirmed.observed_at_ms,fence.snapshot.watermark.observed_at_ms)+1000
+        frames=[]
+        for i in range(frame_count):
+            seq=fence.first_sequence+i
+            regions=[]
+            for j,r in enumerate(fence.layout.regions):
+                contribution=(value//r.weight_ml)%10*r.weight_ml
+                if operational:
+                    regions.append(RegionEvidence(r.id,contribution if not (miss and j==0) else None,None,
+                                                  "unknown" if miss and j==0 else "resolved",raw_score_ppm=990_000))
+                else:regions.append(RegionEvidence(r.id,contribution,990_000,"resolved"))
+            frames.append(Frame(METER,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
+                fence.capture_id(seq),seq,started+i*1000,tuple(regions),None if operational else 990_000,
+                not operational,registration_gate=operational))
+        attempt=Attempt(tuple(frames),started,started+(frame_count-1)*1000+500,verified)
+        policy=replace(POLICY,frame_count=frame_count,adapter_policy_id=IDENTITY.policy_id if operational else None)
+        result=evaluate_burst(fence.snapshot,fence.layout,attempt,policy)
+        return fence,result,attempt.completed_at_ms
+
+    def burst(self,fence):
+        images=[]
+        for seq in range(fence.first_sequence,fence.last_sequence+1):
+            color=tuple(hashlib.sha256(fence.capture_id(seq).encode()).digest()[:3])
+            image=Image.open(BytesIO(JPEG.data)).convert("RGB")
+            ImageDraw.Draw(image).rectangle((0,0,20,20),fill=color)
+            out=BytesIO();image.save(out,format="JPEG")
+            images.append(verify_jpeg(out.getvalue()))
+        return tuple(images)
+
+    def commit(self,fence,decision,done,*,provenance=IDENTITY,readings=None,lease=lambda:True,
+               images=None,accepted_digests=None):
+        images=images or self.burst(fence)
+        if accepted_digests is None:
+            accepted_digests=tuple(i.digest for i in images) if provenance is not None and decision.status==Status.ACCEPTED else ()
+        return (readings or self.readings).record(fence,decision,completed_at_ms=done,lease_check=lease,
+                 provenance=provenance,diagnostic=DiagnosticPair(images[-1],JPEG),accepted_digests=accepted_digests)
+
+    def accepted(self,**kwargs):
+        fence,decision,done=self.decision(**kwargs);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        self.assertTrue(self.commit(fence,decision,done,provenance=IDENTITY if kwargs.get("operational",True) else None,
+                                    readings=kwargs.get("readings")))
+        return self.readings.last_accepted(METER)
+
+    def include(self):
+        cfg=self.store.get_configuration(METER)
+        fields={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        return self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**fields,"ha_included":True},"confirm_baseline":False})
+
+    def enable_global(self):self.settings.patch(self.settings.public()["revision"],{"url":"mqtt://192.168.10.2","enabled":True})
+
+    def test_exact_registry_and_confirmed_physical_scope(self):
+        self.assertEqual(approved_operational_identity(V2_OPERATIONAL_SPEC),IDENTITY)
+        for changes in ({"model_id":"alternate"},{"size":1},{"sha256":"0"*64},{"manifest_sha256":None},{"manifest_sha256":"0"*64}):
+            self.assertIsNone(approved_operational_identity(replace(V2_OPERATIONAL_SPEC,**changes)))
+        self.assertTrue(operational_layout_supported(self.config))
+        for bad in ({**self.config,"calibration_status":"needs_confirmation"},{**self.config,"digits":DIGITS[:-1]},
+                    {**self.config,"digits":list(reversed(DIGITS))},{**self.config,"dials":[{}]},
+                    {**self.config,"digits":[{**DIGITS[0],"rect":DIGITS[-1]["rect"]},*DIGITS[1:]]}):
+            self.assertFalse(operational_layout_supported(bad))
+
+    def test_v6_migration_existing_accepted_rows_remain_unprovenanced(self):
+        legacy=ReadingStore(self.store)
+        event=self.accepted(readings=legacy,operational=False)
+        self.assertIsNone(event.provenance)
+        with self.store.connect() as db:
+            db.execute("ALTER TABLE accepted_history DROP COLUMN provenance")
+            db.execute("ALTER TABLE last_accepted DROP COLUMN provenance")
+            db.execute("ALTER TABLE accepted_history DROP COLUMN accepted_digests")
+            db.execute("ALTER TABLE last_accepted DROP COLUMN accepted_digests")
+            db.execute("PRAGMA user_version=6")
+        self.store.initialize()
+        self.assertEqual(self.readings.last_accepted(METER),event)
+        self.assertEqual(self.readings.history(METER),[event])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],7)
+            self.assertEqual(tuple(db.execute("SELECT provenance,accepted_digests FROM last_accepted").fetchone()),(None,None))
+
+    def test_provenance_required_raw_gates_static_burst_and_accepted_pair(self):
+        fence,decision,done=self.decision();self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        self.assertFalse(self.commit(fence,decision,done,provenance=None))
+        self.assertFalse(self.commit(fence,decision,done,provenance=replace(IDENTITY,model_sha256="0"*64)))
+        self.assertFalse(self.commit(fence,decision,done,readings=ReadingStore(self.store)))
+        self.assertFalse(self.commit(fence,decision,done,lease=lambda:False))
+        first=decision.candidates[0]
+        for forged in (replace(first,minimum_raw_score_ppm=899_999),replace(first,registration_gate=False),
+                       replace(first,minimum_confidence_ppm=990_000),replace(first,raw_ml=first.raw_ml+1000)):
+            with self.assertRaises(ValueError):
+                self.commit(fence,replace(decision,candidates=(forged,*decision.candidates[1:])),done)
+        self.assertIsNone(self.readings.last_accepted(METER))
+        self.assertTrue(self.commit(fence,decision,done))
+        event=self.readings.last_accepted(METER)
+        self.assertEqual(event.provenance,IDENTITY.serialized)
+        self.assertEqual(self.readings.history(METER),[event])
+        overview=self.readings.overview(METER)
+        self.assertEqual(overview["last_accepted"]["operational_policy_id"],IDENTITY.policy_id)
+        self.assertEqual(overview["latest_diagnostic"],overview["latest_attempt"])
+        self.assertIsNone(overview["latest_attempt"]["quality_ppm"])
+        self.assertIsNone(overview["latest_attempt"]["optical_hint_m3"])
+        self.assertEqual(self.readings.diagnostic_image(METER,event.observation_id,"overlay"),JPEG)
+        self.assertFalse(self.commit(fence,decision,done),"reservation consumed exactly once")
+
+    def test_two_independent_frames_support_normal_new_default_policy(self):
+        cfg=self.store.get_configuration(METER)
+        fields={k:v for k,v in cfg["operation"].items() if k not in {"baseline_confirmed","baseline_confirmation_error"}}
+        updated=self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**fields,"frames_per_attempt":2,"retry_count":1},"confirm_baseline":False})
+        self.assertEqual((updated["operation"]["frames_per_attempt"],updated["operation"]["retry_count"]),(2,1))
+        fence,decision,done=self.decision()
+        self.assertEqual(len(decision.candidates),2)
+        self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertTrue(self.commit(fence,decision,done))
+        self.assertEqual(self.readings.last_accepted(METER).provenance,IDENTITY.serialized)
+
+    def test_clock_or_missing_evidence_cannot_create_provenance(self):
+        for kwargs in ({"verified":False},{"miss":True}):
+            fence,decision,done=self.decision(**kwargs)
+            self.assertNotEqual(decision.status,Status.ACCEPTED)
+            self.assertTrue(self.commit(fence,decision,done))
+            self.assertIsNone(self.readings.last_accepted(METER))
+        self.assertEqual(self.readings.history(METER),[])
+
+    def test_stale_config_or_unsupported_layout_never_marks_event(self):
+        fence,decision,done=self.decision();cfg=self.store.get_configuration(METER)
+        self.store.patch_configuration(METER,cfg["revision"],"source",{"name":"Renamed synthetic"})
+        self.assertFalse(self.commit(fence,decision,done))
+        cfg=self.store.get_configuration(METER)
+        self.store.patch_configuration(METER,cfg["revision"],"digits",{"digits":DIGITS[:-1]})
+        self.assertFalse(operational_layout_supported(self.store.get_configuration(METER)))
+        self.assertIsNone(self.readings.last_accepted(METER))
+
+    def test_restart_replay_durable_burst_and_store_transaction_recheck(self):
+        fence,decision,done=self.decision();images=self.burst(fence)
+        self.assertTrue(self.commit(fence,decision,done,images=images))
+        previous=self.readings.last_accepted(METER)
+        self.assertEqual(previous.accepted_digests,tuple(i.digest for i in images))
+        restarted=ReadingStore(Store(self.store.path),operational_identity=IDENTITY)
+        next_fence,next_decision,next_done=self.decision(restarted,raw=previous.raw_ml)
+        self.assertEqual(next_fence.accepted_digests,previous.accepted_digests)
+        fresh=self.burst(next_fence)
+        self.assertEqual(next_decision.status,Status.ACCEPTED)
+        for digests in ((),("x"*64,)*len(fresh),tuple(i.digest for i in fresh)[:-1],
+                        (fresh[0].digest,)*len(fresh),tuple(i.digest.upper() for i in fresh)):
+            self.assertFalse(self.commit(next_fence,next_decision,next_done,readings=restarted,images=fresh,accepted_digests=digests))
+        # Deliberately skip runtime precheck and replay one prior frame under
+        # a new sequence; storage transaction itself must refuse.
+        mixed=(images[0],*fresh[1:])
+        self.assertFalse(self.commit(next_fence,next_decision,next_done,readings=restarted,images=mixed))
+        self.assertEqual(restarted.last_accepted(METER),previous)
+        self.assertEqual(restarted.history(METER),[previous])
+        self.assertTrue(self.commit(next_fence,next_decision,next_done,readings=restarted,images=fresh))
+        self.assertEqual(restarted.last_accepted(METER).accepted_digests,tuple(i.digest for i in fresh))
+
+    def test_live_clock_sample_detects_unsampled_jump_before_send(self):
+        self.enable_global();self.include();self.accepted()
+        clock=SyntheticClock();sampler=clock.sampler()
+        sampler()
+        for _ in range(2):clock.advance(SECOND);sampler()
+        self.assertTrue(sampler.ready)
+        transport=MockTransport()
+        runtime=MqttRuntime(self.settings,qualified=lambda config:sampler.ready,
+                            operational_identity=IDENTITY,qualification_lease=sampler.qualification_lease,
+                            qualification_sample=sampler)
+        def reconcile(settings,reconciler,load,**kwargs):
+            snapshot=load();transport.broker_key=snapshot.authorized_broker
+            transport.gate=lambda:kwargs["send_gate"](snapshot)
+            return reconciler.reconcile(transport,load)
+        def jump():
+            self.assertTrue(sampler.ready,"cached readiness has not yet noticed jump")
+            clock.advance(SECOND,10*SECOND)
+            transport.before_send=None
+        transport.before_send=jump
+        with patch("reader.mqtt_runtime.reconcile_local",side_effect=reconcile):
+            self.assertEqual(runtime.tick().status,"superseded")
+            self.assertFalse(sampler.ready)
+            self.assertEqual(sampler.reason,"wall_clock_discontinuity")
+            self.assertEqual(transport.messages,[])
+
+    def test_clock_jump_during_writer_snapshot_is_detected_before_send(self):
+        self.enable_global();self.include();self.accepted()
+        clock=SyntheticClock();sampler=clock.sampler()
+        sampler()
+        for _ in range(2):clock.advance(SECOND);sampler()
+        self.assertTrue(sampler.ready)
+        transport=MockTransport()
+        runtime=MqttRuntime(self.settings,qualified=lambda config:sampler.ready,
+                            operational_identity=IDENTITY,qualification_lease=sampler.qualification_lease,
+                            qualification_sample=sampler)
+        def reconcile(settings,reconciler,load,**kwargs):
+            snapshot=load();transport.broker_key=snapshot.authorized_broker
+            transport.gate=lambda:kwargs["send_gate"](snapshot)
+            return reconciler.reconcile(transport,load)
+        def snapshot_and_jump(*args,**kwargs):
+            result=publication_snapshot(*args,**kwargs)
+            if kwargs.get("connection") is not None:
+                self.assertTrue(sampler.ready)
+                clock.advance(SECOND,10*SECOND)
+            return result
+        with patch("reader.mqtt_runtime.reconcile_local",side_effect=reconcile),patch("reader.mqtt_runtime.publication_snapshot",side_effect=snapshot_and_jump):
+            self.assertEqual(runtime.tick().status,"superseded")
+            self.assertFalse(sampler.ready)
+            self.assertEqual(sampler.reason,"wall_clock_discontinuity")
+            self.assertEqual(transport.messages,[])
+
+    def test_mock_mqtt_publishes_only_fresh_current_exact_operational_events(self):
+        transport=MockTransport();model_ready=True;clock_ready=True;clock_epoch=0;lock=RLock()
+        def lease_factory():
+            epoch=clock_epoch;permitted=clock_ready
+            return GuardedLease(lambda:permitted and clock_ready and clock_epoch==epoch,lock)
+        runtime=MqttRuntime(self.settings,qualified=lambda config:model_ready and clock_ready,
+                            operational_identity=IDENTITY,qualification_lease=lease_factory,
+                            qualification_sample=lambda:ClockSample(0,0,clock_ready))
+        def reconcile(settings,reconciler,load,**kwargs):
+            snapshot=load();transport.broker_key=snapshot.authorized_broker
+            transport.gate=lambda:kwargs["send_gate"](snapshot)
+            return reconciler.reconcile(transport,load)
+        with patch("reader.mqtt_runtime.reconcile_local",side_effect=reconcile):
+            first=self.accepted()
+            self.assertEqual(runtime.tick().status,"disabled");self.assertEqual(transport.messages,[])
+            self.enable_global();self.assertEqual(transport.messages,[])
+            runtime.tick();self.assertEqual(transport.messages,[],"per-meter opt-in still off")
+            self.include();runtime.tick();self.assertEqual(transport.messages,[],"must be fresh after inclusion revision")
+            # A synthetically injected old acceptance with current exact layout
+            # and acquisition identity cannot leak through the normal policy.
+            legacy=ReadingStore(self.store)
+            old=self.accepted(readings=legacy,operational=False)
+            self.assertIsNone(old.provenance);runtime.tick();self.assertEqual(transport.messages,[])
+            self.assertEqual(transport.connections,0)
+            event=self.accepted()
+            def revoke_between_load_and_send():
+                nonlocal clock_ready,clock_epoch
+                # Detect ABA readiness loss immediately before the send gate;
+                # the durable valid event itself remains unchanged.
+                with lock:clock_ready=False;clock_epoch+=1;clock_ready=True
+                transport.before_send=None
+            transport.before_send=revoke_between_load_and_send
+            self.assertEqual(runtime.tick().status,"superseded")
+            self.assertEqual(transport.messages,[],"revoked clock epoch cannot start a send")
+            self.assertEqual(self.readings.last_accepted(METER),event)
+            self.assertEqual(runtime.tick().status,"ready")
+            installation=self.settings.private_snapshot().installation_id
+            water=f"water_meter_reader/{installation}/{METER}/water"
+            self.assertIn((water,f"{event.total_ml//1_000_000}.{event.total_ml%1_000_000:06d}"),transport.messages)
+            prior=len(transport.messages)
+            model_ready=False;runtime.tick();self.assertEqual(len(transport.messages),prior)
+            model_ready=True
+            # Durable history mirror and current identity are both required.
+            with self.store.connect() as db:db.execute("UPDATE accepted_history SET provenance=NULL WHERE observation_id=?",(event.observation_id,))
+            self.assertEqual(runtime.tick().status,"blocked");self.assertEqual(len(transport.messages),prior)
+            with self.store.connect() as db:db.execute("UPDATE accepted_history SET provenance=? WHERE observation_id=?",(IDENTITY.serialized,event.observation_id))
+            cfg=self.store.get_configuration(METER);self.store.patch_configuration(METER,cfg["revision"],"source",{"name":"New synthetic name"})
+            self.assertEqual(runtime.tick().status,"blocked");self.assertEqual(len(transport.messages),prior)
+            self.assertEqual(self.readings.last_accepted(METER),event)
+
+
+class OperationalApplicationSelectionTests(unittest.TestCase):
+    def test_verified_owned_model_selects_normal_policy_but_injection_and_wrong_identity_do_not(self):
+        class SyntheticLoadedModel:
+            available=True
+            model_id=IDENTITY.model_id
+            verified_spec=V2_OPERATIONAL_SPEC
+            def close(self):pass
+        with TemporaryDirectory() as tmp:
+            base=Path(tmp)
+            with patch("reader.app.configured_window_model",return_value=SyntheticLoadedModel()),patch("reader.window_operational.operational_model_supported",return_value=True),patch("reader.scheduler_runtime.WindowOperationalVision",return_value=object()):
+                with TestClient(create_app(base/"normal.sqlite3"),base_url="http://localhost") as c:
+                    status=c.get("/api/v1/recognition-engine").json()
+                    self.assertTrue(status["phase"]["diagnostic_only"])
+                    self.assertEqual(status["operational"],{"available":True,"model_id":IDENTITY.model_id,"policy_id":IDENTITY.policy_id,
+                                     "clock_policy":IDENTITY.clock_policy,"clock_ready":False,"scope":"eight_confirmed_rollers"})
+                    self.assertFalse(c.get("/api/v1/home-assistant").json()["enabled"])
+            injected=SyntheticLoadedModel()
+            with TestClient(create_app(base/"injected.sqlite3",window_model=injected),base_url="http://localhost") as c:
+                self.assertNotIn("operational",c.get("/api/v1/recognition-engine").json())
+            unknown=SyntheticLoadedModel();unknown.verified_spec=replace(V2_OPERATIONAL_SPEC,manifest_sha256="0"*64)
+            with patch("reader.app.configured_window_model",return_value=unknown):
+                with TestClient(create_app(base/"unknown.sqlite3"),base_url="http://localhost") as c:
+                    self.assertNotIn("operational",c.get("/api/v1/recognition-engine").json())

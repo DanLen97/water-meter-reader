@@ -14,7 +14,7 @@ import math
 import time
 import threading
 import logging
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from contextlib import nullcontext, contextmanager, ExitStack
 from typing import Callable
 
@@ -31,6 +31,9 @@ from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedF
 from .vision import align_observation
 from .phase_runtime import PhaseVision, align_window_observation
 from .window_model import WindowDiagnosticObservation
+from .window_operational import operational_model_supported, operational_regions
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY, operational_layout_supported
+from .host_clock import HostClockSampler, HOST_CLOCK_POLICY_ID
 from .wheel_phase import WheelPhaseEvidence
 from .store import MAX_ENABLED_METERS
 from .volume import parse_m3, MAX_VOLUME_ML
@@ -61,11 +64,12 @@ class FrameEvidence:
     carry_coherent: bool
     wrap_side: str | None = None
     overlay: VerifiedJpeg | None = None
+    registration_gate: bool = False
 
 
 @dataclass(frozen=True)
 class WindowDiagnosticEvidence(FrameEvidence):
-    """Display metadata separate from the inherited, always-unqualified frame."""
+    """Display metadata separate from native raw/registration evidence."""
     optical_hint: OpticalDiagnosticHint | None = None
 
 
@@ -75,6 +79,9 @@ class _Prepared:
     config_json: str
     policy: Policy
     started: ClockSample
+    clock_provider: object = None
+    clock_epoch: int = 0
+    clock_lease: Callable[[],bool] | None = None
 
     @property
     def config(self):
@@ -118,6 +125,8 @@ class _Evaluated:
     completed: ClockSample
     diagnostic: DiagnosticPair | None
     adapter_lease: Callable[[],bool] | None = None
+    provenance: OperationalIdentity | None = None
+    accepted_digests: tuple[str,...] = ()
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -138,7 +147,7 @@ async def _blocking(fn, *args, **kwargs):
 
 
 def _diagnostic_overlay(observation: VerifiedJpeg, aligned: Image.Image | None, config: dict, reason: str,
-                        *, raw_digits: dict[str, int | None] | None = None) -> VerifiedJpeg:
+                        *, raw_digits: dict[str, int | None] | None = None, v2_observation: bool = False) -> VerifiedJpeg:
     # If alignment is unavailable, the raw orientation is shown without ROI
     # boxes. Do not depict an invented registration or inferred reading.
     if aligned is None:
@@ -158,7 +167,7 @@ def _diagnostic_overlay(observation: VerifiedJpeg, aligned: Image.Image | None, 
                 draw.text((coords[0]+3,max(20,coords[1]+3)),"?" if digit is None else str(digit),
                           fill="white",stroke_width=2,stroke_fill="black")
     draw.rectangle((0,0,preview.width,18),fill=(28,33,36))
-    heading="Diagnostic only: " if raw_digits is None else "Raw digit diagnostic only: "
+    heading="V2 observation: " if v2_observation else ("Diagnostic only: " if raw_digits is None else "Raw digit diagnostic only: ")
     draw.text((4,3),heading+reason[:48],fill="white")
     output=io.BytesIO();preview.save(output,"JPEG",quality=80,exif=b"")
     return verify_jpeg(output.getvalue())
@@ -216,6 +225,10 @@ class WindowDiagnosticVision:
         self.model=model
 
     def __call__(self,reference,observation,config,*,fence,deadline,make_overlay=True,sequence=None):
+        return self._observe(reference,observation,config,fence=fence,deadline=deadline,
+                             make_overlay=make_overlay,sequence=sequence,operational=False)
+
+    def _observe(self,reference,observation,config,*,fence,deadline,make_overlay,sequence,operational):
         if time.monotonic()>=deadline:
             raise AttemptFailure("evaluation_timeout")
         PhaseVision._check_fence(reference,config,fence)
@@ -226,7 +239,7 @@ class WindowDiagnosticVision:
             raise AttemptFailure("evaluation_timeout")
         expected={region["id"]:region["exponent"] for region in config["digits"]}
         raw_digits={region_id:None for region_id in expected}
-        reason=alignment.reason;complete=False
+        reason=alignment.reason;complete=False;observed=()
         if alignment.accepted is not True:aligned=None
         if aligned is not None:
             observed=self.model.recognize_reference(aligned,config,deadline)
@@ -256,7 +269,23 @@ class WindowDiagnosticVision:
             reason="unqualified window model"
             if all(value is None for value in raw_digits.values()):
                 reason="window evidence unavailable"
-        overlay=_diagnostic_overlay(observation,aligned,config,reason,raw_digits=raw_digits) if make_overlay else None
+        resolved=(operational_regions(observed,config,fence.layout) if operational and aligned is not None
+                  and type(sequence) is int and fence.first_sequence<=sequence<=fence.last_sequence else None)
+        if resolved is not None:
+            # Use only the verified complete raw observations for the overlay.
+            # The unqualified diagnostic phase head cannot hide or invent a
+            # digit in this policy's observed candidate image.
+            raw_digits={item.region_id:item.raw_candidate for item in observed}
+            complete=True
+            reason="raw visible digits"
+        elif operational and aligned is not None:
+            reason="V2 evidence incomplete or uncertain"
+        if make_overlay:
+            if resolved is not None:
+                overlay=_diagnostic_overlay(observation,aligned,config,reason,raw_digits=raw_digits,v2_observation=True)
+            else:
+                overlay=_diagnostic_overlay(observation,aligned,config,reason,raw_digits=raw_digits)
+        else:overlay=None
         if time.monotonic()>=deadline:
             raise AttemptFailure("evaluation_timeout")
         hint=None
@@ -265,8 +294,41 @@ class WindowDiagnosticVision:
         if complete and overlay is not None and type(sequence) is int and sequence==fence.last_sequence:
             hint=OpticalDiagnosticHint(fence.capture_id(sequence),sequence,fence.snapshot.calibration_revision,
                 fence.snapshot.acquisition_revision,observation.digest,overlay.digest,tuple(raw_digits.items()))
-        return WindowDiagnosticEvidence(tuple(RegionEvidence(region["id"],None,None,"unknown")
-                                   for region in config["digits"]+config["dials"]),None,False,overlay=overlay,optical_hint=hint)
+        regions=resolved if resolved is not None else tuple(RegionEvidence(region["id"],None,None,"unknown")
+                                                           for region in config["digits"]+config["dials"])
+        return WindowDiagnosticEvidence(regions,None,False,overlay=overlay,optical_hint=hint,
+                                        registration_gate=operational and aligned is not None)
+
+
+class WindowOperationalVision(WindowDiagnosticVision):
+    """Explicit pinned V2 only; unsupported layouts remain diagnostic-only.
+
+    Optical contribution is gated on one actual raw class per registered
+    region. The native consensus policy separately proves static burst
+    agreement, trusted clock, physical flow, fresh capture identity and CAS.
+    """
+    def __init__(self,model,identity=V2_OPERATIONAL_POLICY):
+        if identity!=V2_OPERATIONAL_POLICY or not operational_model_supported(model):
+            raise ValueError("Unapproved operational window model")
+        self._operational_model,self._identity=model,identity
+
+    @property
+    def model(self):return self._operational_model
+
+    @property
+    def identity(self):return self._identity
+
+    def is_supported(self,config):
+        return self.identity==V2_OPERATIONAL_POLICY and operational_model_supported(self.model) and operational_layout_supported(config)
+
+    def qualification_lease(self):
+        model,identity=self.model,self.identity
+        return GuardedLease(lambda:self.model is model and self.identity==identity and operational_model_supported(model),
+                            model.qualification_guard)
+
+    def __call__(self,reference,observation,config,*,fence,deadline,make_overlay=True,sequence=None):
+        return self._observe(reference,observation,config,fence=fence,deadline=deadline,
+                             make_overlay=make_overlay,sequence=sequence,operational=self.is_supported(config))
 
 
 def safe_camera(policy: CameraPolicy):
@@ -298,7 +360,7 @@ class AcquisitionRuntime:
         self.store,self.readings,self.capture_adapter=store,readings,capture
         self._recognize_lock=threading.RLock()
         self._recognize,self._recognize_epoch=recognize,0
-        self.clock=clock or MonotonicClock();self.sample=sample
+        self.clock=clock or MonotonicClock();self._sample,self._sample_epoch=sample,0
         self.image_slots=image_slots;self.vision_slots=vision_slots
         self.refresh_lock=asyncio.Lock()
         self.limits=limits or SchedulerLimits()
@@ -314,6 +376,16 @@ class AcquisitionRuntime:
         with self._recognize_lock:
             self._recognize=value
             self._recognize_epoch+=1
+
+    @property
+    def sample(self):
+        with self._recognize_lock:return self._sample
+
+    @sample.setter
+    def sample(self,value):
+        with self._recognize_lock:
+            self._sample=value
+            self._sample_epoch+=1
 
     def _plan(self,config):
         overview=self.readings.overview(config["id"])
@@ -364,7 +436,10 @@ class AcquisitionRuntime:
         return source
 
     async def prepare(self,context:AttemptContext):
-        started=self.sample()
+        with self._recognize_lock:
+            sample_provider,sample_epoch=self._sample,self._sample_epoch
+        started=sample_provider()
+        clock_lease=(sample_provider.qualification_lease() if type(sample_provider) is HostClockSampler else None)
         def reserve():
             config=self.store.get_configuration(context.plan.meter_id)
             if config is None or not self._plan(config).eligible or self._plan(config)!=context.plan:
@@ -378,7 +453,8 @@ class AcquisitionRuntime:
             if (fence.reference_digest!=config["reference"]["digest"] or fence.geometry_revision!=config["geometry_revision"]
                     or fence.source_revision!=config["source_revision"]):
                 raise AttemptFailure("snapshot_stale",retryable=False)
-            return _Prepared(fence,json.dumps(config,sort_keys=True,separators=(",",":")),_policy(config,fence),started)
+            return _Prepared(fence,json.dumps(config,sort_keys=True,separators=(",",":")),_policy(config,fence),started,
+                             sample_provider,sample_epoch,clock_lease)
         value=await _blocking(reserve)
         return PreparedAttempt(context.plan.generation,value)
 
@@ -421,6 +497,10 @@ class AcquisitionRuntime:
                                    self._recognize_lock)
         phase_mode=isinstance(adapter,PhaseVision)
         window_mode=isinstance(adapter,WindowDiagnosticVision)
+        operational_mode=type(adapter) is WindowOperationalVision and adapter.is_supported(config)
+        operational_lease=adapter.qualification_lease() if operational_mode else None
+        policy=(replace(prepared.policy,adapter_policy_id=V2_OPERATIONAL_POLICY.policy_id)
+                if operational_mode else prepared.policy)
         window_identity_valid=(window_mode and len(observations)==fence.last_sequence-fence.first_sequence+1
                                and all(isinstance(item,_Observation) and type(item.sequence) is int
                                        and item.sequence==fence.first_sequence+i
@@ -451,7 +531,7 @@ class AcquisitionRuntime:
                     if not isinstance(evidence,FrameEvidence):raise AttemptFailure("invalid_evidence",retryable=False)
                     converted.append(Frame(fence.snapshot.meter_id,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
                         fence.capture_id(observation.sequence),observation.sequence,observation.sample.utc_ms,evidence.regions,
-                        evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side))
+                        evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side,evidence.registration_gate))
                 if evidence.overlay is not None:
                     hint=evidence.optical_hint if window_identity_valid and isinstance(evidence,WindowDiagnosticEvidence) else None
                     diagnostic=DiagnosticPair(observation.image,evidence.overlay,hint)
@@ -461,13 +541,17 @@ class AcquisitionRuntime:
             async with self.image_slots if self.image_slots is not None else nullcontext():
                 converted,diagnostic=await _blocking(process)
         completed=self.sample()
-        commit_lease=None
+        commit_lease=None;provenance=None
         digests=tuple(o.image.digest for o in observations)
         previous=provisional if isinstance(provisional,_BoundProvisional) else None
         prior=previous.evidence if previous is not None and previous.lease() else None
-        if len(set(digests))!=len(digests) or (previous is not None and set(previous.digests).intersection(digests)):
+        if (len(set(digests))!=len(digests)
+                or (previous is not None and set(previous.digests).intersection(digests))
+                or (operational_mode and set(fence.accepted_digests).intersection(digests))):
             # New persistent capture IDs cannot make previously observed bytes
             # independent corroboration, even after qualification changes.
+            # The prior accepted V2 tuple is durable, not tied to runtime
+            # lifetime or the bounded retained diagnostic image files.
             decision=Decision(Status.REJECTED,Reason.REPLAY,fence.snapshot.watermark)
         else:
             clock_ok=_clock_continuous((prepared.started,*(o.sample for o in observations),completed))
@@ -479,6 +563,27 @@ class AcquisitionRuntime:
                 if decision.status in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):
                     phase_lease=adapter.qualification_lease(fence,converted)
                     commit_lease=_CompositeLease(runtime_lease,phase_lease)
+            elif operational_mode:
+                # Host qualification is bound to the provider and readiness
+                # epoch captured at prepare; an injected verified ClockSample
+                # cannot qualify the pinned policy. No clock sampling under
+                # the durable commit lock.
+                clock_current=lambda:self._sample is prepared.clock_provider and self._sample_epoch==prepared.clock_epoch
+                clock_ok=(clock_ok and HOST_CLOCK_POLICY_ID==V2_OPERATIONAL_POLICY.clock_policy
+                          and type(prepared.clock_provider) is HostClockSampler and prepared.clock_lease is not None
+                          and clock_current() and prepared.clock_lease())
+                if not operational_lease():
+                    decision=Decision(Status.REJECTED,Reason.CONFIGURATION_CHANGED,fence.snapshot.watermark)
+                else:
+                    attempt=Attempt(converted,prepared.started.utc_ms,completed.utc_ms,clock_ok)
+                    decision=evaluate_burst(fence.snapshot,fence.layout,attempt,policy,prior)
+                    if decision.candidates:
+                        # Complete raw candidates are understood only under
+                        # this provenance, including rejected/provisional
+                        # prefixes; durable accepted provenance is store-owned.
+                        provenance=V2_OPERATIONAL_POLICY
+                        commit_lease=_CompositeLease(runtime_lease,operational_lease,prepared.clock_lease,
+                                                     checks=(clock_current,))
             else:
                 attempt=Attempt(converted,prepared.started.utc_ms,completed.utc_ms,clock_ok)
                 decision=evaluate_burst(fence.snapshot,fence.layout,attempt,prepared.policy,prior)
@@ -496,7 +601,12 @@ class AcquisitionRuntime:
                 commit_lease=runtime_lease
             else:
                 diagnostic=DiagnosticPair(diagnostic.original,diagnostic.overlay)
-        result=_Evaluated(decision,completed,diagnostic if decision.status!=Status.ACCEPTED else None,commit_lease)
+        # Approved V2 keeps the exact last observation/overlay even on
+        # acceptance, never the independent diagnostic hint. Old generic
+        # acceptance behavior deliberately remains unchanged.
+        retained=diagnostic if decision.status!=Status.ACCEPTED or provenance is not None else None
+        accepted_digests=digests if decision.status==Status.ACCEPTED and provenance is not None else ()
+        result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
@@ -507,9 +617,10 @@ class AcquisitionRuntime:
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
         evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
-        effective_lease=lease_check
+        effective_lease=lease_check;provenance=None;accepted_digests=()
         if isinstance(evaluation,_Evaluated):
-            completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None
+            completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None;provenance=evaluation.provenance
+            accepted_digests=evaluation.accepted_digests
             if evaluation.adapter_lease is not None:
                 # Lock order is scheduler lifetime -> runtime adapter -> phase
                 # qualification. ReadingStore holds these only for final SQLite
@@ -528,4 +639,6 @@ class AcquisitionRuntime:
         if completed.utc_ms<max(prior.confirmed.observed_at_ms,prior.watermark.observed_at_ms):return False
         async with self.image_slots if diagnostic is not None and self.image_slots is not None else nullcontext():
             return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
-                                   failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic)
+                                   failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic,
+                                   **({"provenance":provenance} if provenance is not None else {}),
+                                   **({"accepted_digests":accepted_digests} if accepted_digests else {}))

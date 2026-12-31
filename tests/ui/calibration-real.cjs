@@ -220,6 +220,8 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     await field(page,"Manual baseline (m³)",baseline);
     await field(page,"Interval (s)",300);
     await field(page,"Maximum rate (m³/h)","2.5");
+    assert.equal(await page.getByLabel("Frames per attempt",{exact:true}).inputValue(),"2");
+    assert.equal(await page.getByLabel("Retries",{exact:true}).inputValue(),"1");
     await field(page,"Frames per attempt",3);
     await field(page,"Retries",2);
     await page.getByRole("checkbox",{name:"Include in Home Assistant",exact:true}).uncheck();

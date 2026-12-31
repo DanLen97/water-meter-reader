@@ -24,6 +24,7 @@ from .consensus import (
     AcceptedReading, CompleteCandidate, Confirmed, Decision, Layout, Reason, Region, Snapshot, Status, Watermark,
 )
 from .images import VerifiedJpeg, verify_jpeg
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY, operational_layout_supported
 from .store import Store
 from .volume import MAX_VOLUME_ML
 
@@ -125,6 +126,8 @@ class AcceptedEvent:
     calibration_revision: str
     acquisition_revision: str
     capture_sequence: int
+    provenance: str | None = None
+    accepted_digests: tuple[str,...] = ()
 
 
 @dataclass(frozen=True)
@@ -153,6 +156,7 @@ class AttemptFence:
     last_sequence: int
     snapshot: Snapshot
     layout: Layout
+    accepted_digests: tuple[str,...] = ()
 
     def capture_id(self, sequence: int) -> str:
         if not _integer(sequence,self.first_sequence,self.last_sequence):
@@ -174,6 +178,7 @@ class _Context:
     layout: Layout
     frame_count: int
     max_ml_per_hour: int
+    operational_layout: bool
 
 
 def create_reading_tables(db):
@@ -196,6 +201,8 @@ def create_reading_tables(db):
             observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms>=0),
             calibration_revision TEXT NOT NULL, acquisition_revision TEXT NOT NULL,
             capture_sequence INTEGER NOT NULL CHECK(capture_sequence>0),
+            provenance TEXT CHECK(provenance IS NULL OR length(provenance)<=1024),
+            accepted_digests TEXT CHECK(accepted_digests IS NULL OR length(accepted_digests)<=671),
             UNIQUE(meter_id,capture_sequence))""",
         """CREATE TABLE IF NOT EXISTS last_accepted (
             meter_id TEXT PRIMARY KEY REFERENCES meters(id) ON DELETE CASCADE,
@@ -203,7 +210,9 @@ def create_reading_tables(db):
             raw_ml INTEGER NOT NULL CHECK(raw_ml>=0), total_ml INTEGER NOT NULL CHECK(total_ml>=0),
             observed_at_ms INTEGER NOT NULL CHECK(observed_at_ms>=0),
             calibration_revision TEXT NOT NULL, acquisition_revision TEXT NOT NULL,
-            capture_sequence INTEGER NOT NULL CHECK(capture_sequence>0))""",
+            capture_sequence INTEGER NOT NULL CHECK(capture_sequence>0),
+            provenance TEXT CHECK(provenance IS NULL OR length(provenance)<=1024),
+            accepted_digests TEXT CHECK(accepted_digests IS NULL OR length(accepted_digests)<=671))""",
         """CREATE TABLE IF NOT EXISTS reading_attempts (
             observation_id TEXT PRIMARY KEY,
             meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
@@ -241,6 +250,16 @@ def migrate_optical_hints(db):
         db.execute("""ALTER TABLE reading_diagnostics ADD COLUMN optical_hint_ml INTEGER
                       CHECK(optical_hint_ml IS NULL OR
                             (typeof(optical_hint_ml) = 'integer' AND optical_hint_ml >= 0))""")
+
+
+def migrate_operational_provenance(db):
+    """v6 -> v7: nullable accepted-event identity and last burst, no backfill."""
+    for table in ("accepted_history","last_accepted"):
+        columns={row[1] for row in db.execute(f"PRAGMA table_info({table})")}
+        if "provenance" not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN provenance TEXT CHECK(provenance IS NULL OR length(provenance)<=1024)")
+        if "accepted_digests" not in columns:
+            db.execute(f"ALTER TABLE {table} ADD COLUMN accepted_digests TEXT CHECK(accepted_digests IS NULL OR length(accepted_digests)<=671)")
 
 
 def _optical_hint_value(hint, fence, original, overlay):
@@ -325,7 +344,7 @@ def _context(db,meter_id,generation,capacity_ml=None,*,require_enabled=True):
     return _Context(meter_id,generation,config["source_revision"],reference["digest"],
                     config["geometry_revision"],manual["id"],manual["baseline_ml"],
                     _utc_ms(manual["recorded_at"]),acquisition,layout,
-                    config["operation"]["frames_per_attempt"],max_flow)
+                    config["operation"]["frames_per_attempt"],max_flow,operational_layout_supported(config))
 
 
 def _state(db,meter_id):
@@ -338,8 +357,31 @@ def _snapshot(context,row):
                     Watermark(row["watermark_sequence"],row["watermark_at_ms"]))
 
 
+def _valid_digests(digests, count=None):
+    return (type(digests) is tuple and 2<=len(digests)<=10
+            and (count is None or len(digests)==count)
+            and all(type(d) is str and re.fullmatch(r"[a-f0-9]{64}",d) for d in digests)
+            and len(set(digests))==len(digests))
+
+
+def _digest_tuple(encoded):
+    if type(encoded) is not str or len(encoded)>671:
+        return ()
+    try:
+        values=json.loads(encoded)
+    except (ValueError,TypeError):
+        return ()
+    if type(values) is not list:
+        return ()
+    result=tuple(values)
+    return result if _valid_digests(result) and json.dumps(result,separators=(",",":"))==encoded else ()
+
+
 def _event(row):
-    return None if row is None else AcceptedEvent(**{field:row[field] for field in AcceptedEvent.__dataclass_fields__})
+    if row is None:return None
+    values={field:row[field] for field in AcceptedEvent.__dataclass_fields__}
+    values["accepted_digests"]=_digest_tuple(values["accepted_digests"])
+    return AcceptedEvent(**values)
 
 
 def _last(db,meter_id):
@@ -357,7 +399,7 @@ def _check_bound(fence,context,row):
             and _snapshot(context,row)==fence.snapshot)
 
 
-def _decision_fields(fence,context,decision,completed_at_ms,failed_reason):
+def _decision_fields(fence,context,decision,completed_at_ms,failed_reason,provenance=None):
     old=fence.snapshot.watermark
     if decision is None:
         if not isinstance(failed_reason,str) or not _REASON.fullmatch(failed_reason):
@@ -373,6 +415,7 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason):
             or (watermark.sequence==old.sequence and watermark!=old)
             or (watermark.sequence!=old.sequence and watermark.sequence<fence.first_sequence)):
         raise ValueError("Decision watermark is outside the reserved attempt")
+    operational=provenance is not None
     last=None
     for candidate in decision.candidates:
         if (not isinstance(candidate,CompleteCandidate)
@@ -381,14 +424,21 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason):
                 or not _integer(candidate.raw_ml,0,context.layout.maximum_raw_ml)
                 or candidate.raw_ml%context.layout.resolution_ml
                 or not _integer(candidate.observed_at_ms,0,completed_at_ms)
-                or not _integer(candidate.minimum_confidence_ppm,0,1_000_000)
-                or not _integer(candidate.alignment_ppm,0,1_000_000)
                 or candidate.capture_sequence>watermark.sequence or candidate.observed_at_ms>watermark.observed_at_ms
                 or (last and (last.capture_sequence>=candidate.capture_sequence or last.observed_at_ms>=candidate.observed_at_ms))):
             raise ValueError("Consensus candidate is outside the reserved attempt")
+        raw_score=getattr(candidate,"minimum_raw_score_ppm",None)
+        registered=getattr(candidate,"registration_gate",False)
+        if operational:
+            if (candidate.minimum_confidence_ppm is not None or candidate.alignment_ppm is not None
+                    or not _integer(raw_score,900_000,1_000_000) or registered is not True):
+                raise ValueError("Operational candidate lacks exact raw optical and registration gates")
+        elif (not _integer(candidate.minimum_confidence_ppm,0,1_000_000)
+                or not _integer(candidate.alignment_ppm,0,1_000_000) or raw_score is not None or registered is not False):
+            raise ValueError("Consensus candidate confidence/evidence type mismatch")
         last=candidate
     candidate_raw=None if last is None else last.raw_ml
-    quality=None if last is None else min(min(c.minimum_confidence_ppm,c.alignment_ppm) for c in decision.candidates)
+    quality=None if last is None or operational else min(min(c.minimum_confidence_ppm,c.alignment_ppm) for c in decision.candidates)
     if decision.status!=Status.ACCEPTED:
         if decision.accepted is not None:
             raise ValueError("Nonaccepted decision cannot contain a measurement")
@@ -405,6 +455,8 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason):
             or not _integer(reading.total_ml)):
         raise ValueError("Accepted measurement does not match final coherent capture")
     prior=fence.snapshot.confirmed
+    if operational and (len({c.raw_ml for c in decision.candidates})!=1 or last.raw_ml<prior.raw_ml):
+        raise ValueError("Operational V2 requires a static whole-reading burst without rollover")
     total,raw,observed=prior.total_ml,prior.raw_ml,prior.observed_at_ms
     wraps=0
     for index,candidate in enumerate(decision.candidates):
@@ -423,16 +475,19 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason):
         raise ValueError("Accepted cumulative volume is inconsistent")
     event=AcceptedEvent(fence.observation_id,context.meter_id,reading.raw_ml,reading.total_ml,
                         reading.observed_at_ms,reading.calibration_revision,reading.acquisition_revision,
-                        reading.capture_sequence)
+                        reading.capture_sequence,provenance.serialized if provenance is not None else None)
     return "accepted",decision.reason.value,watermark,event,candidate_raw,quality
 
 
 class ReadingStore:
     """SQLite-only persistence boundary; no automatic capture or publication."""
 
-    def __init__(self,store: Store,retention: Retention|None=None):
+    def __init__(self,store: Store,retention: Retention|None=None,*,operational_identity:OperationalIdentity|None=None):
+        if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY:
+            raise ValueError("Unreviewed operational policy")
         self.store=store
         self.retention=retention or Retention()
+        self._operational_identity=operational_identity
 
     def initialize(self):
         # Migration is owned by Store.initialize(); the idempotent standalone
@@ -441,6 +496,7 @@ class ReadingStore:
             db.execute("BEGIN IMMEDIATE")
             create_reading_tables(db)
             migrate_optical_hints(db)
+            migrate_operational_provenance(db)
 
     def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None)->AttemptFence:
         """Reserve never-reused capture sequences and snapshot current eligibility.
@@ -479,8 +535,10 @@ class ReadingStore:
             oid=str(uuid4())
             db.execute("""UPDATE reading_state SET reserved_sequence=?,active_attempt_id=?,active_acquisition=?
                           WHERE meter_id=?""",(final,oid,context.acquisition_revision,meter_id))
+            previous=_last(db,meter_id)
             return AttemptFence(oid,generation,context.source_revision,context.reference_digest,
-                    context.geometry_revision,context.manual_event_id,first,final,_snapshot(context,row),context.layout)
+                    context.geometry_revision,context.manual_event_id,first,final,_snapshot(context,row),context.layout,
+                    previous.accepted_digests if previous else ())
 
     def confirm_resume(self,meter_id,generation,reference_digest,manual_event_id,previous_observation_id):
         """Explicit owner-reviewed physical replacement/resume, not a reading.
@@ -509,7 +567,8 @@ class ReadingStore:
                        (SELECT id FROM reading_resumes WHERE meter_id=? ORDER BY id DESC LIMIT 1000)""",(meter_id,meter_id))
 
     def record(self,fence:AttemptFence,decision:Decision|None,*,completed_at_ms:int,failed_reason=None,
-               lease_check:Callable[[],bool],diagnostic:DiagnosticPair|None=None)->bool:
+               lease_check:Callable[[],bool],diagnostic:DiagnosticPair|None=None,
+               provenance:OperationalIdentity|None=None,accepted_digests:tuple[str,...]=())->bool:
         """Atomically consume an outcome. False means stale/already committed.
 
         Accepted history, durable last event, accepted baseline and watermark
@@ -537,8 +596,32 @@ class ReadingStore:
             row=_state(db,context.meter_id)
             if not lease_check() or not _check_bound(fence,context,row):
                 return False
+            # Only the normal application can construct a store with the
+            # reviewed operational identity. The runtime binds this provenance
+            # to its actual adapter/clock lease; validate the exact current
+            # persisted layout and never accept with missing or foreign metadata.
+            if provenance is not None and (type(provenance) is not OperationalIdentity
+                    or provenance!=self._operational_identity or not context.operational_layout):
+                return False
+            if (isinstance(decision,Decision) and decision.status==Status.ACCEPTED
+                    and self._operational_identity is not None and provenance!=self._operational_identity):
+                return False
             status,reason,watermark,event,candidate_raw,quality=_decision_fields(
-                fence,context,decision,completed_at_ms,failed_reason)
+                fence,context,decision,completed_at_ms,failed_reason,provenance)
+            # Real native acceptance must bind one distinct verified capture
+            # digest per frame; a new reservation/clock cannot make old bytes
+            # independent evidence. Check against durable last accepted inside
+            # the writer transaction even if the runtime precheck was skipped.
+            encoded_digests=None
+            if event is not None and provenance is not None:
+                previous=_last(db,context.meter_id)
+                if (not _valid_digests(accepted_digests,context.frame_count)
+                        or (pair is not None and original.digest!=accepted_digests[-1])
+                        or (previous is not None and set(previous.accepted_digests).intersection(accepted_digests))):
+                    return False
+                encoded_digests=json.dumps(accepted_digests,separators=(",",":"))
+            elif accepted_digests!=():
+                return False
             if completed_at_ms<row["observed_at_ms"] or completed_at_ms<row["watermark_at_ms"]:
                 raise ValueError("Completion timestamp predates prior verified observation")
             failures=0 if event else min(MAX_VOLUME_ML,row["consecutive_failures"]+1)
@@ -546,14 +629,15 @@ class ReadingStore:
                        (fence.observation_id,context.meter_id,completed_at_ms,status,reason,candidate_raw,quality,failures))
             if event:
                 fields=(event.observation_id,event.meter_id,event.raw_ml,event.total_ml,event.observed_at_ms,
-                        event.calibration_revision,event.acquisition_revision,event.capture_sequence)
-                db.execute("""INSERT INTO accepted_history VALUES(?,?,?,?,?,?,?,?)""",fields)
+                        event.calibration_revision,event.acquisition_revision,event.capture_sequence,event.provenance,encoded_digests)
+                db.execute("""INSERT INTO accepted_history(observation_id,meter_id,raw_ml,total_ml,observed_at_ms,
+                           calibration_revision,acquisition_revision,capture_sequence,provenance,accepted_digests) VALUES(?,?,?,?,?,?,?,?,?,?)""",fields)
                 db.execute("""INSERT INTO last_accepted(observation_id,meter_id,raw_ml,total_ml,observed_at_ms,
-                          calibration_revision,acquisition_revision,capture_sequence) VALUES(?,?,?,?,?,?,?,?)
+                          calibration_revision,acquisition_revision,capture_sequence,provenance,accepted_digests) VALUES(?,?,?,?,?,?,?,?,?,?)
                           ON CONFLICT(meter_id) DO UPDATE SET observation_id=excluded.observation_id,
                           raw_ml=excluded.raw_ml,total_ml=excluded.total_ml,observed_at_ms=excluded.observed_at_ms,
                           calibration_revision=excluded.calibration_revision,acquisition_revision=excluded.acquisition_revision,
-                          capture_sequence=excluded.capture_sequence""",fields)
+                          capture_sequence=excluded.capture_sequence,provenance=excluded.provenance,accepted_digests=excluded.accepted_digests""",fields)
             db.execute("""UPDATE reading_state SET raw_ml=?,total_ml=?,observed_at_ms=?,watermark_sequence=?,
                           watermark_at_ms=?,active_attempt_id=NULL,active_acquisition=NULL,consecutive_failures=?
                           WHERE meter_id=?""",
@@ -626,9 +710,12 @@ class ReadingStore:
     def _event_dto(event):
         if event is None:
             return None
-        return {"observation_id":event.observation_id,"raw_m3":format_m3(event.raw_ml),
+        result={"observation_id":event.observation_id,"raw_m3":format_m3(event.raw_ml),
                 "total_m3":format_m3(event.total_ml),"observed_at_ms":event.observed_at_ms,
                 "calibration_revision":event.calibration_revision,"acquisition_revision":event.acquisition_revision}
+        if event.provenance==V2_OPERATIONAL_POLICY.serialized and _valid_digests(event.accepted_digests):
+            result["operational_policy_id"]=V2_OPERATIONAL_POLICY.policy_id
+        return result
 
     @staticmethod
     def _attempt_rows(db,meter_id,limit):

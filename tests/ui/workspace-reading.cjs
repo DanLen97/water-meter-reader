@@ -9,15 +9,18 @@ const hint={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',status:'reject
 const failed={...hint,observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'failed',reason:'camera_timeout',optical_hint_m3:null,completed_at_ms:1798636860000,has_diagnostic:false};
 const accepted={observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',raw_m3:'12.34',total_m3:'1234.56',observed_at_ms:1798636740000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
 function snapshot(attempt,diagnostic){return {meter_id:meter,last_accepted:null,latest_attempt:attempt,latest_diagnostic:diagnostic,manual_baseline_m3:'99.99',manual_baseline_confirmed:false,manual_event_id:null,resume_required:false};}
-async function withPanel({language='en',history=false,reading=snapshot(hint,hint),missingImage=false,manualResult=202,manualReading=null,manualAnchor=undefined,manualResponse=undefined,paused=false,configuration={id:meter,revision:7,operation:{enabled:true}},configurationDelay=0,readingDelay=0,clock=false},fn){
-  const prefix='/api/hassio_ingress/synthetic-reading',requests=[];let current=reading;
+async function withPanel({language='en',history=false,reading=snapshot(hint,hint),missingImage=false,manualResult=202,manualReading=null,manualAnchor=undefined,manualResponse=undefined,paused=false,configuration={id:meter,revision:7,operation:{enabled:true}},configurationDelay=0,readingDelay=0,clock=false,modelStatus=null},fn){
+  const prefix='/api/hassio_ingress/synthetic-reading',requests=[];let current=reading,model=modelStatus;
   const script=await fs.readFile(path.join(__dirname,'../../web/reading-history.mjs'));
+  const recognitionScript=await fs.readFile(path.join(__dirname,'../../web/recognition-diagnostic.mjs'));
   const style=await fs.readFile(path.join(__dirname,'../../web/styles.css'));
   const server=http.createServer((req,res)=>{
     const url=new URL(req.url,'http://localhost');requests.push({path:url.pathname,method:req.method,body:null});
     const local=url.pathname.slice(prefix.length);
     if(!url.pathname.startsWith(prefix+'/')){res.writeHead(404);return res.end();}
     if(local==='/reading-history.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(script);}
+    if(local==='/recognition-diagnostic.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(recognitionScript);}
+    if(local==='/api/v1/recognition-engine'&&model!==null){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify(model));}
     if(local==='/styles.css'){res.writeHead(200,{'Content-Type':'text/css'});return res.end(style);}
     if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><link rel=stylesheet href=./styles.css><link rel=icon href="data:,"><main></main><script type=module>import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:${history},paused:${paused},resourceUrl,request:async(p,method='GET',data)=>{const r=await fetch(resourceUrl(p),{method,...(data?{body:JSON.stringify(data)}:{})});if(!r.ok){const e=new Error('test response');e.status=r.status;throw e;}return r.json()}}));</script>`);}
     if(local.endsWith('/configuration')&&req.method==='GET'){return setTimeout(()=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(configuration));},configurationDelay);}
@@ -29,7 +32,7 @@ async function withPanel({language='en',history=false,reading=snapshot(hint,hint
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_EXECUTABLE,headless:true});
-  try{const page=await browser.newPage({viewport:{width:360,height:720}});if(clock)await page.clock.install({time:new Date('2040-01-01T00:00:00Z')});await page.goto(`http://127.0.0.1:${server.address().port}${prefix}/`);await fn(page,requests,value=>current=value);}
+  try{const page=await browser.newPage({viewport:{width:360,height:720}});if(clock)await page.clock.install({time:new Date('2040-01-01T00:00:00Z')});await page.goto(`http://127.0.0.1:${server.address().port}${prefix}/`);await fn(page,requests,value=>current=value,value=>model=value);}
   finally{await browser.close();await new Promise(resolve=>server.close(resolve));}
 }
 test('overview opens its latest recognition image without click, separates candidate and accepted values and refreshes read-only',async()=>{
@@ -190,7 +193,7 @@ const inactiveSchedule=state=>({state,next_attempt_at_ms:null,next_attempt_in_ms
 test('scheduler-only refresh retains photo mode and expanded attempt, uses server duration, and never mutates',async()=>{
   const base={...snapshot(hint,hint),last_accepted:accepted,schedule:futureSchedule('scheduled')};
   await withPanel({reading:base,clock:true},async(page,requests,setReading)=>{
-    const schedule=page.locator('.schedule-status');await schedule.getByText('Next planned diagnostic attempt',{exact:true}).waitFor();
+    const schedule=page.locator('.schedule-status');await schedule.getByText('Next planned measurement attempt',{exact:true}).waitFor();
     await schedule.getByText('Scheduled',{exact:true}).waitFor();
     assert.equal(await schedule.locator('.schedule-state').getAttribute('aria-live'),'polite');
     assert.match(await schedule.innerText(),/1 min 30 sec/);assert.match(await schedule.innerText(),/server clock.*approximate/i);
@@ -257,7 +260,7 @@ test('recognized live scheduler state overrides stale paused metadata and disabl
     setReading({...base,schedule:futureSchedule('scheduled')});await page.clock.runFor(30000);
     await schedule.getByText('Scheduled',{exact:true}).waitFor();
     await page.locator('.reading-now button:not([disabled])').waitFor();
-    assert.equal(await page.locator('.attempt-status').getByText('Scheduled diagnostics paused',{exact:true}).isVisible(),false);
+    assert.equal(await page.locator('.attempt-status').getByText('Scheduled measurements paused',{exact:true}).isVisible(),false);
     for(const [state,label] of [['running','Running'],['due','Due'],['retry_wait','Waiting to retry'],['corroboration_wait','Waiting for corroboration'],['unavailable','Unavailable'],['paused','Paused']]){
       setReading({...base,schedule:['retry_wait','corroboration_wait'].includes(state)?futureSchedule(state):inactiveSchedule(state)});await page.clock.runFor(30000);
       await schedule.getByText(label,{exact:true}).waitFor();assert(await manual.isDisabled(),state+' cannot accept a normal manual request');
@@ -279,6 +282,29 @@ test('known live availability never bypasses fresh configuration validation; mis
     const manual=page.getByRole('button',{name:'Update reading now'});await manual.waitFor();assert.equal(await manual.isDisabled(),false,'older backend falls back to initial enabled configuration');
     setReading({...base,schedule:{state:'scheduled',next_attempt_at_ms:null,next_attempt_in_ms:0}});await page.clock.runFor(30000);
     await page.locator('.schedule-status').getByText('Unavailable',{exact:true}).waitFor();assert(await manual.isDisabled(),'malformed advertised status cannot authorize a manual action');
+    assert.equal(requests.filter(x=>x.method==='POST').length,0);
+  });
+});
+
+
+test('exact V2 operational policy and proven accepted image are distinct from optical hints',async()=>{
+  const policy='own-window-rollover-v2-static-burst-v1';
+  const capability={phase:{available:true,model_id:'own-window-rollover-v2',diagnostic_only:true},
+    stock:{available:true,diagnostic_only:true},
+    operational:{available:true,model_id:'own-window-rollover-v2',policy_id:policy,clock_policy:'local-clock-continuity-v1',clock_ready:false,scope:'eight_confirmed_rollers'}};
+  const acceptedAttempt={...hint,observation_id:accepted.observation_id,status:'accepted',reason:'coherent_complete_burst',candidate_raw_m3:accepted.raw_m3,optical_hint_m3:null,quality_ppm:null,consecutive_failures:0};
+  const reading={...snapshot(acceptedAttempt,acceptedAttempt),last_accepted:{...accepted,operational_policy_id:policy},schedule:futureSchedule('scheduled')};
+  await withPanel({reading,modelStatus:capability,clock:true},async(page,requests,setReading,setModel)=>{
+    await page.locator('.operational-model-status').filter({hasText:/warming up or interrupted/}).waitFor();
+    await page.getByText('Measurement policy: '+policy,{exact:true}).waitFor();
+    await page.getByText('1234.56 m³',{exact:true}).waitFor();
+    assert.match(await page.getByRole('img',{name:'Recognition overlay'}).getAttribute('src'),new RegExp(accepted.observation_id+'/diagnostic/overlay$'));
+    assert.equal(await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).count(),0);
+    setModel({...capability,operational:{...capability.operational,clock_ready:true}});
+    await page.clock.runFor(30000);await page.locator('.operational-model-status').filter({hasText:/clock continuity ready/}).waitFor();
+    setModel({...capability,phase:{available:false,model_id:null,diagnostic_only:true},operational:{...capability.operational,available:false}});
+    await page.clock.runFor(30000);await page.locator('.operational-model-status').filter({hasText:/No new V2 readings possible/}).waitFor();
+    await page.getByText('1234.56 m³',{exact:true}).waitFor();
     assert.equal(requests.filter(x=>x.method==='POST').length,0);
   });
 });

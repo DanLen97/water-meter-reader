@@ -145,9 +145,10 @@ CI verifies the installed local adapter on a synthetic seven, with the
 test font outside the runtime image. No runtime model download or external
 OCR service. Target-device performance and accuracy remain unverified.
 
-The phase optical interface is retained for isolated synthetic tests and future
-model comparisons. No AI model is currently selected, shipped, downloaded or
-used in the deployed app. The default saved-reference diagnostic returns an
+The phase optical interface is retained for explicit diagnostic tests and
+model comparisons. No AI model is shipped or downloaded. The operator-supplied
+exact V2 model may additionally participate in restricted normal scheduled
+measurement attempts; this saved-reference test remains diagnostic. The default saved-reference diagnostic returns an
 explicit phase-engine-unavailable result with no candidate. Classical local
 stock OCR is only requested explicitly through `engine: "stock"` for a diagnostic;
 there is no automatic stock fallback. See the [generic wheel phase contract](wheel-phase-contract.md).

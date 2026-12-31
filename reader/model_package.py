@@ -1,5 +1,5 @@
 """Trusted local-only window model packages. Integrity is not qualification."""
-from dataclasses import dataclass
+from dataclasses import dataclass,replace
 import hashlib
 import json
 import os
@@ -30,6 +30,7 @@ class WindowModelSpec:
     model_id: str
     size: int
     sha256: str
+    manifest_sha256: str | None = None
 
     @classmethod
     def from_manifest(cls, raw: bytes):
@@ -108,4 +109,4 @@ def load_package(package_dir: Path, manifest_sha256: str) -> tuple[WindowModelSp
     spec = WindowModelSpec.from_manifest(manifest)
     artifact = verified_local_bytes(package_dir / "model.onnx", spec.sha256,
                                     size=spec.size, limit=MAX_MODEL_BYTES)
-    return spec, artifact
+    return replace(spec,manifest_sha256=manifest_sha256), artifact

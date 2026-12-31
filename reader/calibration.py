@@ -343,8 +343,8 @@ def reproject_geometry(digits, dials, previous_frame, next_frame):
 DEFAULT_OPERATION = {
     "interval_seconds": 300,
     "max_rate_m3_per_hour": None,
-    "frames_per_attempt": 3,
-    "retry_count": 2,
+    "frames_per_attempt": 2,
+    "retry_count": 1,
     "ha_included": False,
     "baseline_m3": None,
     "enabled": False,

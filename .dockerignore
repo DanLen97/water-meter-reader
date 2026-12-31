@@ -43,4 +43,7 @@
 !reader/model_package.py
 !reader/window_model.py
 !reader/window_worker.py
+!reader/operational_identity.py
+!reader/window_operational.py
+!reader/host_clock.py
 !water_meter_reader/start.py

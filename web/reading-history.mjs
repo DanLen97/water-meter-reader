@@ -1,3 +1,4 @@
+import {operationalMetadata,V2_OPERATIONAL_POLICY} from "./recognition-diagnostic.mjs";
 // Read-only presentation: never promote candidate values or manual baselines to accepted history.
 const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const exactM3=value=>{
@@ -21,7 +22,10 @@ export function timestampText(value,language='en'){
 export function acceptedEvent(value){
   if(!identity(value)||!exactM3(value.raw_m3)||!exactM3(value.total_m3)||!epoch(value.observed_at_ms)||!token(value.calibration_revision)||!token(value.acquisition_revision))throw new Error('invalid accepted reading');
   const {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision}=value;
-  return {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision};
+  // Older durable events remain valid but must never acquire a fabricated
+  // operational provenance tag from model status or a malformed field.
+  const operational_policy_id=value.operational_policy_id===V2_OPERATIONAL_POLICY?V2_OPERATIONAL_POLICY:null;
+  return {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision,...(operational_policy_id?{operational_policy_id}:{})};
 }
 export function attemptEvent(value){
   if(!identity(value)||!epoch(value.completed_at_ms)||!['accepted','rejected','provisional','failed'].includes(value.status)||typeof value.reason!=='string'||! /^[a-z0-9_]{1,64}$/.test(value.reason)||
@@ -72,7 +76,7 @@ export function historySnapshot(value,meter){
 }
 const reasons={
  camera_timeout:['Zeitlimit der Kamera erreicht','Camera timed out'],camera_busy:['Kamera beschäftigt','Camera busy'],camera_connection:['Kamera nicht erreichbar','Camera connection failed'],camera_auth:['Kamera-Anmeldung fehlgeschlagen','Camera authentication failed'],camera_http:['Kamera lieferte einen HTTP-Fehler','Camera HTTP error'],image_invalid:['Ungültiges Bild','Invalid image'],image_size:['Bild zu groß','Image too large'],image_type:['Nicht unterstütztes Bildformat','Unsupported image format'],capture_error:['Bildaufnahme fehlgeschlagen','Capture failed'],capture_timeout:['Bildaufnahme dauerte zu lange','Capture timed out'],prepare_error:['Versuch konnte nicht vorbereitet werden','Attempt preparation failed'],prepare_timeout:['Vorbereitung dauerte zu lange','Attempt preparation timed out'],snapshot_stale:['Konfigurationsstand nicht mehr aktuell','Configuration snapshot stale'],configuration_review_required:['Konfiguration erneut prüfen','Configuration review required'],invalid_frame:['Ungültiges Einzelbild','Invalid frame'],evaluation_error:['Auswertung fehlgeschlagen','Evaluation failed'],evaluation_timeout:['Auswertung dauerte zu lange','Evaluation timed out'],invalid_evidence:['Ungültige Erkennungsevidenz','Invalid recognition evidence'],invalid_evaluation:['Ungültiges Auswertungsergebnis','Invalid evaluation'],scheduler_error:['Zeitplanung fehlgeschlagen','Scheduler error'],
- coherent_complete_burst:['Bestätigte Bildserie','Coherent complete burst'],manual_baseline_required:['Manueller Ausgangswert erforderlich','Manual baseline required'],invalid_baseline:['Ungültiger Ausgangswert','Invalid baseline'],configuration_changed:['Konfiguration geändert','Configuration changed'],clock_unverified:['Zeitbasis nicht für bestätigte Messungen qualifiziert','Time basis not qualified for confirmed readings'],invalid_attempt:['Ungültiger Versuch','Invalid attempt'],incomplete_burst:['Bildserie unvollständig','Incomplete burst'],wrong_capture_identity:['Falsche Bildzuordnung','Capture identity mismatch'],invalid_capture_metadata:['Ungültige Bildmetadaten','Invalid capture metadata'],replayed_capture:['Wiederverwendetes Bild','Reused capture'],nonmonotonic_capture:['Bildreihenfolge ungültig','Invalid capture order'],captures_too_close:['Bilder zu dicht aufeinander','Captures too close'],burst_too_long:['Bildserie zu lang','Burst too long'],stale_capture:['Bild nicht aktuell','Stale capture'],uncertain_alignment:['Ausrichtung unsicher','Uncertain alignment'],uncertain_carry:['Ziffernübertrag unsicher','Uncertain carry'],missing_duplicate_or_foreign_region:['Ausschnitte ungültig oder fehlen','Invalid or missing regions'],unresolved_region:['Ausschnitt nicht eindeutig','Unresolved region'],invalid_region_contribution:['Ungültiger Stellenwert','Invalid region contribution'],insufficient_region_confidence:['Erkennung zu unsicher','Insufficient recognition quality'],backward_without_capacity:['Rückläufiger Stand ohne Überlaufgrenze','Backward reading without rollover capacity'],max_flow_exceeded:['Maximaler Durchfluss überschritten','Maximum flow exceeded'],unwitnessed_or_false_rollover:['Überlauf nicht bestätigt','Rollover not confirmed'],ambiguous_unobserved_wrap_count:['Anzahl Überläufe unklar','Number of rollovers unknown'],cumulative_overflow:['Gesamtstand außerhalb des Wertebereichs','Cumulative value out of range'],long_gap_requires_corroboration:['Lange Pause: weitere Bestätigung nötig','Long gap: further corroboration needed'],long_gap_wrap_requires_separate_proof:['Überlauf nach langer Pause unbestätigt','Rollover after long gap unconfirmed']
+ coherent_complete_burst:['Bestätigte Bildserie','Coherent complete burst'],burst_reading_disagreement:['Bildserie zeigt unterschiedliche Zählerstände','Burst shows different meter readings'],manual_baseline_required:['Manueller Ausgangswert erforderlich','Manual baseline required'],invalid_baseline:['Ungültiger Ausgangswert','Invalid baseline'],configuration_changed:['Konfiguration geändert','Configuration changed'],clock_unverified:['Zeitbasis nicht für bestätigte Messungen qualifiziert','Time basis not qualified for confirmed readings'],invalid_attempt:['Ungültiger Versuch','Invalid attempt'],incomplete_burst:['Bildserie unvollständig','Incomplete burst'],wrong_capture_identity:['Falsche Bildzuordnung','Capture identity mismatch'],invalid_capture_metadata:['Ungültige Bildmetadaten','Invalid capture metadata'],replayed_capture:['Wiederverwendetes Bild','Reused capture'],nonmonotonic_capture:['Bildreihenfolge ungültig','Invalid capture order'],captures_too_close:['Bilder zu dicht aufeinander','Captures too close'],burst_too_long:['Bildserie zu lang','Burst too long'],stale_capture:['Bild nicht aktuell','Stale capture'],uncertain_alignment:['Ausrichtung unsicher','Uncertain alignment'],uncertain_carry:['Ziffernübertrag unsicher','Uncertain carry'],missing_duplicate_or_foreign_region:['Ausschnitte ungültig oder fehlen','Invalid or missing regions'],unresolved_region:['Ausschnitt nicht eindeutig','Unresolved region'],invalid_region_contribution:['Ungültiger Stellenwert','Invalid region contribution'],insufficient_region_confidence:['Erkennung zu unsicher','Insufficient recognition quality'],backward_without_capacity:['Rückläufiger Stand ohne Überlaufgrenze','Backward reading without rollover capacity'],max_flow_exceeded:['Maximaler Durchfluss überschritten','Maximum flow exceeded'],unwitnessed_or_false_rollover:['Überlauf nicht bestätigt','Rollover not confirmed'],ambiguous_unobserved_wrap_count:['Anzahl Überläufe unklar','Number of rollovers unknown'],cumulative_overflow:['Gesamtstand außerhalb des Wertebereichs','Cumulative value out of range'],long_gap_requires_corroboration:['Lange Pause: weitere Bestätigung nötig','Long gap: further corroboration needed'],long_gap_wrap_requires_separate_proof:['Überlauf nach langer Pause unbestätigt','Rollover after long gap unconfirmed']
 };
 export const reasonText=(reason,language='en')=>(Object.hasOwn(reasons,reason)?reasons[reason]:['Unbekannter Grund','Unknown reason'])[language==='de'?0:1];
 
@@ -99,17 +103,35 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const manualAvailable=()=>lastSnapshot?.schedule_source==='legacy'?paused===false:lastSnapshot?.schedule_source==='live'&&lastSnapshot.schedule.state==='scheduled';
   const manualTitle=()=>{
     if(manualAvailable())return '';
-    if(lastSnapshot?.schedule_source==='legacy'&&paused===true)return t('Geplante Diagnosen sind deaktiviert.','Scheduled diagnostics are paused.');
-    const reasons={paused:t('Geplante Diagnosen sind deaktiviert.','Scheduled diagnostics are paused.'),running:t('Ein Diagnoseversuch läuft bereits.','A diagnostic attempt is already running.'),due:t('Ein geplanter Diagnoseversuch ist bereits fällig.','A scheduled diagnostic attempt is already due.'),retry_wait:t('Eine Wiederholung ist bereits geplant.','A retry is already scheduled.'),corroboration_wait:t('Ein weiterer Diagnoseversuch ist bereits geplant.','A corroborating diagnostic attempt is already scheduled.')};
+    if(lastSnapshot?.schedule_source==='legacy'&&paused===true)return t('Geplante Messungen sind deaktiviert.','Scheduled measurements are paused.');
+    const reasons={paused:t('Geplante Messungen sind deaktiviert.','Scheduled measurements are paused.'),running:t('Ein Messversuch läuft bereits.','A measurement attempt is already running.'),due:t('Ein geplanter Messversuch ist bereits fällig.','A scheduled measurement attempt is already due.'),retry_wait:t('Eine Wiederholung ist bereits geplant.','A retry is already scheduled.'),corroboration_wait:t('Ein weiterer Messversuch ist bereits geplant.','A corroborating measurement attempt is already scheduled.')};
     return lastSnapshot?.schedule_source==='live'&&Object.hasOwn(reasons,lastSnapshot.schedule.state)?reasons[lastSnapshot.schedule.state]:t('Betriebsstatus nicht verfügbar.','Acquisition status unavailable.');
   };
-  const legacyPausedBadge=node('span',t('Geplante Diagnosen deaktiviert','Scheduled diagnostics paused'),'history-status is-neutral');legacyPausedBadge.hidden=true;
-  const scheduleStatus=node('section',undefined,'schedule-status');scheduleStatus.setAttribute('aria-label',t('Nächster geplanter Diagnoseversuch','Next planned diagnostic attempt'));
-  const scheduleHeading=node('h3',t('Nächster geplanter Diagnoseversuch','Next planned diagnostic attempt'));
+  const legacyPausedBadge=node('span',t('Geplante Messungen deaktiviert','Scheduled measurements paused'),'history-status is-neutral');legacyPausedBadge.hidden=true;
+  const scheduleStatus=node('section',undefined,'schedule-status');scheduleStatus.setAttribute('aria-label',t('Nächster geplanter Messversuch','Next planned measurement attempt'));
+  const scheduleHeading=node('h3',t('Nächster geplanter Messversuch','Next planned measurement attempt'));
   const scheduleState=node('p','', 'schedule-state');scheduleState.setAttribute('aria-live','polite');
   const scheduleDetail=node('p','', 'muted small schedule-detail');
   const scheduleTime=node('p','', 'muted small schedule-time');
   scheduleStatus.append(scheduleHeading,scheduleState,scheduleDetail,scheduleTime);
+  const modelStatus=node('p',t('Messmodell wird geprüft.','Checking measurement model.'),'muted small operational-model-status');
+  modelStatus.setAttribute('aria-live','polite');
+  let modelPending=false;
+  async function refreshModelStatus(){
+    if(history||modelPending||!current())return;
+    modelPending=true;
+    try{
+      const meta=operationalMetadata(await request('/api/v1/recognition-engine','GET'));
+      if(!current())return;
+      if(!meta){modelStatus.textContent=t('Keine freigegebene V2-Messrichtlinie gemeldet. Versuche können reine Diagnosen bleiben.','No approved V2 measurement policy reported. Attempts may remain diagnostic only.');return;}
+      const scope=t('Nur acht bestätigte Walzen ohne Zeiger; jede Messung muss alle Prüfungen bestehen.','Eight confirmed rollers without dials only; each reading must pass all checks.');
+      const ready=!meta.available?t('V2-Messmodell ausgefallen. Keine neuen V2-Messwerte möglich.','V2 measurement model unavailable. No new V2 readings possible.'):
+        meta.clock_ready?t('V2-Messrichtlinie aktiv; Zeitkontinuität bereit.','V2 measurement policy active; clock continuity ready.'):
+        t('V2-Messmodell vorhanden. Zeitprüfung läuft oder wurde unterbrochen; Host-Zeitsynchronisation prüfen.','V2 measurement model available. Clock continuity is warming up or interrupted; check host time synchronization.');
+      modelStatus.textContent=ready+' '+scope+' ('+meta.policy_id+')';
+    }catch{if(current())modelStatus.textContent=t('Status des Messmodells nicht verfügbar.','Measurement model status unavailable.');}
+    finally{modelPending=false;}
+  }
   const manualStatus=node('p','', 'muted small reading-request-status');manualStatus.setAttribute('role','status');
   const section=(title,className='section')=>{const el=node('section',undefined,className);el.append(node('h2',title));return el;};
   const line=(label,value)=>node('p',`${label}: ${value}`,'small');
@@ -122,11 +144,11 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     return parts.join(' ');
   }
   function updateSchedule(schedule){
-    const labels={paused:t('Pausiert','Paused'),unavailable:t('Nicht verfügbar','Unavailable'),running:t('Läuft','Running'),due:t('Fällig','Due'),scheduled:t('Geplant','Scheduled'),retry_wait:t('Warte auf Wiederholung','Waiting to retry'),corroboration_wait:t('Warte auf weiteren Diagnoseversuch','Waiting for corroboration')};
+    const labels={paused:t('Pausiert','Paused'),unavailable:t('Nicht verfügbar','Unavailable'),running:t('Läuft','Running'),due:t('Fällig','Due'),scheduled:t('Geplant','Scheduled'),retry_wait:t('Warte auf Wiederholung','Waiting to retry'),corroboration_wait:t('Warte auf weiteren Messversuch','Waiting for corroboration')};
     const future=futureScheduleStates.has(schedule.state);
     if(scheduleState.textContent!==labels[schedule.state])scheduleState.textContent=labels[schedule.state];
     scheduleDetail.textContent=future?t('Noch '+durationText(schedule.next_attempt_in_ms)+' beim letzten Statusabruf.','Remaining at last status read: '+durationText(schedule.next_attempt_in_ms)+'.'):
-      t('Nur ein lokaler Diagnoseversuch, keine bestätigte Messung.','Local diagnostic attempt only, not a confirmed reading.');
+      t('Der Zeitplan allein ist keine bestätigte Messung.','The schedule alone is not a confirmed reading.');
     scheduleTime.textContent=future?(schedule.next_attempt_at_ms===null?t('Server-Uhrzeit nicht verfügbar.','Server clock unavailable.'):
       t('Server-Uhrzeit (ungefähr, nicht qualifiziert; lokale Anzeige): ','Server clock (approximate, not qualified; local display): ')+time(schedule.next_attempt_at_ms))+' '+t('Keine bestätigte Messung.','Not a confirmed reading.') : '';
     legacyPausedBadge.hidden=lastSnapshot?.schedule_source!=='legacy'||paused!==true;
@@ -201,7 +223,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     const detail=node('div',undefined,'history-detail');
     detail.append(line(t('Grund','Reason'),reasonText(a.reason,language)),line(t('Fehler in Folge','Consecutive failures'),a.consecutive_failures));
     if(a.quality_ppm!==null)detail.append(line(t('Qualität (Score, keine Wahrscheinlichkeit)','Quality (score, not a probability)'),new Intl.NumberFormat(locale,{maximumFractionDigits:2}).format(a.quality_ppm/10000)+' / 100'));
-    if(a.reason==='clock_unverified')detail.append(node('p',t('Das ist eine Sicherheitsvoraussetzung, kein Hinweis auf eine falsch eingestellte Uhr.','This is a safety requirement, not a notification that your clock is faulty.'),'muted small'));
+    if(a.reason==='clock_unverified')detail.append(node('p',t('Die Zeitprüfung schützt die Messungen. Prüfe die Zeitsynchronisation des Hosts; diese Meldung allein beweist keine falsche Uhrzeit.','Clock continuity protects readings. Check host time synchronization; this message alone does not prove that the clock is wrong.'),'muted small'));
     return detail;
   }
   function overview(v){
@@ -216,18 +238,19 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     manualButton.title=manualTitle();
     readoutActions.append(action);last.append(readoutActions,manualStatus);
     if(r)last.append(line(t('Rohstand am Zähler','Raw meter display'),volume(r.raw_m3)),line(t('Letzter gültiger Messzeitpunkt','Last valid reading time'),time(r.observed_at_ms)));
+    if(r?.operational_policy_id===V2_OPERATIONAL_POLICY)last.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));
     summary.append(last);
     const a=v.latest_attempt;
     const meterStatus=node('div',undefined,'attempt-status');
     meterStatus.append(legacyPausedBadge);
     meterStatus.append(badge(a));
     if(a)meterStatus.append(node('p',reasonText(a.reason,language),'small'),node('p',time(a.completed_at_ms),'muted small'));
-    summary.append(meterStatus,scheduleStatus);
+    summary.append(meterStatus,scheduleStatus,modelStatus);
     if(a){
       if(a.status!=='accepted')summary.append(opticalBlock(a));
       const attempt=node('details',undefined,'last-attempt');attempt.append(node('summary',t('Letzter Versuch','Latest attempt')));attempt.append(attemptDetails(a));
       if(onHistory)attempt.append(control(t('Im Verlauf anzeigen','View in history'),()=>{if(current())onHistory();}));summary.append(attempt);
-    }else summary.append(node('p',t('Prüfe in Konfiguration > Betrieb, ob geplante Diagnosen aktiviert sind. Diese erzeugen nur Diagnoseversuche, bis die Messwertübernahme qualifiziert ist.','In Configuration > Operation, check whether scheduled diagnostics are enabled. These only produce diagnostic attempts until reading acceptance is qualified.'),'muted small'));
+    }else summary.append(node('p',t('Prüfe in Konfiguration > Betrieb, ob geplante Messungen aktiviert sind. Ein Versuch wird erst nach bestandenen Prüfungen als Messung gespeichert.','In Configuration > Operation, check whether scheduled measurements are enabled. An attempt is accepted only after it passes all checks.'),'muted small'));
     if(v.resume_required)summary.append(node('p',t('Manuelle Wiederaufnahme in der Konfiguration erforderlich. Der letzte bestätigte Stand bleibt erhalten.','Manual resume is required in configuration. The last confirmed reading remains unchanged.'),'notice'));
     const diagnostic=a?.has_diagnostic?a:v.latest_diagnostic;
     grid.append(summary,photoBlock(diagnostic,!!(diagnostic&&diagnostic.observation_id!==a?.observation_id)));
@@ -264,7 +287,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       const reason=a&&(!r||a.status==='accepted')?reasonText(a.reason,language):'';
       header.append(eventBadge,node('span',reason,'history-reason muted'),node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
       row.append(header);
-      if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));row.append(detail);}
+      if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if(r.operational_policy_id===V2_OPERATIONAL_POLICY)detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));row.append(detail);}
       if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a));}
       list.append(row);
     }
@@ -274,13 +297,13 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   async function requestNow(){
     if(!current()||!manualAvailable()||manualPending||pending||!lastSnapshot)return;
     manualPending=true;clearTimeout(timer);manualButton.disabled=true;
-    manualStatus.textContent=t('Diagnose wird angefordert.','Requesting a diagnostic attempt.');
+    manualStatus.textContent=t('Messversuch wird angefordert.','Requesting a measurement attempt.');
     let scheduled=false;
     try{
       const config=await request(path+'/configuration');
       if(!current())return; // do not acquire after navigating away during readback
       if(!object(config)||config.id!==meterId||!integer(config.revision)||!object(config.operation)||config.operation.enabled!==true){
-        manualStatus.textContent=t('Anforderung nicht verfügbar. Prüfe, ob geplante Diagnosen aktiviert sind und die Konfiguration aktuell ist.','Request unavailable. Check that scheduled diagnostics are enabled and the configuration is current.');return;
+        manualStatus.textContent=t('Anforderung nicht verfügbar. Prüfe, ob geplante Messungen aktiviert sind und die Konfiguration aktuell ist.','Request unavailable. Check that scheduled measurements are enabled and the configuration is current.');return;
       }
       const result=await request(path+'/reading/request-now','POST',{expected_revision:config.revision});
       if(!current())return;
@@ -314,7 +337,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   function scheduleRefresh(){clearTimeout(timer);if(!history)timer=setTimeout(()=>{if(current()&&!document.hidden)load();else if(current())scheduleRefresh();},30000);}
   async function load(){
     if(!current()||pending||manualPending)return;
-    pending=true;clearTimeout(timer);if(manualButton)manualButton.disabled=true;if(refresh)refresh.disabled=true;if(history||!lastSnapshot)status.textContent=t('Wird geladen.','Loading.');
+    pending=true;clearTimeout(timer);refreshModelStatus();if(manualButton)manualButton.disabled=true;if(refresh)refresh.disabled=true;if(history||!lastSnapshot)status.textContent=t('Wird geladen.','Loading.');
     try{
       const value=await request(path+(history?'/history?limit=100':'/reading'));
       if(!current())return;
@@ -339,7 +362,7 @@ export function resumeReview({config,language='en',request,isCurrent=()=>true,el
       if(!current()||!v.resume_required)return;
       panel.append(node('h2',t('Manuelle Wiederaufnahme','Manual replacement or resume')),node('p',t('Die bisherige bestätigte Gesamtsumme und Historie bleiben unverändert. Der neue Rohstand ist ein manueller Ausgangspunkt, keine Messung oder zusätzlicher Verbrauch.','The previous confirmed cumulative total and history remain unchanged. The new raw display is a manual starting point, not a reading or additional consumption.'),'muted small'));
       if(!v.last_accepted||!v.manual_baseline_confirmed||!v.manual_event_id||v.manual_baseline_m3===null||v.manual_baseline_m3!==config.operation.baseline_m3||!eligible()){
-        panel.append(node('p',t('Speichere zuerst einen ausdrücklich bestätigten neuen manuellen Ausgangspunkt bei deaktivierten geplanten Diagnosen.','First store an explicitly confirmed fresh manual baseline with scheduled diagnostics disabled.'),'notice'));return;
+        panel.append(node('p',t('Speichere zuerst einen ausdrücklich bestätigten neuen manuellen Ausgangspunkt bei deaktivierten geplanten Messungen.','First store an explicitly confirmed fresh manual baseline with scheduled measurements disabled.'),'notice'));return;
       }
       panel.append(node('p',`${t('Bisherige bestätigte Gesamtsumme','Previous confirmed cumulative total')}: ${volumeText(v.last_accepted.total_m3,language)}`),node('p',`${t('Neuer manueller Rohstand','New manual raw display')}: ${volumeText(v.manual_baseline_m3,language)}`));
       const check=node('input');check.type='checkbox';check.id='resume-confirm';
@@ -352,7 +375,7 @@ export function resumeReview({config,language='en',request,isCurrent=()=>true,el
           const result=readingSnapshot(await request(path+'/configuration/resume','POST',{expected_revision:config.revision,reference_digest:config.reference.digest,manual_event_id:v.manual_event_id,previous_observation_id:v.last_accepted.observation_id,confirm_replacement:true}),config.id);
           if(!current())return;
           if(result.resume_required||!result.last_accepted||result.last_accepted.observation_id!==v.last_accepted.observation_id||result.last_accepted.total_m3!==v.last_accepted.total_m3)throw new Error('unconfirmed resume');
-          status.textContent=t('Wiederaufnahme bestätigt. Geplante Diagnosen bei Bedarf separat aktivieren und speichern.','Resume confirmed. Enable and save scheduled diagnostics separately if desired.');
+          status.textContent=t('Wiederaufnahme bestätigt. Geplante Messungen bei Bedarf separat aktivieren und speichern.','Resume confirmed. Enable and save scheduled measurements separately if desired.');
         }catch{if(current())status.textContent=t('Wiederaufnahme nicht bestätigt. Lade die Konfiguration neu und prüfe den Stand vor einem weiteren Versuch.','Resume not confirmed. Reload configuration and review the current state before trying again.');}
       });
       confirm.disabled=true;check.addEventListener('change',()=>{confirm.disabled=!check.checked||!eligible()||busy;});

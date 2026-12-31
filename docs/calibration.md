@@ -72,8 +72,8 @@ is inferred. OCR/template proposals are a later, unconfirmed step.
 ## Operation and manual baseline
 
 - Interval seconds: integer 30–86400, default 300.
-- Frames per attempt: integer 2–10, default 3.
-- Retry count: integer 0–5, default 2.
+- Frames per attempt: integer 2–10, new meter default 2.
+- Retry count: integer 0–5, new meter default 1. Existing configured values are preserved on upgrade.
 - Maximum physical rate: exact positive decimal string m³/h, initially
   unset on demo migration; it must be entered to finish a new setup.
 - Manual baseline: exact nonnegative decimal m³ string, including zero.

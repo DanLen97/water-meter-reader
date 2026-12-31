@@ -7,7 +7,7 @@ an automatically recognized reading, confirmed production measurement or
 consumption history. Optional camera test snapshots and independent demo
 reference uploads are available; see [camera sources and references](camera-sources.md).
 Guided calibration and independently editable steps are described in [reference calibration](calibration.md).
-Local [region proposals and alignment](local-vision.md) and [saved-reference candidate diagnostics](roller-recognition.md) are available explicitly. [Scheduled acquisition](scheduler-runtime.md) is available only after persisted explicit enable and required calibration/source/baseline checks. Default optical evidence and clock remain unqualified for accepted physical measurements; no Home Assistant or MQTT publication yet.
+Local [region proposals and alignment](local-vision.md) and [saved-reference candidate diagnostics](roller-recognition.md) are available explicitly. [Scheduled acquisition](scheduler-runtime.md) is available only after persisted explicit enable and required calibration/source/baseline checks. Without the exact reviewed V2 model, the default optical evidence and clock remain unqualified for accepted readings. The exact package can use the normal restricted operational path described below; Home Assistant inclusion and global MQTT output remain off by default.
 
 ## Start with Docker Compose
 
@@ -51,11 +51,15 @@ repository or image and there is no remote inference or automatic download.
    docker compose -f compose.yaml -f compose.window-model.yaml up --build --wait
    ```
 
-5. Open the dashboard, complete calibration, and choose the explicit phase
-   diagnostic. Verify that it reports V2's model ID. The separate stock
-   diagnostic remains a manual comparison only. An absent, corrupt, or
-   incompatible package is unavailable; the service never silently falls
-   back to another model for phase recognition.
+5. Ensure the host clock is correctly synchronized (for example via its normal
+   NTP configuration). Open the dashboard and complete calibration of exactly
+   eight physically ordered rollers with no dials, confirm the manual baseline
+   and enter the actual maximum flow. Verify V2 identity using the explicit phase
+   test; that test never accepts a reading. In Operation, explicitly enable
+   scheduled measurements if ready. The overview identifies the reviewed V2
+   policy and clock-readiness state. Other layouts or packages remain diagnostic.
+   Absent, corrupt or incompatible packages are unavailable; stock comparison
+   remains explicit and is never an automatic fallback.
 
 The adapter verifies the manifest and artifact, then sends only the verified
 model bytes to a dedicated CPU-only subprocess. It accepts fixed-size grayscale
@@ -70,12 +74,22 @@ the subprocess and marks phase inference unavailable until service restart,
 without retrying or falling back. Shutdown terminates the worker. This is
 resource isolation for a **trusted** local model, not an arbitrary untrusted
 code sandbox; there is no remote inference or model-path access from requests.
-Explicitly enabled scheduled acquisition can use the local model for registered
-diagnostic overlays with raw digit hints. Registration failures abstain instead
-of inventing aligned evidence. No automatic acceptance or MQTT publication is
-enabled by these diagnostics. Keep the camera rigidly mounted and provide
-sharply visible static details outside the changing rollers and dials; poor
-texture, glare or movement can cause a rejected observation.
+The exact manifest and artifact activate the built-in restricted policy
+`own-window-rollover-v2-static-burst-v1` for explicitly enabled meters with
+exactly eight confirmed rollers and no dials. The host clock must actually be
+correctly synchronized; the local clock-continuity policy adds warm-up and
+monotonic safeguards, not an external proof of synchronization. New meter settings default to two independent images per attempt and one retry;
+existing saved settings remain unchanged. Eight uniquely assigned roller centers,
+raw digit evidence of at least 0.9 per roller, exact agreement
+between independent complete static reads, current alignment and all existing
+consensus, timing, configuration and plausibility gates is required. Failed
+checks retain only diagnostic evidence, including raw optical hints where
+available; accepted values and their retained image pairs are distinct. Raw
+model scores are not calibrated accuracy probabilities. Keep the camera rigidly
+mounted and provide sharply visible static details outside the changing
+rollers; poor texture, glare or movement can cause rejection. Home Assistant
+output is optional and separately enabled globally and per meter; only proven,
+current eligible accepted values can publish.
 Changing to a new compatible model requires a separate local
 package, trusted manifest hash and a service restart. A model with a different
 tensor contract requires a new adapter, without changing the UI or domain

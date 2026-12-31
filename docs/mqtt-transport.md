@@ -152,8 +152,10 @@ even with enabled:true. The isolated application branch mounts the route and sep
 not part of capture or reading acceptance. It periodically loads settings,
 current config and durable last accepted event in one SQLite read transaction.
 The stock qualification function always returns false; there is no UI/env
-bypass. Real publication must remain blocked until a deliberately reviewed
-per-meter physical recognition and clock policy is implemented and tested.
+bypass. The exact local V2 operational policy permits publication only when
+the durable accepted event has proven V2 policy identity and all current
+configuration, model and clock eligibility gates permit output. Legacy or
+unqualified accepted rows never gain publishing authority retroactively.
 Only explicit global enable plus per-meter HA inclusion, active acquisition,
 current confirmed camera/source revision, reference/geometry/baseline,
 no resume required, and exact current #8 acquisition identity of a durable
@@ -191,7 +193,7 @@ HA, private credentials, camera or physical reliability claim.
 
 ### Mounted application checks
 
-The application mounts this route and owns a separate stock MqttRuntime task next to acquisition. Startup initializes private settings after Store; shutdown stops and drains MQTT independently. Tests cover actual create_app default off, explicit global opt-in and credentials redaction, restart, blocked stock qualification without connection, and disable. Windows exact package suite: 54 MQTT tests (one TLS certificate test skipped because openssl unavailable; same TLS test passed on Linux). No real broker or HA verification.
+The application mounts this route and owns a separate MqttRuntime task next to acquisition. The exact V2 operational policy is the only normal built-in path that can authorize proven accepted output; stock remains unqualified. Startup initializes private settings after Store; shutdown stops and drains MQTT independently. Tests cover actual create_app default off, explicit global opt-in and credentials redaction, restart, blocked stock qualification without connection, and disable. Windows exact package suite: 54 MQTT tests (one TLS certificate test skipped because openssl unavailable; same TLS test passed on Linux). No real broker or HA verification.
 
 ### Send-start ordering and publication capacity
 
