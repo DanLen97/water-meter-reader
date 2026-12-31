@@ -13,7 +13,7 @@ const reply={meter_id:id,revision:7,reference_digest:digest,engine:'stock',regio
 async function fixture(fn,width=320,options={}){
   const browser=await chromium.launch({headless:true,...(process.env.PLAYWRIGHT_EXECUTABLE?{executablePath:process.env.PLAYWRIGHT_EXECUTABLE}:{})});
   try{
-    const page=await browser.newPage({viewport:{width,height:900}}),calls=[],errors=[],external=[];
+    const page=await browser.newPage({viewport:{width,height:900}}),calls=[],metadataCalls=[],errors=[],external=[];
     page.on('pageerror',err=>errors.push(String(err)));
     await page.route('**/*',async route=>{
       const url=new URL(route.request().url());
@@ -23,6 +23,11 @@ async function fixture(fn,width=320,options={}){
       }
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><main id="test"></main>'});
       if(url.pathname==='/recognition-diagnostic.mjs')return route.fulfill({contentType:'text/javascript',body:await fs.readFile(path.join(web,'recognition-diagnostic.mjs'))});
+      if(url.pathname==='/api/v1/recognition-engine'){
+        metadataCalls.push(route.request().method());
+        if(options.metadataDelay)await new Promise(r=>setTimeout(r,options.metadataDelay));
+        return route.fulfill({status:options.metadata?200:404,contentType:'application/json',body:JSON.stringify(options.metadata||{detail:'not found'})});
+      }
       if(url.pathname===`/api/v1/meters/${id}/configuration/test-recognition`){
         calls.push({method:route.request().method(),body:route.request().postDataJSON()});
         if(options.delay)await new Promise(r=>setTimeout(r,options.delay));
@@ -38,9 +43,9 @@ async function fixture(fn,width=320,options={}){
     },{config:options.config||config,language:options.language||'en',eligible:options.eligible??true});
     const engine=page.locator('#recognition-engine');
     assert.equal(await engine.inputValue(),'phase');
-    if(await engine.isEnabled())await engine.selectOption('stock');
+    if(await engine.isEnabled()&&options.defaultEngine!=='phase')await engine.selectOption('stock');
     assert.deepEqual(calls,[],'selection never runs recognition');
-    await fn(page,calls);
+    await fn(page,calls,metadataCalls);
     assert.deepEqual(errors,[]);assert.deepEqual(external,[]);
     assert(await page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth+1));
   }finally{await browser.close();}
@@ -124,4 +129,97 @@ test('quality-rejected raw OCR digit is diagnostic evidence only and has a bound
     assert.deepEqual(await crop.evaluate(img=>[img.naturalWidth,img.naturalHeight]),[4,3]);
     assert.equal(calls.length,1);
   },400,{reply:raw});
+});
+const modelId='own-window-rollover-v2';
+const metadata={phase:{available:true,model_id:modelId,diagnostic_only:true},stock:{available:true,diagnostic_only:true}};
+const phaseMasses=Array.from({length:100},(_,i)=>i===20?.97:0);
+const phaseEvidence={status:'settled_candidate',reason:'observed_settled',candidate:2,adjacent:null,phase_tenth:20,raw_phase_tenth:20,
+  group_mass:.97,missing_mass:.03,masses:phaseMasses,experimental_candidate:null,experimental_adjacent:null,experimental_phase_tenth:null};
+const uncertainEvidence={status:'uncertain',reason:'window_center_ambiguous',candidate:null,adjacent:null,phase_tenth:null,raw_phase_tenth:null,
+  group_mass:null,missing_mass:null,masses:null,experimental_candidate:null,experimental_adjacent:null,experimental_phase_tenth:null};
+const phaseReply={...reply,engine:'phase',model_id:modelId,diagnostic_only:true,regions:[
+  {id:'d1',kind:'digit',status:'candidate',reason:phaseEvidence.reason,candidate:2,confidence:.97,raw_candidate:null,polarity:null,phase:phaseEvidence,crop_jpeg_base64:null},
+  {id:'d2',kind:'digit',status:'uncertain',reason:uncertainEvidence.reason,candidate:null,confidence:null,raw_candidate:null,polarity:null,phase:uncertainEvidence,crop_jpeg_base64:null}
+]};
+
+test('available own local phase model status and exact result identity are visible without auto inference or HA publication',async()=>{
+  await fixture(async(page,calls,metadataCalls)=>{
+    await page.getByText('Local phase model available',{exact:true}).waitFor();
+    await page.getByText('Model: '+modelId,{exact:true}).waitFor();
+    await page.getByText('Diagnostic only. Not qualified for accepted readings or Home Assistant publication.',{exact:true}).waitFor();
+    assert.deepEqual(metadataCalls,['GET']);assert.deepEqual(calls,[]);
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Result model: '+modelId,{exact:true}).waitFor();
+    await page.getByText('Candidate: 2',{exact:true}).waitFor();
+    await page.getByText('Window center ambiguous',{exact:true}).waitFor();
+    assert.deepEqual(calls,[{method:'POST',body:{expected_revision:7,reference_digest:digest,engine:'phase'}}]);
+    assert.equal(await page.getByRole('button',{name:/accept|publish|activate/i}).count(),0);
+  },320,{metadata,reply:phaseReply,defaultEngine:'phase'});
+});
+test('known missing phase model requires explicit stock choice without changing selected engine automatically',async()=>{
+  await fixture(async(page,calls,metadataCalls)=>{
+    await page.getByText('Lokales Phasenmodell nicht verfügbar',{exact:true}).waitFor();
+    assert.equal(await page.getByLabel('Erkennungsmodell').inputValue(),'phase');
+    assert.equal(await page.getByRole('button',{name:'Erkennung testen',exact:true}).isEnabled(),false);
+    assert.deepEqual(calls,[]);assert.deepEqual(metadataCalls,['GET']);
+    await page.getByLabel('Erkennungsmodell').selectOption('stock');
+    assert.deepEqual(calls,[]);
+    await page.getByRole('button',{name:'Erkennung testen',exact:true}).click();
+    await page.getByText('Kandidat: 0',{exact:true}).waitFor();
+    assert.equal(calls[0].body.engine,'stock');
+  },320,{language:'de',metadata:{...metadata,phase:{available:false,model_id:null,diagnostic_only:true}},reply:{...reply,model_id:null,diagnostic_only:true},defaultEngine:'phase'});
+});
+test('missing old-backend metadata gives a truthful unknown status and preserves explicit stock test',async()=>{
+  await fixture(async(page,calls,metadataCalls)=>{
+    await page.getByText('Model status unavailable',{exact:true}).waitFor();
+    assert.deepEqual(metadataCalls,['GET']);assert.deepEqual(calls,[]);
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Candidate: 0',{exact:true}).waitFor();
+    assert.equal(calls.length,1);
+  });
+});
+test('response claiming non-diagnostic qualification fails closed instead of presenting a candidate',async()=>{
+  await fixture(async(page,calls)=>{
+    await page.getByText('Local phase model available',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Recognition test unavailable.',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Candidate: 2',{exact:true}).count(),0);
+    assert.equal(calls.length,1);
+  },400,{metadata,reply:{...phaseReply,diagnostic_only:false},defaultEngine:'phase'});
+});
+
+test('phase result with different model identity fails closed',async()=>{
+  await fixture(async(page,calls)=>{
+    await page.getByText('Local phase model available',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Recognition test unavailable.',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Candidate: 2',{exact:true}).count(),0);
+    assert.equal(calls.length,1);
+  },400,{metadata,reply:{...phaseReply,model_id:'different-model'},defaultEngine:'phase'});
+});
+test('metadata loading and malformed model metadata do not authorize a phase request',async()=>{
+  await fixture(async(page,calls)=>{
+    const test=page.getByRole('button',{name:'Test recognition',exact:true});
+    await page.getByText('Loading model status.',{exact:true}).waitFor();
+    assert.equal(await test.isEnabled(),false);
+    await page.getByText('Model status unavailable',{exact:true}).waitFor();
+    assert.equal(await test.isEnabled(),false);
+    assert.deepEqual(calls,[]);
+    await page.getByLabel('Recognition engine').selectOption('stock');
+    await test.click();
+    await page.getByText('Candidate: 0',{exact:true}).waitFor();
+    assert.equal(calls[0].body.engine,'stock');
+  },320,{metadata:{...metadata,phase:{...metadata.phase,diagnostic_only:false}},metadataDelay:750,reply:{...reply,model_id:null,diagnostic_only:true},defaultEngine:'phase'});
+});
+
+
+test('legacy backend phase diagnostic stays explicit and never invents model identity',async()=>{
+  const {model_id,diagnostic_only,...legacyPhaseReply}=phaseReply;
+  await fixture(async(page,calls)=>{
+    await page.getByText('Model status unavailable',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Candidate: 2',{exact:true}).waitFor();
+    assert.equal(await page.getByText('Result model: '+modelId,{exact:true}).count(),0);
+    assert.equal(calls[0].body.engine,'phase');
+  },320,{reply:legacyPhaseReply,defaultEngine:'phase'});
 });

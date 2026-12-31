@@ -33,6 +33,10 @@ async function fixture(options={}) {
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
     res.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
+    if(url.pathname==='/api/v1/recognition-engine'&&req.method==='GET'&&options.modelStatus){
+      const available=phaseResult!=='unavailable';
+      return reply(200,{phase:{available,model_id:available?'own-window-rollover-v2':null,diagnostic_only:true},stock:{available:true,diagnostic_only:true}});
+    }
     if(url.pathname==='/api/v1/home-assistant'){
       if(req.method==='GET')return reply(200,{...haSettings});
       if(req.method==='PATCH'){
@@ -108,7 +112,7 @@ async function fixture(options={}) {
       if(!config?.reference||config.revision!==body.expected_revision||config.reference.digest!==body.reference_digest)return reply(409,{detail:'stale'});
       const phase=phaseResult==='unavailable'?{status:'unreadable',reason:'phase_engine_unavailable',raw_phase_tenth:null,phase_tenth:null,adjacent:null,group_mass:null,missing_mass:null}:phaseResult==='low'?{status:'uncertain',reason:'low_phase_mass',raw_phase_tenth:40,phase_tenth:null,adjacent:null,group_mass:.82,missing_mass:.17}:{status:'transition_candidate',reason:'observed_adjacent_transition',raw_phase_tenth:95,phase_tenth:95,adjacent:[9,0],group_mass:.95,missing_mass:.02};
       const evidence={...phase,candidate:null,experimental_candidate:phaseResult==="low"?4:null,experimental_adjacent:null,experimental_phase_tenth:phaseResult==="low"?40:null,masses:null};
-      return reply(200,{engine:body.engine,meter_id:config.id,revision:config.revision,reference_digest:config.reference.digest,regions:config.digits.map(r=>({id:r.id,kind:'digit',status:body.engine==='phase'&&phaseResult==='unavailable'?'unreadable':'uncertain',candidate:null,crop_jpeg_base64:testJpeg.toString('base64'),...(body.engine==='phase'?{reason:phase.reason,raw_candidate:null,polarity:null,confidence:phase.group_mass,phase:evidence}:{reason:'image_quality',raw_candidate:9,confidence:.91,polarity:'dark_on_light',phase:null})}))});
+      return reply(200,{...(options.modelStatus?{diagnostic_only:true,model_id:body.engine==='phase'&&phaseResult!=='unavailable'?'own-window-rollover-v2':null}:{}),engine:body.engine,meter_id:config.id,revision:config.revision,reference_digest:config.reference.digest,regions:config.digits.map(r=>({id:r.id,kind:'digit',status:body.engine==='phase'&&phaseResult==='unavailable'?'unreadable':'uncertain',candidate:null,crop_jpeg_base64:testJpeg.toString('base64'),...(body.engine==='phase'?{reason:phase.reason,raw_candidate:null,polarity:null,confidence:phase.group_mass,phase:evidence}:{reason:'image_quality',raw_candidate:9,confidence:.91,polarity:'dark_on_light',phase:null})}))});
     }
     if(/^\/api\/v1\/meters\/[^/]+\/configuration(?:\/confirm)?$/.test(url.pathname)){
       const id=url.pathname.split("/")[4],previous=configFor(id);
@@ -967,7 +971,11 @@ test('configuration operation step explicitly tests saved recognition without ac
     await page.getByRole('button',{name:'5 Operation',exact:true}).click();
     assert.deepEqual(diagnosticCalls,[]);
     const priorCalls=calls.length;
+    await page.getByText('Local phase model available',{exact:true}).waitFor();
+    await page.getByText('Model: own-window-rollover-v2',{exact:true}).waitFor();
+    await page.getByText('Diagnostic only. Not qualified for accepted readings or Home Assistant publication.',{exact:true}).waitFor();
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Result model: own-window-rollover-v2',{exact:true}).waitFor();
     await page.getByText('Raw wheel phase (not a digit): 9.5',{exact:true}).waitFor();
     assert.equal(diagnosticCalls[0].engine,'phase');
     await page.getByText('Adjacent digits: 9 → 0 (unresolved)',{exact:true}).waitFor();
@@ -988,13 +996,17 @@ test('configuration operation step explicitly tests saved recognition without ac
     await page.getByRole('img',{name:'Diagnostic crop',exact:true}).evaluate(img=>img.decode());
     assert.equal(diagnosticCalls.length,3);
     assert.equal(calls.length,priorCalls);
-    await page.getByLabel('Language').selectOption('de');
     setPhaseResult('unavailable');
+    await page.getByLabel('Language').selectOption('de');
     assert.equal(await page.getByLabel('Erkennungsmodell').inputValue(),'phase');
-    await page.getByRole('button',{name:'Erkennung testen',exact:true}).click();
     await page.getByText('Lokales Phasenmodell nicht verfügbar',{exact:true}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'Erkennung testen',exact:true}).isEnabled(),false);
+    assert.equal(diagnosticCalls.length,3);
+    await page.getByLabel('Erkennungsmodell').selectOption('stock');
+    await page.getByRole('button',{name:'Erkennung testen',exact:true}).click();
+    await page.getByText('OCR-Rohwert (kein Kandidat): 9',{exact:true}).waitFor();
     assert.equal(diagnosticCalls.length,4);
-    assert.equal(diagnosticCalls[3].engine,'phase');
+    assert.equal(diagnosticCalls[3].engine,'stock');
     assert.equal(calls.length,priorCalls);
     await page.getByLabel('Sprache').selectOption('en');
     await page.getByRole('tab',{name:'Overview',exact:true}).click();
@@ -1002,7 +1014,7 @@ test('configuration operation step explicitly tests saved recognition without ac
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.getByText('No readings available.',{exact:true}).waitFor();
     assert.equal(diagnosticCalls.length,4);
-  });
+  },{modelStatus:true});
 });
 test('reading overview separates exact raw and cumulative accepted data from rejected candidate; history and images stay meter scoped',async()=>{
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
@@ -1065,7 +1077,7 @@ test('manual resume confirms continuity independently, rollover is explicitly co
     assert.equal(resumeCalls.length,1);assert.equal(resumeCalls[0].manual_event_id,12);assert.equal(resumeCalls[0].previous_observation_id,accepted.observation_id);
     assert.equal(calls.length,1);
     assert.equal(await page.getByLabel('Enable scheduled diagnostics').isChecked(),false);
-    await page.getByText('No AI model selected. Scheduled acquisition stores diagnostics only; no accepted readings.',{exact:true}).waitFor();
+    await page.getByText('Scheduled acquisition stores diagnostics only; no accepted readings.',{exact:true}).waitFor();
     await page.getByLabel('Rollover capacity (m³, empty = off)').fill('0.00001');
     await page.getByLabel('Enable scheduled diagnostics').check();
     await page.getByRole('button',{name:'Save',exact:true}).click();

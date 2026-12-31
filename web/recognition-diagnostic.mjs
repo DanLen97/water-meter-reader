@@ -1,5 +1,11 @@
 // A diagnostic presentation only. Never derives a complete reading or mutates a meter.
 const reasonLabels={
+  window_geometry_invalid:['Ungültige Fenstergeometrie','Invalid window geometry'],
+  window_center_unmatched:['Walzenmitte passt nicht zum Fenster','Window center unmatched'],
+  window_digit_uncertain:['Ziffer im Fenster unsicher','Window digit uncertain'],
+  window_phase_uncertain:['Walzenphase im Fenster unsicher','Window phase uncertain'],
+  window_digit_phase_disagree:['Ziffer und Walzenphase widersprüchlich','Window digit and phase disagree'],
+  window_center_ambiguous:['Walzenmitte nicht eindeutig','Window center ambiguous'],
   phase_engine_unavailable:['Lokales Phasenmodell nicht verfügbar','Local phase model unavailable'],
   insufficient_contrast:['Zu wenig Kontrast','Insufficient contrast'],
   occlusion_or_unreadable:['Verdeckt oder nicht lesbar','Occluded or unreadable'],
@@ -70,11 +76,23 @@ function safeCrop(value){
   }catch{return false;}
   return false;
 }
-function parseResponse(value,config,engine){
+// Treat model identity as an opaque, bounded identifier; no provider/model-specific UI logic.
+const validModelId=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9._-]{0,95}$/.test(value);
+function parseMetadata(value){
+  if(!object(value)||!object(value.phase)||!object(value.stock)||typeof value.phase.available!=='boolean'||
+     value.phase.diagnostic_only!==true||value.stock.available!==true||value.stock.diagnostic_only!==true||
+     !(value.phase.available?validModelId(value.phase.model_id):value.phase.model_id===null))throw new Error('invalid model status');
+  return value.phase;
+}
+function parseResponse(value,config,engine,metadata,legacy){
   if(!object(value)||value.engine!==engine||value.meter_id!==config.id||value.revision!==config.revision||value.reference_digest!==config.reference.digest||!Array.isArray(value.regions))throw new Error('invalid diagnostic result');
+  const old=legacy&&value.diagnostic_only===undefined&&value.model_id===undefined;
+  if(!old&&(value.diagnostic_only!==true||
+      (engine==='phase' ? !nullable(value.model_id,validModelId) : value.model_id!==null)||
+      (engine==='phase'&&metadata?.available&&value.model_id!==metadata.model_id)))throw new Error('invalid diagnostic model identity');
   const expected=[...config.digits.map(x=>({...x,kind:'digit'})),...config.dials.map(x=>({...x,kind:'dial'}))];
   if(value.regions.length!==expected.length||expected.length>23)throw new Error('invalid diagnostic regions');
-  return expected.map(region=>{
+  const regions=expected.map(region=>{
     const matches=value.regions.filter(r=>object(r)&&r.id===region.id&&r.kind===region.kind);
     if(matches.length!==1)throw new Error('invalid diagnostic region');
     const r=matches[0];
@@ -102,6 +120,9 @@ function parseResponse(value,config,engine){
     if(r.kind==='digit'&&r.polarity!==undefined&&![null,'dark_on_light','light_on_dark'].includes(r.polarity))throw new Error('invalid polarity');
     return r;
   });
+  if(!old&&engine==='phase'&&value.model_id===null&&regions.some(r=>r.kind==='digit'&&
+    (r.status==='candidate'||r.phase.adjacent!==null||r.phase.experimental_candidate!==null||r.phase.experimental_adjacent!==null)))throw new Error('missing phase model identity');
+  return {regions,modelId:old?null:value.model_id};
 }
 const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 export function recognitionDiagnostic({config,language='en',eligible=false,request,isCurrent=()=>true}){
@@ -111,27 +132,55 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
     node('p',t('Lokaler Test mit dem gespeicherten Referenzbild. Keine Messung, keine Übernahme eines Zählerstands.','Local test using the stored reference image. No measurement or reading is accepted.'),'muted small'));
   const button=node('button',t('Erkennung testen','Test recognition'));button.type='button';
   const ready=!!(eligible&&config?.reference&&config.calibration_status==='confirmed'&&config.confirmed_geometry_revision===config.geometry_revision&&config.digits?.length&&Array.isArray(config.dials));
-  button.disabled=!ready;
+  button.disabled=true;
   const outcome=node('div',undefined,'recognition-results');outcome.setAttribute('aria-live','polite');
   if(!ready)outcome.append(node('p',t('Speichere und bestätige zuerst die Geometrie.','Store and confirm geometry first.'),'muted'));
   const select=node('select');select.id='recognition-engine';
-  const phase=node('option',t('Kein KI-Modell ausgewählt','No AI model selected'));phase.value='phase';
+  const phase=node('option',t('Lokales Phasenmodell','Local phase model'));phase.value='phase';
   const stock=node('option',t('Tesseract (Vergleich)','Tesseract (comparison)'));stock.value='stock';
   select.append(phase,stock);select.value='phase';select.disabled=!ready;
   const label=node('label',t('Erkennungsmodell','Recognition engine'));label.htmlFor=select.id;
   const field=node('div',undefined,'field');field.append(label,select);
-  panel.append(field,button,outcome);
-  let pending=false,blocked=false;
-  select.addEventListener('change',()=>{if(!pending&&!blocked)outcome.replaceChildren();});
+  const modelStatus=node('div',undefined,'recognition-results');modelStatus.setAttribute('aria-live','polite');
+  const status=node('p',t('Modellstatus wird geladen.','Loading model status.'),'muted small');
+  modelStatus.append(status);
+  panel.append(field,modelStatus,node('p',t('Nur Diagnose. Nicht für bestätigte Messwerte oder die Veröffentlichung an Home Assistant qualifiziert.','Diagnostic only. Not qualified for accepted readings or Home Assistant publication.'),'muted small'),button,outcome);
+  let pending=false,blocked=false,metadata=null,statusLoading=true,legacy=false;
   const current=()=>panel.isConnected&&isCurrent();
+  const phaseReady=()=>!statusLoading&&(metadata?.available===true||legacy);
+  const refreshControls=()=>{select.disabled=!ready||pending||blocked;button.disabled=!ready||pending||blocked||statusLoading||(select.value==='phase'&&!phaseReady());};
+  function updateStatus(text,modelId=null){
+    status.textContent=text;
+    if(modelId!==null)modelStatus.append(node('p',t('Modell','Model')+': '+modelId,'muted small'));
+  }
+  select.addEventListener('change',()=>{if(!pending&&!blocked){outcome.replaceChildren();refreshControls();}});
+  // Model availability is read only; no automatic inference or switching to stock OCR.
+  // Defer until the panel has been attached to the active configuration.
+  queueMicrotask(async()=>{
+    if(!panel.isConnected)return;
+    try{
+      const value=await request('/api/v1/recognition-engine','GET');
+      if(!panel.isConnected)return;
+      metadata=parseMetadata(value);
+      updateStatus(metadata.available?t('Lokales Phasenmodell verfügbar','Local phase model available'):t('Lokales Phasenmodell nicht verfügbar','Local phase model unavailable'),metadata.model_id);
+    }catch(error){
+      if(!panel.isConnected)return;
+      // Older backends lack this GET endpoint; their explicit diagnostic remains usable.
+      legacy=error.status===404||error.status===405;
+      updateStatus(t('Modellstatus nicht verfügbar','Model status unavailable'));
+    }finally{statusLoading=false;if(panel.isConnected)refreshControls();}
+  });
+  refreshControls();
   button.addEventListener('click',async()=>{
-    if(!ready||pending||blocked||!current())return;
-    const engine=select.value;pending=true;button.disabled=true;select.disabled=true;outcome.replaceChildren(node('p',t('Erkennung läuft…','Testing recognition…'),'muted'));
+    if(!ready||pending||blocked||statusLoading||!current()||(select.value==='phase'&&!phaseReady()))return;
+    const engine=select.value,requestedMetadata=metadata,requestedLegacy=legacy;pending=true;refreshControls();outcome.replaceChildren(node('p',t('Erkennung läuft…','Testing recognition…'),'muted'));
     try{
       const response=await request(`/api/v1/meters/${encodeURIComponent(config.id)}/configuration/test-recognition`,'POST',{expected_revision:config.revision,reference_digest:config.reference.digest,engine});
       if(!current())return;
-      const regions=parseResponse(response,config,engine);
-      outcome.replaceChildren();let digits=0,dials=0;
+      const {regions,modelId}=parseResponse(response,config,engine,requestedMetadata,requestedLegacy);
+      outcome.replaceChildren();
+      if(modelId!==null)outcome.append(node('p',t('Ergebnismodell','Result model')+': '+modelId,'muted small'));
+      let digits=0,dials=0;
       for(const r of regions){
         const title=r.kind==='digit'?`${t('Ziffer','Digit')} ${++digits}`:`${t('Zeiger','Dial')} ${++dials}`;
         const row=node('article',undefined,'recognition-region');row.append(node('h3',title));
@@ -165,7 +214,7 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
         t('Erkennungstest nicht verfügbar.','Recognition test unavailable.');
       outcome.replaceChildren(node('p',message,'notice'));
     }}
-    finally{pending=false;if(current()){button.disabled=blocked;select.disabled=blocked;}}
+    finally{pending=false;if(current())refreshControls();}
   });
   return panel;
 }

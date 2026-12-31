@@ -1192,9 +1192,9 @@ function operationView(entry,wizard=false){
     paragraph(t("Überlauf nur bei exakt bekannter Grenze des Zählwerks aktivieren.","Allow rollover only with the exact known display wrap capacity."),"muted small"),
     !wizard?checkbox(t("Neuen manuellen Ausgangspunkt ausdrücklich speichern","Explicitly save a fresh manual baseline"),"refresh-baseline",o.refreshBaseline,v=>{change("refreshBaseline",v);if(v){change("confirmBaseline",true);const box=document.querySelector("#confirm-baseline");if(box)box.checked=true;}},!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)):null,
     !wizard?checkbox(t("Geplante Diagnosen aktivieren","Enable scheduled diagnostics"),"enable-acquisition",o.enabled,v=>change("enabled",v),!entry.config.source_id||entry.config.calibration_status!=="confirmed"||!entry.config.operation.baseline_confirmed||!!entry.config.operation.baseline_confirmation_error):null,
-    !wizard?paragraph(t("Kein KI-Modell ausgewählt. Geplante Erfassung speichert nur Diagnosen; keine bestätigten Messungen.","No AI model selected. Scheduled acquisition stores diagnostics only; no accepted readings."),"muted small"):null,
+    !wizard?paragraph(t("Geplante Erfassung speichert nur Diagnosen; keine bestätigten Messungen.","Scheduled acquisition stores diagnostics only; no accepted readings."),"muted small"):null,
     checkbox(t("In Home Assistant aufnehmen","Include in Home Assistant"),"include-ha",o.ha_included,v=>change("ha_included",v)),
-    paragraph(t("Die Aufnahme allein veröffentlicht nichts. MQTT wird separat aktiviert; ein Erkennungsmodell muss noch ausgewählt und an realen Zählern qualifiziert werden.","Inclusion alone publishes nothing. MQTT is enabled separately; a recognition model still needs to be selected and qualified on physical meters."),"muted small"));
+    paragraph(t("Die Aufnahme allein veröffentlicht nichts. MQTT wird separat aktiviert; die Erkennung muss noch an realen Zählern qualifiziert werden.","Inclusion alone publishes nothing. MQTT is enabled separately; recognition still needs to be qualified on physical meters."),"muted small"));
 }
 async function confirmGeometry(record,entry){
   if(state.mutation||!entry.loaded||!entry.image||entry.dirty.reference||entry.dirty.digits||entry.dirty.dials||
