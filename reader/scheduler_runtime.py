@@ -126,6 +126,7 @@ class _Evaluated:
     diagnostic: DiagnosticPair | None
     adapter_lease: Callable[[],bool] | None = None
     provenance: OperationalIdentity | None = None
+    accepted_digests: tuple[str,...] = ()
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -544,9 +545,13 @@ class AcquisitionRuntime:
         digests=tuple(o.image.digest for o in observations)
         previous=provisional if isinstance(provisional,_BoundProvisional) else None
         prior=previous.evidence if previous is not None and previous.lease() else None
-        if len(set(digests))!=len(digests) or (previous is not None and set(previous.digests).intersection(digests)):
+        if (len(set(digests))!=len(digests)
+                or (previous is not None and set(previous.digests).intersection(digests))
+                or (operational_mode and set(fence.accepted_digests).intersection(digests))):
             # New persistent capture IDs cannot make previously observed bytes
             # independent corroboration, even after qualification changes.
+            # The prior accepted V2 tuple is durable, not tied to runtime
+            # lifetime or the bounded retained diagnostic image files.
             decision=Decision(Status.REJECTED,Reason.REPLAY,fence.snapshot.watermark)
         else:
             clock_ok=_clock_continuous((prepared.started,*(o.sample for o in observations),completed))
@@ -600,7 +605,8 @@ class AcquisitionRuntime:
         # acceptance, never the independent diagnostic hint. Old generic
         # acceptance behavior deliberately remains unchanged.
         retained=diagnostic if decision.status!=Status.ACCEPTED or provenance is not None else None
-        result=_Evaluated(decision,completed,retained,commit_lease,provenance)
+        accepted_digests=digests if decision.status==Status.ACCEPTED and provenance is not None else ()
+        result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
@@ -611,9 +617,10 @@ class AcquisitionRuntime:
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
         evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
-        effective_lease=lease_check;provenance=None
+        effective_lease=lease_check;provenance=None;accepted_digests=()
         if isinstance(evaluation,_Evaluated):
             completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None;provenance=evaluation.provenance
+            accepted_digests=evaluation.accepted_digests
             if evaluation.adapter_lease is not None:
                 # Lock order is scheduler lifetime -> runtime adapter -> phase
                 # qualification. ReadingStore holds these only for final SQLite
@@ -633,4 +640,5 @@ class AcquisitionRuntime:
         async with self.image_slots if diagnostic is not None and self.image_slots is not None else nullcontext():
             return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
                                    failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic,
-                                   **({"provenance":provenance} if provenance is not None else {}))
+                                   **({"provenance":provenance} if provenance is not None else {}),
+                                   **({"accepted_digests":accepted_digests} if accepted_digests else {}))

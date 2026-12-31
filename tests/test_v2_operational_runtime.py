@@ -5,6 +5,7 @@ import tempfile
 import time
 import unittest
 from contextlib import nullcontext
+from dataclasses import dataclass
 from unittest.mock import patch
 
 import numpy as np
@@ -14,7 +15,7 @@ from reader.host_clock import HostClockSampler
 from reader.images import verify_jpeg
 from reader.model_package import OUTPUT_SHAPES,WindowModelSpec
 from reader.operational_identity import V2_OPERATIONAL_POLICY
-from reader.reading_store import ReadingStore
+from reader.reading_store import AttemptFence,ReadingStore
 from reader.scheduler_runtime import AcquisitionRuntime,WindowOperationalVision
 from reader.store import Store
 from reader.window_model import WindowDiagnosticModel
@@ -53,16 +54,26 @@ class EightDigitSession(SyntheticSession):
         return [outputs[name] for name in names]
 
 
+@dataclass(frozen=True)
+class ObservedFence(AttemptFence):
+    accepted_digests: tuple[str,...] = ()
+
+
 class ObservedStore(ReadingStore):
     """Record native decision+lease arguments without persisting simulated optical accuracy."""
     def __init__(self,store):
-        super().__init__(store);self.records=[];self.on_commit=None
+        super().__init__(store);self.records=[];self.on_commit=None;self.accepted_digests=()
+    def prepare(self,*args,**kwargs):
+        fence=super().prepare(*args,**kwargs)
+        return ObservedFence(**{**vars(fence),"accepted_digests":self.accepted_digests})
     def record(self,fence,decision,*,lease_check,**kwargs):
         if self.on_commit:self.on_commit()
         guard=getattr(lease_check,'guard',None)
         with guard() if callable(guard) else nullcontext():
             allowed=lease_check()
             self.records.append((fence,decision,allowed,kwargs))
+            if allowed and decision is not None and decision.status==Status.ACCEPTED:
+                self.accepted_digests=kwargs["accepted_digests"]
             return allowed
 
 
@@ -71,7 +82,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
         self.store=Store(Path(tmp.name)/'synthetic.sqlite3');self.store.initialize()
         self.store.create_source(SOURCE,'Synthetic','http://192.168.10.2/image',None,None)
-        self.images=[synthetic(i) for i in range(4)]
+        self.images=[synthetic(i) for i in range(7)]
         self.config=self.store.create_setup(METER,'Synthetic',SOURCE,0,self.images[0],
                         {'quarter_turns':0,'fine_millidegrees':0},DIGITS,[],OP)
         self.readings=ObservedStore(self.store);self.readings.initialize()
@@ -80,14 +91,14 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
         self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
 
-    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,revoke=False,close_model=False):
+    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,revoke=False,close_model=False,frame_indexes=(1,2,3)):
         session=EightDigitSession(disagree=disagree,transition=transition)
         artifact=b'synthetic-test-no-real-weights';spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
         model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
         with self.assertRaises(ValueError):WindowOperationalVision(model)
         calls=[]
         async def capture(source):
-            self.assertEqual(source['id'],SOURCE);calls.append(source['id']);return self.images[1 if duplicate else len(calls)]
+            self.assertEqual(source['id'],SOURCE);calls.append(source['id']);return self.images[1 if duplicate else frame_indexes[len(calls)-1]]
         # Only the test temporarily substitutes the verified model identity
         # capability. Production never enables the injected model/session.
         with patch('reader.scheduler_runtime.operational_model_supported',side_effect=lambda m:m is model and m.available):
@@ -101,9 +112,10 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             runtime=AcquisitionRuntime(self.store,self.readings,capture=capture,recognize=vision,
                                        clock=self.clock,sample=self.clock.sample if untrusted_clock else self.sampler)
             try:
+                before=len(self.readings.records)
                 await runtime.refresh();runtime.scheduler.dispatch_due();await runtime.scheduler.wait_idle()
-                self.assertEqual(len(calls),3);self.assertEqual(len(self.readings.records),1)
-                return self.readings.records[0]
+                self.assertEqual(len(calls),3);self.assertEqual(len(self.readings.records),before+1)
+                return self.readings.records[-1]
             finally:await runtime.scheduler.close();model.close()
 
     async def test_complete_static_burst_retains_actual_last_observation_and_provenance(self):
@@ -111,13 +123,30 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
         self.assertEqual((decision.accepted.raw_ml,decision.accepted.total_ml),(1000,1000))
         self.assertEqual(record['provenance'],V2_OPERATIONAL_POLICY)
-        self.assertEqual(record['diagnostic'].original,self.images[-1]);self.assertIsNone(record['diagnostic'].optical_hint)
+        self.assertEqual(record['diagnostic'].original,self.images[3]);self.assertIsNone(record['diagnostic'].optical_hint)
         self.assertTrue(all(c.registration_gate and c.minimum_confidence_ppm is None and c.alignment_ppm is None for c in decision.candidates))
 
     async def test_new_complete_id_cannot_turn_duplicate_jpeg_into_independent_evidence(self):
         _,decision,_,record=await self.execute(duplicate=True)
         self.assertEqual((decision.status,decision.reason),(Status.REJECTED,Reason.REPLAY))
         self.assertNotIn('provenance',record);self.assertIsNone(record['diagnostic'].optical_hint)
+
+    async def test_prior_accepted_jpeg_overlap_survives_runtime_reconstruction(self):
+        _,decision,allowed,record=await self.execute()
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(record["accepted_digests"],tuple(self.images[i].digest for i in (1,2,3)))
+        # Every execute constructs a fresh runtime and adapter; only the
+        # store-provided last accepted digest tuple survives. One exact
+        # overlap among otherwise independent frames must reject.
+        self.clock.advance(5);self.sampler()
+        _,decision,allowed,record=await self.execute(frame_indexes=(3,4,5))
+        self.assertTrue(allowed);self.assertEqual((decision.status,decision.reason),(Status.REJECTED,Reason.REPLAY))
+        self.assertNotIn("provenance",record);self.assertNotIn("accepted_digests",record)
+        self.assertIsNone(record["diagnostic"].optical_hint)
+        self.clock.advance(5);self.sampler()
+        _,decision,allowed,record=await self.execute(frame_indexes=(4,5,6))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(record["accepted_digests"],tuple(self.images[i].digest for i in (4,5,6)))
 
     async def test_injected_verified_sample_is_not_operational_host_qualification(self):
         _,decision,_,record=await self.execute(untrusted_clock=True)
