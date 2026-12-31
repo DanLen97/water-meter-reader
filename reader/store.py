@@ -177,8 +177,12 @@ class Store:
                 from .reading_store import create_last_center_evidence_table
                 create_last_center_evidence_table(db)
                 version = 11
-                db.execute("PRAGMA user_version = 11")
-            elif version != 11:
+            if version == 11:
+                from .learning_store import create_learning_tables
+                create_learning_tables(db)
+                version = 12
+                db.execute("PRAGMA user_version = 12")
+            elif version != 12:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):

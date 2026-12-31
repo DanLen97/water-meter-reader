@@ -131,14 +131,16 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
         self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
 
-    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10,missing_call=3,missing_place=7,disagree_place=7):
+    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10,missing_call=3,missing_place=7,disagree_place=7,on_capture=None,wait_digit_only=False):
         session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous,weak_place=weak_place,missing_call=missing_call,missing_place=missing_place,disagree_place=disagree_place)
         artifact=b'synthetic-test-no-real-weights';spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
         model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
         with self.assertRaises(ValueError):WindowOperationalVision(model)
         calls=[]
         async def capture(source):
-            self.assertEqual(source['id'],SOURCE);calls.append(source['id']);return self.images[1 if duplicate else frame_indexes[len(calls)-1]]
+            self.assertEqual(source['id'],SOURCE);calls.append(source['id'])
+            if on_capture is not None:on_capture(len(calls))
+            return self.images[1 if duplicate else frame_indexes[len(calls)-1]]
         # Only the test temporarily substitutes the verified model identity
         # capability. Production never enables the injected model/session.
         with patch('reader.scheduler_runtime.operational_model_supported',side_effect=lambda m:m is model and m.available):
@@ -156,11 +158,77 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 before=len(self.readings.records)
                 await runtime.refresh();runtime.scheduler.dispatch_due();await runtime.scheduler.wait_idle()
                 self.assertEqual(len(calls),self.store.get_configuration(METER)['operation']['frames_per_attempt']);self.assertEqual(len(self.readings.records),before+1)
-                if wait_optional:self.assertTrue(await asyncio.to_thread(runtime._digit_detail_idle.wait,3))
+                if wait_optional or wait_digit_only:
+                    self.assertTrue(await asyncio.to_thread(runtime._digit_detail_idle.wait,3))
+                if wait_optional:
+                    self.assertTrue(await asyncio.to_thread(runtime._learning_idle.wait,3))
                 return self.readings.records[-1]
             finally:
-                if wait_optional:runtime.stop_digit_evidence()
+                if wait_optional:
+                    runtime.stop_digit_evidence();runtime.stop_learning()
                 await runtime.scheduler.close();model.close()
+
+    async def test_learning_actual_postcommit_native_capture_and_distinct_normal_totals(self):
+        from reader.learning_store import LearningStore
+        self.readings=CommittingStore(self.store)
+        learning=LearningStore(self.store)
+        self.assertFalse(learning.snapshot(METER)["enabled"])
+        learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute()
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        example=learning.snapshot(METER)["examples"][0]
+        self.assertEqual(example["sha256"],self.images[3].digest)
+        self.assertEqual(learning.image(METER,example["id"]),self.images[3])
+        self.assertEqual(example["status"],"pending");self.assertIsNone(example["label_m3"])
+        self.assertEqual(example["suggested_raw_m3"],"0.001")
+        self.clock.advance(5);self.sampler()
+        fence,decision,allowed,_=await self.execute(frame_indexes=(4,5,6))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        # Identical confirmed cumulative total, distinct JPEGs: no repeated
+        # normal sample; neither mandatory acceptance nor prior sample changed.
+        self.assertEqual(learning.snapshot(METER)["examples"],[example])
+        self.assertEqual(self.readings.last_accepted(METER).observation_id,fence.observation_id)
+
+    async def test_learning_opt_in_token_prevents_mid_attempt_enable_and_aba(self):
+        from reader.learning_store import LearningStore
+        self.readings=CommittingStore(self.store)
+        learning=LearningStore(self.store)
+        def enable(index):
+            if index==1:learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute(on_capture=enable)
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(learning.snapshot(METER)["examples"],[])
+        self.clock.advance(5);self.sampler()
+        def toggle(index):
+            if index==1:
+                learning.configure(METER,1,False);learning.configure(METER,2,True)
+        fence,decision,allowed,_=await self.execute(frame_indexes=(4,5,6),on_capture=toggle)
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertEqual(learning.snapshot(METER)["examples"],[])
+
+    async def test_learning_slow_worker_does_not_block_next_durable_attempt(self):
+        from reader.learning_store import LearningStore
+        self.readings=CommittingStore(self.store)
+        LearningStore(self.store).configure(METER,0,True)
+        entered=threading.Event();release=threading.Event();finished=threading.Event()
+        calls=[]
+        def slow(*args,**kwargs):
+            calls.append(1);entered.set()
+            try:release.wait(5);raise RuntimeError("synthetic learning failure")
+            finally:finished.set()
+        try:
+            with patch("reader.scheduler_runtime.LearningStore.collect",side_effect=slow):
+                fence,decision,allowed,_=await self.execute(wait_optional=False,wait_digit_only=True,record_timeout=1)
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+                self.assertTrue(await asyncio.to_thread(entered.wait,2))
+                self.clock.advance(5);self.sampler()
+                fence,decision,allowed,_=await self.execute(frame_indexes=(4,5,6),wait_optional=False,wait_digit_only=True,record_timeout=1)
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+                self.assertEqual(self.readings.last_accepted(METER).observation_id,fence.observation_id)
+                self.assertEqual(calls,[1])
+        finally:
+            release.set();await asyncio.to_thread(finished.wait,3)
+        self.assertEqual(LearningStore(self.store).snapshot(METER)["examples"],[])
 
     def append(self,real,fence,record):
         return real.append_digit_evidence(fence,record["diagnostic"],record.get("accepted_digests",()),

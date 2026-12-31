@@ -52,3 +52,6 @@
 !reader/window_operational.py
 !reader/host_clock.py
 !water_meter_reader/start.py
+!reader/learning_store.py
+!reader/learning_export.py
+!web/learning.mjs

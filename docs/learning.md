@@ -1,0 +1,73 @@
+# Local learning queue and export
+
+Learning is per-meter opt-in, disabled by default (including upgraded databases).
+It is a private local review queue, not a model training or measurement control
+feature. Enabling it does not start acquisition, change baseline or resolution,
+enable Home Assistant, download models or change any recognition gate. Configure
+acquisition separately. No training or automatic model upgrade runs on Reader.
+
+## Collection and storage
+
+Only a newly recorded attempt with an existing retained original JPEG is eligible.
+One actual original (at most the last captured frame of the attempt) is retained;
+there are no additional camera requests or reconstructed images. Collection
+captures the enabled setting revision before acquisition, then independently
+checks that the same setting, configuration, acquisition/calibration identity,
+and exact original still exist after the mandatory reading transaction commits.
+A paused, re-enabled, replaced or pruned parent is not copied. The separate
+process-wide nonwaiting daemon (one reserve, one-second optional deadline, no
+queue) can skip if busy; it never gates accepted reading, next schedule or MQTT.
+
+The queue retains difficult/rejected/provisional/failed/context-assisted
+attempts and up to 40 distinct normal accepted cumulative totals per meter.
+Exact original SHA-256 and attempt identities are deduplicated per meter.
+The learning queue is capped at 200 examples per meter and 64 MiB total original
+JPEG bytes across meters; full or insufficient budget skips a new example, with
+no silent eviction, even if the existing examples are pending. Existing ordinary
+diagnostic retention remains unchanged. Learning copies survive ordinary history
+pruning; explicit example deletion or confirmed meter deletion removes them.
+A setting toggle does not delete prior learning examples. Schema v12 is additive
+and does not backfill images.
+
+Only the original JPEG, exact digest/dimensions, capture sequence and actual
+host timestamp (with clock-verification flag), completed attempt time and
+bounded reason, source attempt identity, explicit acquisition/calibration hashes
+and the whitelisted captured display geometry are stored. Geometry contains
+reference digest/dimensions, orientation, digit/dial geometry and exact region
+weights/resolution; no source URL, credentials, meter name or operation state.
+The raw suggestion, when available, is from the exact complete native accepted
+last-image candidate or an existing exact-pair optical hint; it is not a label
+or an acceptance claim. Context-supported and absent-last-center evidence do
+not become automatic suggestions. Every example begins pending with no label.
+
+## Review and export
+
+Explicit human confirmation/correction labels the **raw display value**, not the
+cumulative accepted total or consumed volume. The value is an exact nonnegative
+decimal within the captured display range and on its captured resolution lattice.
+Marking uncertain clears the label. Settings and each example have independent
+revision/CAS checks. Example deletion requires confirmation and revision;
+bulk deletion, if used, is exact selected confirmed IDs and revisions atomically,
+not an implicit "delete everything exported" command.
+
+The scoped read-only ZIP contains only confirmed examples, intact original JPEGs
+and versioned manifest JSONL with their exact hashes, confirmed labels and
+whitelisted captured metadata. The archive is built in bounded private temporary
+storage, not one whole ZIP in RAM; one concurrent export, no background upload.
+Download never deletes, marks exported or edits examples. It contains private
+images: handle it locally and share only with explicit owner authorization.
+Training, dataset split and model publication are intentionally separate work.
+
+## Local API
+
+- GET /api/v1/meters/{id}/learning/status — lightweight enabled/revision, pending count and usage
+- GET /api/v1/meters/{id}/learning — same status plus bounded example metadata
+- PATCH /api/v1/meters/{id}/learning — expected_revision and enabled
+- PATCH /api/v1/meters/{id}/learning/examples/{example_id}/label — expected_revision, confirmed/uncertain status, raw label_m3 or null
+- DELETE /api/v1/meters/{id}/learning/examples/{example_id} — expected_revision and confirm_delete true
+- POST /api/v1/meters/{id}/learning/delete-confirmed — confirm_delete true and exact list examples [{id,expected_revision}]
+- GET /api/v1/meters/{id}/learning/examples/{example_id}/image — same-meter original JPEG
+- GET /api/v1/meters/{id}/learning/export — confirmed originals and manifest ZIP
+
+Existing local/HA ingress access, Host and mutation protections apply; all responses
+are no-store. No example is a reading or a Home Assistant measurement.
