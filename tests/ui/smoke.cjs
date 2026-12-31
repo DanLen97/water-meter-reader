@@ -1549,6 +1549,26 @@ test('manual update uses the guarded acquisition endpoint from the actual overvi
 });
 
 
+test('manual update has a readable beside-readout layout with wider translated fonts and stacks without clipping on narrow screens',async()=>{
+  for(const [width,language] of [[1200,'de-DE'],[320,'de-DE'],[1200,'en-US']])await withPage(width,language,async({page,calls,manualCalls})=>{
+    const action=page.locator('.reading-update'),readout=page.locator('.readout');await action.waitFor();
+    // Stress wider font metrics independent of the platform font fallback.
+    await action.evaluate(el=>{el.style.fontSize='18px';});assert.equal(await action.evaluate(el=>getComputedStyle(el).fontSize),'18px');
+    const {row,button,value,clipped}=await page.locator('.readout-actions').evaluate(el=>{
+      const rect=e=>{const r=e.getBoundingClientRect();return {x:r.x,y:r.y,right:r.right,bottom:r.bottom,width:r.width};};
+      const button=el.querySelector('.reading-update');return {row:rect(el),button:rect(button),value:rect(el.querySelector('.readout')),clipped:el.scrollWidth>el.clientWidth+1||button.scrollWidth>button.clientWidth+1};
+    });
+    assert(!clipped,'translated update label must never clip or overflow');
+    assert(button.right<=row.right+1&&value.right<=row.right+1);
+    if(width===1200){
+      assert(value.width>=120,'button must not squeeze the empty readout into a narrow text column');
+      assert(button.x>=value.right&&Math.abs(button.y-value.y)<40,'manual action should stay beside the desktop readout');
+    }else assert(button.y>=value.bottom-1,'narrow viewport may stack the update action beneath the readout');
+    await action.focus();assert.equal(await action.evaluate(el=>el===document.activeElement),true);
+    assert.equal(await action.isEnabled(),true);assert.equal(calls.length+manualCalls.length,0);
+  },{ingress:true,acquisitionEnabled:true});
+});
+
 test('reference proposals appear above the full preview in guided setup and independent editing at desktop and mobile widths',async()=>{
   for(const width of [1200,320])await withPage(width,'en-US',async({page,calls})=>{
     const assertAbove=async()=>{
