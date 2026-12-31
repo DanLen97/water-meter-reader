@@ -10,6 +10,8 @@ const web = path.resolve(__dirname, "../../web");
 const testJpeg=Buffer.from("/9j/4AAQSkZJRgABAQAAAQABAAD/4gHYSUNDX1BST0ZJTEUAAQEAAAHIAAAAAAQwAABtbnRyUkdCIFhZWiAH4AABAAEAAAAAAABhY3NwAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAQAA9tYAAQAAAADTLQAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAlkZXNjAAAA8AAAACRyWFlaAAABFAAAABRnWFlaAAABKAAAABRiWFlaAAABPAAAABR3dHB0AAABUAAAABRyVFJDAAABZAAAAChnVFJDAAABZAAAAChiVFJDAAABZAAAAChjcHJ0AAABjAAAADxtbHVjAAAAAAAAAAEAAAAMZW5VUwAAAAgAAAAcAHMAUgBHAEJYWVogAAAAAAAAb6IAADj1AAADkFhZWiAAAAAAAABimQAAt4UAABjaWFlaIAAAAAAAACSgAAAPhAAAts9YWVogAAAAAAAA9tYAAQAAAADTLXBhcmEAAAAAAAQAAAACZmYAAPKnAAANWQAAE9AAAApbAAAAAAAAAABtbHVjAAAAAAAAAAEAAAAMZW5VUwAAACAAAAAcAEcAbwBvAGcAbABlACAASQBuAGMALgAgADIAMAAxADb/2wBDAAMCAgMCAgMDAwMEAwMEBQgFBQQEBQoHBwYIDAoMDAsKCwsNDhIQDQ4RDgsLEBYQERMUFRUVDA8XGBYUGBIUFRT/2wBDAQMEBAUEBQkFBQkUDQsNFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBQUFBT/wAARCAADAAQDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAj/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFAEBAAAAAAAAAAAAAAAAAAAAB//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AJ3AIYvf/9k=","base64");
 const initial = {id:"11111111-1111-4111-8111-111111111111",name:"Hauptwasserzähler",mode:"demo",baseline_m3:"124.683",source_id:null};
 async function fixture(options={}) {
+  const prefix=options.ingress||process.env.WMR_TEST_INGRESS==='1'?'/api/hassio_ingress/synthetic-test-mount':'';
+  const requests=[],escaped=[];
   const meterRecords = new Map(options.empty?[]:[[initial.id,{...initial}]]);
   if(options.second)meterRecords.set("66666666-6666-4666-8666-666666666666",{id:"66666666-6666-4666-8666-666666666666",name:"Second meter",mode:"demo",baseline_m3:null,source_id:null});
   const references=new Map();let referenceReadbackError=null;
@@ -32,6 +34,12 @@ async function fixture(options={}) {
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
+    if(prefix&&!url.pathname.startsWith(prefix+'/')){
+      escaped.push(url.pathname);return reply(404,{error:'outside_ingress'});
+    }
+    if(prefix)url.pathname=url.pathname.slice(prefix.length);
+    requests.push({method:req.method,path:url.pathname,query:url.search,intent:req.headers['x-wmr-intent']});
+    if(['POST','PATCH','PUT','DELETE'].includes(req.method)&&req.headers['x-wmr-intent']!=='same-origin')return reply(403,{error:'missing_intent'});
     res.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     if(url.pathname==='/api/v1/recognition-engine'&&req.method==='GET'&&options.modelStatus){
       const available=phaseResult!=='unavailable';
@@ -169,7 +177,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -181,10 +189,11 @@ async function withPage(width,language,run,fixtureOptions={}){
     page.setDefaultTimeout(5000); const errors=[],external=[];
     page.on("pageerror",error=>errors.push(String(error)));
     await page.route("**/*",route=>{if(route.request().url().startsWith(f.origin+"/"))return route.continue();/* Windows antivirus may inject this URL into an HTTP document. Abort it too; only omit the known host from application-initiated URL assertions. */ if(!(process.platform==="win32"&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==="1"&&new URL(route.request().url()).hostname==="me.kis.v2.scr.kaspersky-labs.com"))external.push(route.request().url());return route.abort();});
-    await page.goto(f.origin+"/");
+    await page.goto(f.origin+f.prefix+"/"+(fixtureOptions.indexPath?"index.html":""));
     await run({page,...f});
     assert.deepEqual(errors,[]);
     assert.deepEqual(external,[]);
+    assert.deepEqual(f.escaped,[],"requests must not escape the ingress mount");
     assert((await page.evaluate(()=>document.documentElement.scrollWidth))<=width+1,"unexpected horizontal overflow");
   }finally{await browser.close();await f.close();}
 }
@@ -1182,4 +1191,35 @@ test('MQTT acknowledged status is not a live-connectivity claim, draft secrets a
     await page.getByRole('tab',{name:'Configuration',exact:true}).click();
     assert.equal(await page.getByLabel('Include in Home Assistant').isChecked(),false);
   },{haSettings:{revision:4,enabled:true,url:'mqtts://[fd00::1]',has_credentials:true,cleanup_pending:5,status:'ready'}});
+});
+
+
+test('ingress index document keeps assets, reading requests, diagnostic images and mutations under its authenticated mount',async()=>{
+  const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
+  const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
+  await withPage(320,'en-US',async({page,calls,requests,prefix})=>{
+    assert.equal(new URL(page.url()).pathname,prefix+'/index.html');
+    await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+    await page.getByRole('tab',{name:'History',exact:true}).click();
+    await page.getByRole('button',{name:'Show diagnostic images'}).click();
+    for(const label of ['Original image','Recognition overlay']){
+      const image=page.getByRole('img',{name:label});
+      await image.scrollIntoViewIfNeeded();
+      assert.deepEqual(await image.evaluate(async img=>{await img.decode();return [img.naturalWidth,img.naturalHeight];}),[4,3]);
+      const src=new URL(await image.getAttribute('src'));
+      assert.equal(src.origin,new URL(page.url()).origin);
+      assert(src.pathname.startsWith(prefix+'/api/v1/meters/'));
+    }
+    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+    await page.getByRole('button',{name:'1 Image source',exact:true}).click();
+    await page.getByLabel('Meter name',{exact:true}).fill('Ingress water meter');
+    await page.getByRole('button',{name:'Save assignment',exact:true}).click();
+    await page.getByText('Camera assignment saved.',{exact:true}).waitFor();
+    assert.equal(calls.length,1);
+    assert(requests.some(r=>r.path==='/styles.css'));
+    assert(requests.some(r=>r.path==='/app.js'));
+    assert(requests.some(r=>r.path==='/reading-history.mjs'));
+    assert(requests.some(r=>r.path.endsWith('/history')&&r.query==='?limit=100'));
+    assert(requests.some(r=>r.method==='PATCH'&&r.intent==='same-origin'));
+  },{ingress:true,indexPath:true,readingData:{accepted,attempt}});
 });

@@ -49,7 +49,7 @@ export const reasonText=(reason,language='en')=>(Object.hasOwn(reasons,reason)?r
 const statusLabels={accepted:['Bestätigt','Accepted'],rejected:['Abgelehnt','Rejected'],provisional:['Weitere Bestätigung nötig','Provisional'],failed:['Fehlgeschlagen','Failed']};
 const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 function control(label,action){const b=node('button',label);b.type='button';b.addEventListener('click',action);return b;}
-export function readingPanel({meterId,language='en',history=false,request,isCurrent=()=>true}){
+export function readingPanel({meterId,language='en',history=false,request,resourceUrl,isCurrent=()=>true}){
   const t=(de,en)=>language==='de'?de:en;
   const panel=node('div',undefined,'content reading-panel');
   const heading=node('div',undefined,'history-heading');
@@ -72,7 +72,7 @@ export function readingPanel({meterId,language='en',history=false,request,isCurr
         const figure=node('figure',undefined,'attempt-image');const img=node('img');img.alt=label;
         img.loading='lazy';img.addEventListener('error',()=>figure.replaceChildren(node('p',t('Bild nicht mehr verfügbar.','Image no longer available.'),'muted small')),{once:true});
         figure.append(node('figcaption',label),img);area.append(figure);
-        img.src=path+'/attempts/'+encodeURIComponent(attempt.observation_id)+'/diagnostic/'+kind;
+        img.src=resourceUrl(path+'/attempts/'+encodeURIComponent(attempt.observation_id)+'/diagnostic/'+kind);
       }
     });area.append(open);return area;
   }

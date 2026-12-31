@@ -1,10 +1,21 @@
 "use strict";
 import {orientationFrame,reprojectGeometry,pointFromClient,moveRegion,resizeRegion,
   appendRegion,replaceRegion,removeRegion,reorderRegion,setDialPoint,dialCalibrationValid,regionInsideSource,jpegHeaderDimensions,coordinateUnit}
-  from "/calibration-geometry.mjs";
-import {recognitionDiagnostic} from "/recognition-diagnostic.mjs";
-import {readingPanel,resumeReview} from "/reading-history.mjs";
+  from "./calibration-geometry.mjs";
+import {recognitionDiagnostic} from "./recognition-diagnostic.mjs";
+import {readingPanel,resumeReview} from "./reading-history.mjs";
 
+// The module's directory is the authenticated ingress mount (or "/" standalone).
+// Only resolve internal, app-owned API route strings; never use forwarded headers,
+// camera URLs, backend-provided URLs, or external origins to determine the mount.
+const appBase=new URL(".",import.meta.url);
+function appUrl(path){
+  if(typeof path!=="string"||!/^\/api\/v1\/[a-zA-Z0-9_/-]+(?:\?[a-zA-Z0-9_=&-]+)?$/.test(path))throw new Error("invalid internal API path");
+  const url=new URL(path.slice(1),appBase);
+  if(url.origin!==location.origin||!url.pathname.startsWith(appBase.pathname))throw new Error("invalid API mount");
+  return url.href;
+}
+const intentHeaders=method=>method==="GET"||method==="HEAD"?{}:{"X-WMR-Intent":"same-origin"};
 const API = "/api/v1/meters";
 const maxMillilitres = 9223372036854775807n;
 const header = document.querySelector("#header");
@@ -70,8 +81,8 @@ async function request(path, method = "GET", data, signal) {
   if(signal?.aborted)cancel();else signal?.addEventListener("abort",cancel,{once:true});
   const timeout=setTimeout(cancel,data?.reference_jpeg_base64?25000:path.endsWith("/configuration/test-recognition")?13000:10000);
   try{
-    const response=await fetch(path,{method,signal:controller.signal,mode:"same-origin",credentials:"same-origin",redirect:"error",cache:"no-store",
-      headers:{"Accept":"application/json",...(data !== undefined ? {"Content-Type":"application/json"} : {})},
+    const response=await fetch(appUrl(path),{method,signal:controller.signal,mode:"same-origin",credentials:"same-origin",redirect:"error",cache:"no-store",
+      headers:{"Accept":"application/json",...intentHeaders(method),...(data !== undefined ? {"Content-Type":"application/json"} : {})},
       ...(data !== undefined ? {body:JSON.stringify(data)} : {})
     });
     if(!response.ok){const error=new Error("API "+response.status);error.status=response.status;throw error;}
@@ -176,10 +187,10 @@ function meterNavigation() {
   return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
 }
 function overviewView(record) {
-  return readingPanel({meterId:record.id,language,request,isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
+  return readingPanel({meterId:record.id,language,request,resourceUrl:appUrl,isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
 }
 function historyView(record) {
-  return readingPanel({meterId:record.id,language,history:true,request,isCurrent:()=>state.page==='meter'&&state.tab==='history'&&state.record?.id===record.id});
+  return readingPanel({meterId:record.id,language,history:true,request,resourceUrl:appUrl,isCurrent:()=>state.page==='meter'&&state.tab==='history'&&state.record?.id===record.id});
 }
 function baselineInput(value) {
   return value === null ? "" : language === "de" ? value.replace(".",",") : value;
@@ -426,8 +437,8 @@ function cameraErrorText(code) {
 async function imageExchange(path,{method="GET",body,headers={},expectNoContent=false}={}) {
   const controller=new AbortController(),timeout=setTimeout(()=>controller.abort(),15000);
   try{
-    const response=await fetch(path,{method,signal:controller.signal,mode:"same-origin",credentials:"same-origin",redirect:"error",cache:"no-store",
-      headers:{Accept:"image/jpeg, application/json",...headers},...(body!==undefined?{body}:{})});
+    const response=await fetch(appUrl(path),{method,signal:controller.signal,mode:"same-origin",credentials:"same-origin",redirect:"error",cache:"no-store",
+      headers:{Accept:"image/jpeg, application/json",...headers,...intentHeaders(method)},...(body!==undefined?{body}:{})});
     if(!response.ok){
       let code;
       try{const data=await response.json();if(cameraErrors.has(data?.code))code=data.code;}catch{/* Unrecognized response is not displayed. */}
