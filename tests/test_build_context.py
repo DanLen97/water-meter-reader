@@ -53,6 +53,8 @@ PUBLIC_BUILD_FILES = {
     "reader/phase_carry.py",
     "reader/phase_runtime.py",
     "reader/model_package.py",
+    "reader/phase_model.py",
+    "reader/phase_model_worker.py",
     "reader/window_model.py",
     "reader/window_worker.py",
     "reader/operational_identity.py",

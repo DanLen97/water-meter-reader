@@ -9,6 +9,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from statistics import median
+from typing import Protocol
 
 from PIL import Image
 
@@ -36,6 +37,10 @@ class AngleEvidence:
     band_support: tuple[float,...]
     peak_width_deg: float
     glare_fraction: float
+
+class PointerAngleEngine(Protocol):
+    def __call__(self, image: Image.Image, center: tuple[float,float]) -> AngleEvidence:
+        """Provide angle evidence only, never a meter value or history-based guess."""
 
 @dataclass(frozen=True)
 class DialObservation:
@@ -150,14 +155,34 @@ def map_angle(angle: AngleEvidence, calibration: DialCalibration) -> DialObserva
     value=min(bins-1,math.floor(phase/cell))*resolution
     return DialObservation(angle,zero,calibration.clockwise,phase,value,"candidate")
 
-def recognize_dial(image: Image.Image, calibration: DialCalibration) -> DialObservation:
+def recognize_dial(image: Image.Image, calibration: DialCalibration, *,
+                   angle_engine: PointerAngleEngine = detect_angle) -> DialObservation:
     """Read candidate from a confirmed oriented crop without I/O or history."""
     if not isinstance(image,Image.Image) or image.mode!="RGB":
         raise ValueError("RGB dial crop required")
     zx,zy=_point(calibration.zero)
     if not -.5<=zx<=image.width-.5 or not -.5<=zy<=image.height-.5:
         raise ValueError("Zero outside dial crop")
-    return map_angle(detect_angle(image,calibration.center),calibration)
+    cx,cy=_point(calibration.center)
+    if min(cx,cy,image.width-1-cx,image.height-1-cy)<32 or max(image.size)>512:
+        raise ValueError("Unsupported dial crop or center")
+    angle=angle_engine(image,calibration.center)
+    if not isinstance(angle, AngleEvidence):
+        raise ValueError("Invalid pointer angle evidence")
+    numeric=(angle.peak_contrast,angle.competing_peak,angle.peak_width_deg,angle.glare_fraction)
+    if (any(type(v) not in (int,float) or not math.isfinite(v) for v in numeric)
+            or not isinstance(angle.band_support,tuple) or len(angle.band_support)!=3
+            or any(type(v) not in (int,float) or not math.isfinite(v) or not 0<=v<=1 for v in angle.band_support)
+            or not isinstance(angle.reason,str) or not 1<=len(angle.reason)<=80
+            or not 0<=angle.glare_fraction<=1 or not 0<=angle.peak_width_deg<=360
+            or (angle.detected_angle_deg is not None and
+                (type(angle.detected_angle_deg) not in (int,float) or not math.isfinite(angle.detected_angle_deg)
+                 or not 0<=angle.detected_angle_deg<360))
+            or (angle.uncertainty_deg is not None and
+                (type(angle.uncertainty_deg) not in (int,float) or not math.isfinite(angle.uncertainty_deg)
+                 or not 0<=angle.uncertainty_deg<=180))):
+        raise ValueError("Invalid pointer angle evidence")
+    return map_angle(angle,calibration)
 
 @dataclass(frozen=True)
 class DialBatch:
