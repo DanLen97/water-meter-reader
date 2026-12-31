@@ -151,7 +151,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                window_model: WindowDiagnosticModel | None = None,
                recognition_timeout_seconds: float = 10,
                start_scheduler: bool = True, scheduled_capture=None,
-               scheduled_recognize=None, scheduled_sample=system_sample) -> FastAPI:
+               scheduled_recognize=None, scheduled_sample=system_sample, scheduled_grid_wall_ns=time.time_ns) -> FastAPI:
     store = Store(Path(database if database is not None else
                        os.environ.get("WMR_DATABASE", "data/reader.sqlite3")))
 
@@ -175,7 +175,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     # other packages and manual diagnostics never authorize production output.
     owns_window_model = window_model is None and phase_engine is None
     normal_acquisition=(owns_window_model and start_scheduler and scheduled_capture is None
-                        and scheduled_recognize is None and scheduled_sample is system_sample)
+                        and scheduled_recognize is None and scheduled_sample is system_sample
+                        and scheduled_grid_wall_ns is time.time_ns)
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
@@ -249,7 +250,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             if start_scheduler:
                 runtime=AcquisitionRuntime(store,readings,
                     capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
-                    recognize=recognize,sample=sample,image_slots=image_slots,vision_slots=proposal_slots)
+                    recognize=recognize,sample=sample,image_slots=image_slots,vision_slots=proposal_slots,
+                    grid_wall_ns=scheduled_grid_wall_ns)
                 await refresh_runtime()
                 task=asyncio.create_task(runtime.scheduler.run())
                 reconcile_task=asyncio.create_task(reconcile_periodically())
@@ -542,8 +544,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if not enabled:status=ScheduleStatus("paused")
         elif current is None or result["resume_required"]:status=ScheduleStatus("unavailable")
         else:status=current.scheduler.schedule_status(meter_id,revision)
-        try:host_utc_ms=time.time_ns()//1_000_000
-        except (OSError,OverflowError):host_utc_ms=None
+        try:
+            wall_ns=(scheduled_grid_wall_ns if scheduled_grid_wall_ns is not None else time.time_ns)()
+            host_utc_ms=wall_ns//1_000_000 if type(wall_ns) is int else None
+        except Exception:host_utc_ms=None
         result["schedule"]=status.display(host_utc_ms)
         return result
 

@@ -356,7 +356,7 @@ def _clock_continuous(samples):
 class AcquisitionRuntime:
     def __init__(self,store,readings:ReadingStore,*,capture,recognize,clock:Clock|None=None,sample=system_sample,
                  image_slots:asyncio.Semaphore|None=None,vision_slots:asyncio.Semaphore|None=None,
-                 limits:SchedulerLimits|None=None):
+                 limits:SchedulerLimits|None=None,grid_wall_ns:Callable[[],int]|None=time.time_ns):
         self.store,self.readings,self.capture_adapter=store,readings,capture
         self._recognize_lock=threading.RLock()
         self._recognize,self._recognize_epoch=recognize,0
@@ -365,7 +365,7 @@ class AcquisitionRuntime:
         self.refresh_lock=asyncio.Lock()
         self.limits=limits or SchedulerLimits()
         self.scheduler=Scheduler(prepare=self.prepare,capture=self.capture,evaluate=self.evaluate,record=self.record,
-                                 clock=self.clock,limits=self.limits)
+                                 clock=self.clock,limits=self.limits,grid_wall_ns=grid_wall_ns)
 
     @property
     def recognize(self):

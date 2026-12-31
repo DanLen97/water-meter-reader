@@ -110,7 +110,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.readings.on_commit=invalidate_clock
             elif close_model:self.readings.on_commit=model.close
             runtime=AcquisitionRuntime(self.store,self.readings,capture=capture,recognize=vision,
-                                       clock=self.clock,sample=self.clock.sample if untrusted_clock else self.sampler)
+                                       clock=self.clock,sample=self.clock.sample if untrusted_clock else self.sampler,grid_wall_ns=None)
             try:
                 before=len(self.readings.records)
                 await runtime.refresh();runtime.scheduler.dispatch_due();await runtime.scheduler.wait_idle()

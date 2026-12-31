@@ -92,7 +92,7 @@ class WindowSchedulerTests(unittest.TestCase):
             selected=model(session)
             with patch("reader.app.configured_window_model",return_value=selected) as configure, TestClient(
                     create_app(db,digit_engine=stock,scheduled_capture=capture,scheduled_sample=lambda:ClockSample(
-                        time.time_ns()//1_000_000+10000,time.monotonic(),True)),
+                        time.time_ns()//1_000_000+10000,time.monotonic(),True),scheduled_grid_wall_ns=None),
                     base_url="http://localhost") as client:
                 configure.assert_called_once()
                 self.assertEqual(client.get("/api/v1/recognition-engine").json()["phase"],
@@ -141,7 +141,7 @@ class WindowSchedulerTests(unittest.TestCase):
             async def capture(source):
                 calls.append(source["id"]);return captures[len(calls)-1]
             with TestClient(create_app(db,digit_engine=stock,window_model=model(session),scheduled_capture=capture,
-                    scheduled_sample=lambda:ClockSample(time.time_ns()//1_000_000+10000,time.monotonic(),False)),
+                    scheduled_sample=lambda:ClockSample(time.time_ns()//1_000_000+10000,time.monotonic(),False),scheduled_grid_wall_ns=None),
                     base_url="http://localhost") as client:
                 source=client.post("/api/v1/sources",json={"name":"Synthetic source","url":"http://192.168.10.2/image"}).json()
                 setup=three_digits();setup.update(source_id=source["id"],source_revision=source["revision"],

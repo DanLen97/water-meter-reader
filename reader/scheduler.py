@@ -8,8 +8,9 @@ lease check is necessary but not a replacement for a database CAS.
 
 A process restart creates a new scheduler from current *persisted* configuration
 and baseline. Due times and provisional corroboration are volatile: eligible
-meters begin once immediately, then wait one normal interval from completion.
-No missed work or retry queue is replayed. Each meter has one due timestamp and
+meters start at the next UTC epoch interval boundary. Manual requests and
+bounded retries/corroboration retain relative monotonic timing; neither shifts
+the regular grid. No missed work or retry queue is replayed. Each meter has one due timestamp and
 at most one running attempt, including a canceled attempt that has not exited.
 """
 from __future__ import annotations
@@ -25,6 +26,11 @@ from typing import Any, Awaitable, Callable, Iterable, Literal, Protocol
 
 _REASON = re.compile(r"[a-z0-9_]{1,64}\Z")
 _FRAME_LIMIT = 5 * 1024 * 1024
+_NS = 1_000_000_000
+_GRID_RECHECK_SECONDS = 5.0
+_GRID_DISCONTINUITY_NS = 250_000_000
+_GRID_LATE_NS = _NS
+_MAX_GRID_WALL_NS = 253_402_300_800 * _NS - 1  # dashboard-supported UTC range
 
 
 def _integer(value: int, low: int, high: int, name: str) -> None:
@@ -216,6 +222,7 @@ class ScheduleStatus:
     """Display-only volatile status, not a capture timestamp or clock evidence."""
     state: Literal["paused","unavailable","running","due","scheduled","retry_wait","corroboration_wait"]
     next_attempt_in_ms: int | None = None
+    grid_at_ms: int | None = None
 
     def display(self,host_utc_ms:int|None) -> dict:
         remaining=self.next_attempt_in_ms
@@ -224,6 +231,12 @@ class ScheduleStatus:
         # projection as evidence; preserve the monotonic duration separately.
         if remaining is not None and type(host_utc_ms) is int and 0<=host_utc_ms<=8_640_000_000_000_000-remaining:
             projected=host_utc_ms+remaining
+            # A stable regular slot has an exact wall-grid label. Keep the
+            # minute boundary despite sampling/rounding jitter. If the wall
+            # moved significantly since projection, the relative time is
+            # still real but the label awaits the scheduler's next recheck.
+            if self.grid_at_ms is not None:
+                projected=self.grid_at_ms if abs(projected-self.grid_at_ms)<=1000 else None
         return {"state":self.state,"next_attempt_at_ms":projected,"next_attempt_in_ms":remaining}
 
 
@@ -237,6 +250,9 @@ class _Slot:
     last_status: str | None = None
     last_reason: str | None = None
     consecutive_failures: int = 0
+    due_kind: Literal["periodic", "manual", "retry", "corroboration"] = "periodic"
+    grid_at_ns: int | None = None
+    last_periodic_order: int = 0
 
 
 @dataclass
@@ -323,7 +339,8 @@ class Scheduler:
     spawning replacement work or exceeding the concurrency bound.
     """
     def __init__(self, *, prepare: Prepare, capture: Capture, evaluate: Evaluate, record: Record,
-                 clock: Clock | None = None, limits: SchedulerLimits | None = None) -> None:
+                 clock: Clock | None = None, limits: SchedulerLimits | None = None,
+                 grid_wall_ns: Callable[[], int] | None = time.time_ns) -> None:
         self._prepare, self._capture, self._evaluate, self._record = prepare, capture, evaluate, record
         self._clock = clock if clock is not None else MonotonicClock()
         self._limits = limits if limits is not None else SchedulerLimits()
@@ -336,6 +353,14 @@ class Scheduler:
         self._lease_lock = threading.RLock()
         self._runner_active = False
         self._last_now: float | None = None
+        # None is an explicit elapsed-only test seam for existing adapter
+        # lifecycle fixtures. Normal runtime always supplies the wall grid.
+        self._grid_wall_ns = grid_wall_ns
+        self._grid_sample: tuple[float, int] | None = None
+        # A single bounded process high-water also covers a meter removed and
+        # restored by configuration. Used only when choosing future targets;
+        # never when dispatching another meter already due at the same slot.
+        self._grid_high_water_ns = -1
 
     def _now(self) -> float:
         value = self._clock.now()
@@ -345,6 +370,57 @@ class Scheduler:
             raise ValueError("monotonic clock moved backwards")
         self._last_now = value
         return float(value)
+
+    def _schedule_periodic(self, slot: _Slot, now: float, wall: int | None, *, initial: bool = False) -> None:
+        slot.due_kind = "periodic"
+        slot.grid_at_ns = None
+        if self._grid_wall_ns is None:
+            slot.due_at = now if initial else now + slot.plan.interval_seconds
+            return
+        if wall is None:
+            slot.due_at = None
+            return
+        interval_ns = slot.plan.interval_seconds * _NS
+        target = (max(wall, self._grid_high_water_ns) // interval_ns + 1) * interval_ns
+        if target > _MAX_GRID_WALL_NS:
+            slot.due_at = None
+            return
+        slot.grid_at_ns = target
+        slot.due_at = now + (target - wall) / _NS
+
+    def _schedule_override(self, slot: _Slot, due: float,
+                           kind: Literal["manual", "retry", "corroboration"]) -> None:
+        slot.due_kind, slot.due_at, slot.grid_at_ns = kind, due, None
+
+    def _sync_grid(self, now: float) -> int | None:
+        """Sample untrusted wall time only for scheduling, never provenance.
+
+        A discontinuity/invalid sample discards idle normal projections and
+        reselects strictly future boundaries. Manual, retry and corroboration
+        overrides are monotonic and are deliberately untouched.
+        """
+        if self._grid_wall_ns is None:
+            return None
+        try:
+            wall = self._grid_wall_ns()
+            if type(wall) is not int or not 0 <= wall <= _MAX_GRID_WALL_NS:
+                wall = None
+        except Exception:
+            wall = None
+        prior = self._grid_sample
+        discontinuity = (wall is None or prior is None or
+                         abs((wall - prior[1]) - (now - prior[0]) * _NS) > _GRID_DISCONTINUITY_NS)
+        if discontinuity:
+            self._grid_sample = None if wall is None else (now, wall)
+            for meter_id, slot in self._slots.items():
+                active = self._running.get(meter_id)
+                if (slot.plan.eligible and slot.due_kind == "periodic" and
+                        not (active is not None and active.epoch == slot.epoch)):
+                    self._schedule_periodic(slot, now, wall)
+        return wall
+
+    def _finish_periodic(self, slot: _Slot, now: float) -> None:
+        self._schedule_periodic(slot, now, self._sync_grid(now))
 
     def configure(self, plans: Iterable[MeterPlan]) -> None:
         """Atomically replace the bounded configured plan set; no I/O."""
@@ -358,6 +434,7 @@ class Scheduler:
         with self._lease_lock:
             if self._closed:raise RuntimeError("scheduler is closed")
             now = self._now()
+            wall = self._sync_grid(now)
             for meter_id in tuple(self._slots):
                 if meter_id not in incoming:
                     del self._slots[meter_id]
@@ -368,7 +445,12 @@ class Scheduler:
                 if current is not None and current.plan == plan:
                     continue
                 self._epoch += 1
-                self._slots[meter_id] = _Slot(plan, self._epoch, now if plan.eligible else None)
+                slot = _Slot(plan, self._epoch, None)
+                if current is not None:
+                    slot.last_periodic_order = current.last_periodic_order
+                if plan.eligible:
+                    self._schedule_periodic(slot, now, wall, initial=True)
+                self._slots[meter_id] = slot
                 if meter_id in self._running:
                     self._running[meter_id].task.cancel()
             self._wake.set()
@@ -383,8 +465,9 @@ class Scheduler:
         """Read the exact current-generation due slot on the scheduler loop.
 
         No scheduling side effects or qualification checks are introduced. A
-        target whose due time has arrived may be waiting for bounded capacity;
-        an active attempt cannot predict its completion or subsequent due time.
+        relative override whose due time has arrived may wait for bounded
+        capacity; a regular due slot expires/skips at dispatch when busy.
+        An active attempt cannot predict its completion or subsequent due time.
         All slot mutations run on this event loop, so no worker lock or await
         is needed for this read-only snapshot.
         """
@@ -407,10 +490,12 @@ class Scheduler:
         # internal monotonic check or affect acceptance/clock qualification.
         remaining=slot.due_at-now
         if remaining<=0:return ScheduleStatus("due")
-        if not math.isfinite(remaining) or remaining>slot.plan.interval_seconds+.001:
+        if (not math.isfinite(remaining) or remaining>_MAX_GRID_WALL_NS/_NS or
+                (slot.grid_at_ns is None and remaining>slot.plan.interval_seconds+.001)):
             return ScheduleStatus("unavailable")
         state="retry_wait" if slot.retry_index else "corroboration_wait" if slot.provisional is not None else "scheduled"
-        return ScheduleStatus(state,math.ceil(remaining*1000))
+        return ScheduleStatus(state,math.ceil(remaining*1000),
+                              None if slot.grid_at_ns is None else slot.grid_at_ns//1_000_000)
 
     def _current(self, meter_id: str, epoch: int) -> bool:
         with self._lease_lock:
@@ -418,11 +503,15 @@ class Scheduler:
             return bool(not self._closed and slot and slot.epoch == epoch and slot.plan.eligible)
 
     def next_due_at(self) -> float | None:
-        """Only report runnable due times; full capacity waits for completion."""
-        if self._closed or len(self._running) >= self._limits.max_concurrency:
+        """Earliest runnable deadline or expiring regular slot under full capacity."""
+        if self._closed:
             return None
+        full = len(self._running) >= self._limits.max_concurrency
+        # Regular slots may expire while capacity is full; wake to skip them,
+        # not to enqueue work. Relative overrides still wait for capacity.
         return min((slot.due_at for meter_id, slot in self._slots.items()
-                    if slot.due_at is not None and meter_id not in self._running), default=None)
+                    if slot.due_at is not None and meter_id not in self._running
+                    and (not full or slot.grid_at_ns is not None)), default=None)
 
     def request_now(self,meter_id:str,generation:int,*,before_schedule:Callable[[],None]|None=None) -> bool:
         """Advance one existing eligible due slot, never run another attempt.
@@ -449,7 +538,7 @@ class Scheduler:
         with self._lease_lock:
             now=self._now()
             if self._slots.get(meter_id) is not slot or not eligible(slot,now):return False
-            slot.due_at=now
+            self._schedule_override(slot,now,"manual")
             self._wake.set()
             return True
 
@@ -458,21 +547,60 @@ class Scheduler:
         if self._closed:
             return 0
         now = self._now()
+        wall = self._sync_grid(now)
         capacity = self._limits.max_concurrency - len(self._running)
-        if capacity <= 0:
-            return 0
-        due = sorted((slot.due_at, meter_id) for meter_id, slot in self._slots.items()
-                     if slot.due_at is not None and slot.due_at <= now and meter_id not in self._running)
-        for _, meter_id in due[:capacity]:
+        relative, regular = [], []
+        for meter_id, slot in self._slots.items():
+            if slot.due_at is None or meter_id in self._running:
+                continue
+            target = slot.grid_at_ns
+            if target is None:
+                if slot.due_at <= now:
+                    relative.append((slot.due_at,meter_id))
+                continue
+            if wall is None:
+                continue  # invalid wall has already removed idle projections
+            previous_due=slot.due_at
+            # Use this shared wall/monotonic pair for all normal targets.
+            # Independently configured meters on the same UTC boundary must
+            # not lose capacity just because their earlier samples differed
+            # by a few ms. Small clock slew adjusts monotonic projections;
+            # discontinuities are handled separately by _sync_grid.
+            slot.due_at=now+(target-wall)/_NS
+            if wall < target:
+                continue  # never start before the wall grid boundary
+            if wall-target > _GRID_LATE_NS or now-previous_due > _GRID_LATE_NS/_NS:
+                # A blocked loop, suspend or late capacity is not catch-up.
+                self._grid_high_water_ns=max(self._grid_high_water_ns,target)
+                self._schedule_periodic(slot,now,wall)
+                continue
+            regular.append((target,slot.last_periodic_order,meter_id))
+        # Keep bounded relative overrides queued, prefer them over expiring
+        # regular slots, then oldest-served among a shared boundary. Every
+        # normal slot that cannot start now is consumed/skipped, not queued.
+        due=[meter_id for _,meter_id in sorted(relative)]
+        regular_ids=[meter_id for _,_,meter_id in sorted(regular)]
+        due.extend(regular_ids)
+        selected=due[:max(0,capacity)]
+        for _,_,meter_id in regular:
+            slot=self._slots[meter_id]
+            self._grid_high_water_ns=max(self._grid_high_water_ns,slot.grid_at_ns)
+        for meter_id in regular_ids:
+            if meter_id not in selected:
+                self._schedule_periodic(self._slots[meter_id],now,wall)
+        for meter_id in selected:
             slot = self._slots[meter_id]
-            slot.due_at = None
             self._attempt_id += 1
+            if slot.grid_at_ns is not None:
+                slot.last_periodic_order=self._attempt_id
+            slot.due_at = None
+            slot.grid_at_ns = None
             context = AttemptContext(slot.plan, self._attempt_id, slot.retry_index, now)
             task = asyncio.create_task(self._execute(context, slot.epoch, slot.provisional))
             active = _Active(slot.epoch, task)
             self._running[meter_id] = active
             task.add_done_callback(lambda completed, key=meter_id, owner=active: self._done(key, owner, completed))
-        return min(len(due), capacity)
+        return len(selected)
 
     def _done(self, meter_id: str, owner: _Active, completed: asyncio.Task[None]) -> None:
         if self._running.get(meter_id) is owner:
@@ -484,7 +612,7 @@ class Scheduler:
             slot.last_status, slot.last_reason = "failed", "scheduler_error"
             slot.consecutive_failures += 1
             slot.retry_index, slot.provisional = 0, None
-            slot.due_at = self._now() + slot.plan.interval_seconds
+            self._finish_periodic(slot,self._now())
         self._wake.set()
 
     async def _execute(self, context: AttemptContext, epoch: int, provisional: Any) -> None:
@@ -574,10 +702,13 @@ class Scheduler:
             slot.retry_index = context.retry_index + 1
             backoff = min(slot.plan.retry_delay_seconds * (2 ** context.retry_index),
                           self._limits.max_retry_delay_seconds, slot.plan.interval_seconds)
-            slot.due_at = now + backoff
+            self._schedule_override(slot,now+backoff,"retry")
         else:
             slot.retry_index = 0
-            slot.due_at = now + slot.plan.interval_seconds
+            if slot.provisional is not None:
+                self._schedule_override(slot,now+slot.plan.interval_seconds,"corroboration")
+            else:
+                self._finish_periodic(slot,now)
 
     async def wait_idle(self) -> None:
         """Wait for currently dispatched tasks; does not dispatch future work."""
@@ -614,7 +745,15 @@ class Scheduler:
                 self._wake.clear()
                 self.dispatch_due()
                 if not self._closed:
-                    await self._wait_until(self.next_due_at())
+                    deadline=self.next_due_at()
+                    if self._grid_wall_ns is not None and any(
+                            slot.plan.eligible and slot.due_kind=="periodic" and meter_id not in self._running
+                            for meter_id,slot in self._slots.items()):
+                        # Reproject on clock adjustments/invalid wall recovery
+                        # without polling from GET or adding per-meter timers.
+                        check=self._now()+_GRID_RECHECK_SECONDS
+                        deadline=check if deadline is None else min(deadline,check)
+                    await self._wait_until(deadline)
         except asyncio.CancelledError:
             await self.close(grace_seconds=0.0)
             raise
