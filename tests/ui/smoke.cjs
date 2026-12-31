@@ -1297,18 +1297,181 @@ test('ingress index document keeps assets, reading requests, diagnostic images a
       assert.equal(src.origin,new URL(page.url()).origin);
       assert(src.pathname.startsWith(prefix+'/api/v1/meters/'));
     }
-    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
-    await page.getByRole('button',{name:'1 Image source',exact:true}).click();
-    await page.getByLabel('Meter name',{exact:true}).fill('Ingress water meter');
-    await page.getByRole('button',{name:'Save assignment',exact:true}).click();
-    await page.getByText('Camera assignment saved.',{exact:true}).waitFor();
-    assert.equal(calls.length,1);
+    // Hold the asynchronous source list until the user is in the middle of
+    // typing. A full workspace rerender must not detach the focused editor
+    // and swallow the remainder of the user's name.
+    let releaseSources;
+    const sourceGate=new Promise(resolve=>releaseSources=resolve);
+    const sourceListUrl=new URL(page.url()).origin+prefix+'/api/v1/sources';
+    await page.route(sourceListUrl,async route=>{
+      await sourceGate;await route.fallback();
+    });
+    try {
+      const requested=page.waitForRequest(r=>r.url()===sourceListUrl);
+      await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+      await page.getByRole('button',{name:'1 Image source',exact:true}).click();
+      await requested;
+      const name=page.getByLabel('Meter name',{exact:true});
+      await name.fill('Ingress meter');
+      await name.evaluate(input=>input.setSelectionRange(7,7));
+      assert.deepEqual(await name.evaluate(input=>[document.activeElement===input,input.selectionStart,input.selectionEnd]),[true,7,7]);
+      releaseSources();
+      await page.locator('#camera-source:not([disabled])').waitFor();
+      assert.deepEqual(await name.evaluate(input=>[document.activeElement===input,input.selectionStart,input.selectionEnd,input.value]),[true,7,7,'Ingress meter']);
+      await page.keyboard.type(' water');
+      assert.equal(await name.inputValue(),'Ingress water meter');
+      await page.getByRole('button',{name:'Save assignment',exact:true}).click();
+      await page.getByText('Camera assignment saved.',{exact:true}).waitFor();
+      await page.getByRole('heading',{name:'Ingress water meter',exact:true}).waitFor();
+    } finally {releaseSources();}
+    assert.deepEqual(calls,[{method:'PATCH',body:{expected_revision:0,step:'source',name:'Ingress water meter'}}]);
     assert(requests.some(r=>r.path==='/styles.css'));
     assert(requests.some(r=>r.path==='/app.js'));
     assert(requests.some(r=>r.path==='/reading-history.mjs'));
     assert(requests.some(r=>r.path.endsWith('/history')&&r.query==='?limit=100'));
     assert(requests.some(r=>r.method==='PATCH'&&r.intent==='same-origin'));
   },{ingress:true,indexPath:true,readingData:{accepted,attempt}});
+});
+
+
+test('late camera source list preserves the current meter draft, never the meter navigated away from',async()=>{
+  await withPage(320,'en-US',async({page,calls,meterRecords,prefix})=>{
+    const second='66666666-6666-4666-8666-666666666666';
+    let releaseSources;
+    const sourceGate=new Promise(resolve=>releaseSources=resolve);
+    const sourceListUrl=new URL(page.url()).origin+prefix+'/api/v1/sources';
+    await page.route(sourceListUrl,async route=>{
+      await sourceGate;await route.fallback();
+    });
+    try {
+      const requested=page.waitForRequest(r=>r.url()===sourceListUrl);
+      await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+      await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+      await page.getByRole('button',{name:'1 Image source',exact:true}).click();
+      await requested;
+      await page.getByLabel('Meter name',{exact:true}).fill('Unsaved first meter draft');
+      await page.getByLabel('Select water meter').selectOption(second);
+      await page.getByRole('heading',{name:'Second meter',exact:true}).waitFor();
+      await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+      await page.getByRole('button',{name:'1 Image source',exact:true}).click();
+      const name=page.getByLabel('Meter name',{exact:true});
+      await name.fill('Second meter');
+      await name.evaluate(input=>input.setSelectionRange(7,12,'backward'));
+      releaseSources();
+      await page.locator('#camera-source:not([disabled])').waitFor();
+      assert.deepEqual(await name.evaluate(input=>[document.activeElement===input,input.selectionStart,input.selectionEnd,input.selectionDirection,input.value]),[true,7,12,'backward','Second meter']);
+      await page.keyboard.type('renamed');
+      assert.equal(await name.inputValue(),'Second renamed');
+      assert.equal(calls.length,0);
+      await page.getByRole('button',{name:'Save assignment',exact:true}).click();
+      await page.getByText('Camera assignment saved.',{exact:true}).waitFor();
+      assert.deepEqual(calls,[{method:'PATCH',body:{expected_revision:0,step:'source',name:'Second renamed'}}]);
+      assert.equal(meterRecords.get(initial.id).name,initial.name);
+      assert.equal(meterRecords.get(second).name,'Second renamed');
+    } finally {releaseSources();}
+  },{ingress:true,second:true});
+});
+
+test('source list completion does not steal focus from an active meter action dialog',async()=>{
+  await withPage(320,'en-US',async({page,calls,prefix})=>{
+    let releaseSources;
+    const sourceGate=new Promise(resolve=>releaseSources=resolve);
+    const sourceListUrl=new URL(page.url()).origin+prefix+'/api/v1/sources';
+    await page.route(sourceListUrl,async route=>{
+      await sourceGate;await route.fallback();
+    });
+    try {
+      const requested=page.waitForRequest(r=>r.url()===sourceListUrl);
+      await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+      await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+      await page.getByRole('button',{name:'1 Image source',exact:true}).click();
+      await requested;
+      await page.getByLabel('Meter name',{exact:true}).focus();
+      await page.locator('.mobile-nav').getByRole('button',{name:'Meter actions: '+initial.name,exact:true}).click();
+      await page.getByRole('button',{name:'Rename',exact:true}).click();
+      const dialog=page.getByRole('dialog');
+      const name=dialog.getByLabel('Meter name',{exact:true});
+      await name.fill('Dialog draft');
+      releaseSources();
+      await page.locator('#camera-source:not([disabled])').waitFor();
+      assert.equal(await dialog.isVisible(),true);
+      assert.equal(await name.inputValue(),'Dialog draft');
+      assert.equal(await page.evaluate(()=>document.activeElement.closest('dialog[open]')!==null),true);
+      assert.equal(calls.length,0);
+      await dialog.getByRole('button',{name:'Cancel',exact:true}).click();
+      assert.equal(await page.getByLabel('Meter name',{exact:true}).inputValue(),initial.name);
+      assert.equal(calls.length,0);
+    } finally {releaseSources();}
+  },{ingress:true});
+});
+
+
+test('source refresh retains same camera editor caret without replaying transient credentials',async()=>{
+  await withPage(320,'en-US',async({page,calls,changeMeterName,prefix})=>{
+    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+    await page.getByRole('button',{name:'1 Image source',exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
+    let releaseSources;
+    const sourceGate=new Promise(resolve=>releaseSources=resolve);
+    const sourceListUrl=new URL(page.url()).origin+prefix+'/api/v1/sources';
+    await page.route(sourceListUrl,async route=>{
+      await sourceGate;await route.fallback();
+    });
+    try {
+      const requested=page.waitForRequest(r=>r.url()===sourceListUrl);
+      await page.getByLabel('Meter name',{exact:true}).fill('Stale meter draft');
+      changeMeterName('Remote revision');
+      await page.getByRole('button',{name:'Save assignment',exact:true}).click();
+      await requested;
+      await page.getByRole('button',{name:'New camera source',exact:true}).click();
+      await page.getByLabel('Camera name',{exact:true}).fill('New camera');
+      await page.getByLabel('Credentials',{exact:true}).selectOption('replace');
+      await page.getByLabel('Camera username',{exact:true}).fill('synthetic-user');
+      await page.getByLabel('Camera password',{exact:true}).fill('synthetic-password');
+      const url=page.getByLabel('Snapshot URL',{exact:true});
+      await url.fill('http://192.168.10.8/snapshot.jpg');
+      await url.evaluate(input=>input.setSelectionRange(18,19,'forward'));
+      const before=await url.evaluate(input=>[document.activeElement===input,input.selectionStart,input.selectionEnd,input.selectionDirection,input.value]);
+      releaseSources();
+      await page.getByText('Loading camera sources…',{exact:true}).waitFor({state:'hidden'});
+      assert.deepEqual(await url.evaluate(input=>[document.activeElement===input,input.selectionStart,input.selectionEnd,input.selectionDirection,input.value]),before);
+      await page.keyboard.type('9');
+      assert.equal(await url.inputValue(),'http://192.168.10.9/snapshot.jpg');
+      assert.equal(await page.getByLabel('Camera name',{exact:true}).inputValue(),'New camera');
+      assert.equal(await page.getByLabel('Camera username',{exact:true}).inputValue(),'');
+      assert.equal(await page.getByLabel('Camera password',{exact:true}).inputValue(),'');
+      assert.equal(await page.evaluate(()=>JSON.stringify(localStorage).includes('synthetic-password')),false);
+      assert.equal(calls.length,1); // only the explicit failed stale assignment
+      await page.getByRole('button',{name:'Cancel',exact:true}).click();
+      assert.equal(calls.length,1);
+    } finally {releaseSources();}
+  },{ingress:true});
+});
+
+
+test('failed source list keeps the text draft but does not restore focus into an invalid assignment',async()=>{
+  await withPage(320,'en-US',async({page,calls,prefix})=>{
+    let releaseSources;
+    const sourceGate=new Promise(resolve=>releaseSources=resolve);
+    const sourceListUrl=new URL(page.url()).origin+prefix+'/api/v1/sources';
+    await page.route(sourceListUrl,async route=>{
+      await sourceGate;await route.fulfill({status:503,contentType:'application/json',body:JSON.stringify({error:'synthetic failure'})});
+    });
+    try {
+      const requested=page.waitForRequest(r=>r.url()===sourceListUrl);
+      await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+      await page.getByRole('button',{name:'1 Image source',exact:true}).click();
+      await requested;
+      const name=page.getByLabel('Meter name',{exact:true});
+      await name.fill('Unsaved draft');
+      releaseSources();
+      await page.getByText('Unable to load camera sources.',{exact:true}).waitFor();
+      assert.equal(await name.inputValue(),'Unsaved draft');
+      assert.equal(await name.evaluate(input=>document.activeElement===input),false);
+      assert.equal(await page.getByRole('button',{name:'Save assignment',exact:true}).isDisabled(),true);
+      assert.equal(calls.length,0);
+    } finally {releaseSources();}
+  },{ingress:true});
 });
 
 test('guided setup combines image and rotation, maps digit places automatically and validates manual reading',async()=>{
