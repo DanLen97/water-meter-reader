@@ -20,6 +20,7 @@ PUBLIC_BUILD_FILES = {
     "reader/store.py",
     "reader/consensus.py",
     "reader/reading_store.py",
+    "reader/digit_evidence.py",
     "reader/mqtt_output.py",
     "reader/mqtt_transport.py",
     "reader/mqtt_settings.py",

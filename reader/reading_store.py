@@ -24,6 +24,8 @@ from .consensus import (
     AcceptedReading, CompleteCandidate, Confirmed, Decision, Layout, Reason, Region, Snapshot, Status, Watermark,
 )
 from .images import VerifiedJpeg, verify_jpeg
+from .digit_evidence import (CapturedDigitEvidence, MAX_FRAMES, MAX_SHEET_BYTES,
+                             prepare_retained_frames, evidence_envelope, verified_sheet)
 from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY, operational_layout_supported
 from .store import Store
 from .volume import MAX_VOLUME_ML
@@ -115,6 +117,7 @@ class DiagnosticPair:
     original: VerifiedJpeg
     overlay: VerifiedJpeg
     optical_hint: OpticalDiagnosticHint | None = None
+    digit_evidence: tuple[CapturedDigitEvidence,...] = ()
 
 
 @dataclass(frozen=True)
@@ -145,6 +148,7 @@ class AttemptRecord:
     optical_hint_ml: int | None = None
     duration_ms: int | None = None
     model_score_ppm: int | None = None
+    has_digit_evidence: bool = False
 
 
 @dataclass(frozen=True)
@@ -249,6 +253,22 @@ def create_reading_tables(db):
     )
     for statement in statements:
         db.execute(statement)
+    create_digit_evidence_table(db)
+
+
+def create_digit_evidence_table(db):
+    """v8 -> v9: attach bounded frame metadata/sheets to retained diagnostics.
+
+    A row cannot outlive its existing diagnostic pair. No backfill or new
+    independent retention budget is created.
+    """
+    db.execute("""CREATE TABLE IF NOT EXISTS reading_digit_evidence(
+        observation_id TEXT NOT NULL REFERENCES reading_diagnostics(observation_id) ON DELETE CASCADE,
+        frame_index INTEGER NOT NULL CHECK(typeof(frame_index)='integer' AND frame_index BETWEEN 0 AND 9),
+        metadata TEXT NOT NULL CHECK(typeof(metadata)='text' AND length(CAST(metadata AS BLOB)) BETWEEN 1 AND 8192),
+        sheet BLOB CHECK(sheet IS NULL OR (typeof(sheet)='blob' AND length(sheet) BETWEEN 1 AND 65536)),
+        size_bytes INTEGER NOT NULL CHECK(size_bytes=length(CAST(metadata AS BLOB))+COALESCE(length(sheet),0)),
+        PRIMARY KEY(observation_id,frame_index))""")
 
 
 def migrate_optical_hints(db):
@@ -603,7 +623,7 @@ class ReadingStore:
             raise ValueError("Invalid attempt completion")
         # Optional display metadata must never change a consensus outcome.
         if not _integer(duration_ms,0,MAX_ATTEMPT_DURATION_MS):duration_ms=None
-        pair=None;hint_ml=None
+        pair=None;hint_ml=None;detail_rows=()
         if diagnostic is not None:
             if not isinstance(diagnostic,DiagnosticPair):
                 raise ValueError("Invalid diagnostic pair")
@@ -613,6 +633,8 @@ class ReadingStore:
                 raise ValueError("Diagnostic identity mismatch")
             pair=(original.data,overlay.data,len(original.data)+len(overlay.data))
             hint_ml=_optical_hint_value(diagnostic.optical_hint,fence,original,overlay)
+            if self._operational_identity==V2_OPERATIONAL_POLICY:
+                detail_rows=prepare_retained_frames(diagnostic.digit_evidence,fence,original,accepted_digests)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             try:
@@ -689,6 +711,12 @@ class ReadingStore:
                     hint_ml=None
                 db.execute("""INSERT INTO reading_diagnostics(observation_id,original,overlay,size_bytes,optical_hint_ml)
                               VALUES(?,?,?,?,?)""",(fence.observation_id,*pair,hint_ml))
+                # Additional evidence competes for the SAME existing global
+                # budget. Keep the ordinary pair if extra detail cannot fit.
+                if (context.operational_layout and detail_rows
+                        and pair[2]+sum(item[-1] for item in detail_rows)<=self.retention.diagnostic_total_bytes):
+                    db.executemany("""INSERT INTO reading_digit_evidence(observation_id,frame_index,metadata,sheet,size_bytes)
+                                    VALUES(?,?,?,?,?)""",detail_rows)
             self._prune(db,context.meter_id)
             # The scheduler/qualification lease may be revoked in memory
             # while this transaction is active. Serialize the final check
@@ -730,10 +758,14 @@ class ReadingStore:
 
     def _prune_global(self,db):
         limits=self.retention
-        total=db.execute("SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics").fetchone()[0]
+        total=db.execute("""SELECT (SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics)
+                                  +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)""").fetchone()[0]
         if total>limits.diagnostic_total_bytes:
-            rows=db.execute("""SELECT d.observation_id,d.size_bytes FROM reading_diagnostics d
-                             JOIN reading_attempts a USING(observation_id) ORDER BY a.rowid""").fetchall()
+            rows=db.execute("""SELECT d.observation_id,d.size_bytes+
+                              COALESCE((SELECT SUM(e.size_bytes) FROM reading_digit_evidence e
+                                        WHERE e.observation_id=d.observation_id),0) AS size_bytes
+                              FROM reading_diagnostics d JOIN reading_attempts a USING(observation_id)
+                              ORDER BY a.rowid""").fetchall()
             for row in rows:
                 if total<=limits.diagnostic_total_bytes:
                     break
@@ -753,7 +785,8 @@ class ReadingStore:
 
     @staticmethod
     def _attempt_rows(db,meter_id,limit):
-        return db.execute("""SELECT a.*,d.optical_hint_ml,(d.observation_id IS NOT NULL) AS has_diagnostic
+        return db.execute("""SELECT a.*,d.optical_hint_ml,(d.observation_id IS NOT NULL) AS has_diagnostic,
+                    EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence
                     FROM reading_attempts a LEFT JOIN reading_diagnostics d USING(observation_id)
                     WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT ?""",(meter_id,limit)).fetchall()
 
@@ -764,7 +797,8 @@ class ReadingStore:
                 "candidate_raw_m3":format_m3(row["candidate_raw_ml"]),"quality_ppm":row["quality_ppm"],
                 "duration_ms":row["duration_ms"],"model_score_ppm":row["model_score_ppm"],
                 "optical_hint_m3":format_m3(row["optical_hint_ml"]),
-                "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"])}
+                "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"]),
+                "has_digit_evidence":bool(row["has_diagnostic"] and row["has_digit_evidence"])}
 
     def request_anchor(self,meter_id,expected_revision):
         """One indexed metadata lookup before advancing an idle scheduler slot.
@@ -811,7 +845,8 @@ class ReadingStore:
             manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
                               (meter_id,)).fetchone()
             recent=self._attempt_rows(db,meter_id,1)
-            diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,1 AS has_diagnostic
+            diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,1 AS has_diagnostic,
+                EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence
                 FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
                 WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT 1""",(meter_id,)).fetchone()
             result={"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
@@ -836,6 +871,35 @@ class ReadingStore:
             attempts=[self._attempt_dto(row) for row in self._attempt_rows(db,meter_id,min(limit,self.retention.attempt_count))]
             return {"meter_id":meter_id,"readings":readings,"attempts":attempts}
 
+    @staticmethod
+    def _digit_evidence(db,meter_id,observation_id):
+        rows=db.execute("""SELECT e.frame_index,e.metadata,(e.sheet IS NOT NULL) AS has_sheet
+                       FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
+                       JOIN reading_digit_evidence e USING(observation_id)
+                       WHERE a.meter_id=? AND a.observation_id=?
+                       ORDER BY e.frame_index LIMIT ?""",(meter_id,observation_id,MAX_FRAMES+1)).fetchall()
+        return evidence_envelope(rows,meter_id,observation_id)
+
+    def digit_evidence(self,meter_id,observation_id):
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            return self._digit_evidence(db,meter_id,observation_id)
+
+    def digit_evidence_sheet(self,meter_id,observation_id,frame_index):
+        if not _integer(frame_index,0,MAX_FRAMES-1):return None
+        with self.store.connect() as db:
+            db.execute("BEGIN")
+            evidence=self._digit_evidence(db,meter_id,observation_id)
+            if evidence is None or frame_index>=len(evidence["frames"]) or not evidence["frames"][frame_index]["has_sheet"]:
+                return None
+            row=db.execute("""SELECT e.sheet FROM reading_digit_evidence e
+                         JOIN reading_diagnostics d USING(observation_id)
+                         JOIN reading_attempts a USING(observation_id)
+                         WHERE a.meter_id=? AND a.observation_id=? AND e.frame_index=?
+                         AND length(e.sheet) BETWEEN 1 AND ?""",
+                         (meter_id,observation_id,frame_index,MAX_SHEET_BYTES)).fetchone()
+            return verified_sheet(row["sheet"]) if row else None
+
     def diagnostic_image(self,meter_id,observation_id,kind):
         # Only one bounded blob is materialized; caller holds image lease.
         column={"original":"d.original","overlay":"d.overlay"}.get(kind)
@@ -858,7 +922,7 @@ class ReadingStore:
 
     def attempts(self,meter_id)->list[AttemptRecord]:
         with self.store.connect() as db:
-            return [AttemptRecord(**{field:(bool(row[field]) if field=="has_diagnostic" else row[field])
+            return [AttemptRecord(**{field:(bool(row[field]) if field in {"has_diagnostic","has_digit_evidence"} else row[field])
                                 for field in AttemptRecord.__dataclass_fields__})
                     for row in self._attempt_rows(db,meter_id,self.retention.attempt_count)]
 

@@ -31,6 +31,7 @@ from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedF
 from .vision import align_observation
 from .phase_runtime import PhaseVision, align_window_observation
 from .window_model import WindowDiagnosticObservation
+from .digit_evidence import CapturedDigitEvidence, capture_digit_evidence
 from .window_operational import operational_model_supported, operational_regions
 from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY, operational_layout_supported
 from .host_clock import HostClockSampler, HOST_CLOCK_POLICY_ID
@@ -71,6 +72,7 @@ class FrameEvidence:
 class WindowDiagnosticEvidence(FrameEvidence):
     """Display metadata separate from native raw/registration evidence."""
     optical_hint: OpticalDiagnosticHint | None = None
+    digit_evidence: CapturedDigitEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -296,8 +298,15 @@ class WindowDiagnosticVision:
                 fence.snapshot.acquisition_revision,observation.digest,overlay.digest,tuple(raw_digits.items()))
         regions=resolved if resolved is not None else tuple(RegionEvidence(region["id"],None,None,"unknown")
                                                            for region in config["digits"]+config["dials"])
+        # Only the actual verified selected V2 adapter can emit these
+        # observations. Optional rendering/metadata is never a policy input.
+        detail=None
+        if operational and type(sequence) is int:
+            try:detail=capture_digit_evidence(fence,observation,config,sequence,alignment,aligned,observed,resolved,deadline)
+            except Exception:
+                detail=None
         return WindowDiagnosticEvidence(regions,None,False,overlay=overlay,optical_hint=hint,
-                                        registration_gate=operational and aligned is not None)
+                                        registration_gate=operational and aligned is not None,digit_evidence=detail)
 
 
 class WindowOperationalVision(WindowDiagnosticVision):
@@ -510,7 +519,7 @@ class AcquisitionRuntime:
             deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
             snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
             if snapshot is None or snapshot[1]!=fence.geometry_revision:raise AttemptFailure("snapshot_stale",retryable=False)
-            reference=snapshot[0];converted=[];diagnostic=None
+            reference=snapshot[0];converted=[];diagnostic=None;digit_evidence=[]
             for index,observation in enumerate(observations):
                 if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
                 if phase_mode:
@@ -532,9 +541,12 @@ class AcquisitionRuntime:
                     converted.append(Frame(fence.snapshot.meter_id,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
                         fence.capture_id(observation.sequence),observation.sequence,observation.sample.utc_ms,evidence.regions,
                         evidence.alignment_ppm,evidence.carry_coherent,evidence.wrap_side,evidence.registration_gate))
+                if operational_mode and window_identity_valid and isinstance(evidence,WindowDiagnosticEvidence):
+                    digit_evidence.append(evidence.digit_evidence)
                 if evidence.overlay is not None:
                     hint=evidence.optical_hint if window_identity_valid and isinstance(evidence,WindowDiagnosticEvidence) else None
-                    diagnostic=DiagnosticPair(observation.image,evidence.overlay,hint)
+                    details=tuple(digit_evidence) if all(type(item) is CapturedDigitEvidence for item in digit_evidence) else ()
+                    diagnostic=DiagnosticPair(observation.image,evidence.overlay,hint,details)
             if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
             return tuple(converted),diagnostic
         async with self.vision_slots if self.vision_slots is not None else nullcontext():
@@ -600,7 +612,7 @@ class AcquisitionRuntime:
                     and decision.reason in (Reason.CLOCK_UNVERIFIED,Reason.ALIGNMENT) and not decision.candidates):
                 commit_lease=runtime_lease
             else:
-                diagnostic=DiagnosticPair(diagnostic.original,diagnostic.overlay)
+                diagnostic=DiagnosticPair(diagnostic.original,diagnostic.overlay,digit_evidence=diagnostic.digit_evidence)
         # Approved V2 keeps the exact last observation/overlay even on
         # acceptance, never the independent diagnostic hint. Old generic
         # acceptance behavior deliberately remains unchanged.
