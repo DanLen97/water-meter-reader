@@ -2,11 +2,16 @@
 from __future__ import annotations
 
 import json
+import io
+import math
+from collections import Counter
 import re
 import time
 from uuid import uuid4
 
-from .calibration import (confirmed_display_bounds_ml, format_m3, orientation_frame,
+from PIL import Image
+
+from .calibration import (NORMALIZED, confirmed_display_bounds_ml, format_m3, orientation_frame,
                           validate_geometry, validate_orientation)
 from .images import MAX_IMAGE_BYTES, VerifiedJpeg, verify_jpeg
 from .consensus import Reason
@@ -19,6 +24,9 @@ MAX_GEOMETRY_BYTES = 8192
 MAX_NORMAL_COUNT = 40
 MAX_REVISION = (1 << 53) - 1
 MAX_TIMESTAMP = 8_640_000_000_000_000
+MAX_PREVIEW_SIZE = (1200,720)
+MAX_PREVIEW_BYTES = 1024*1024
+MAX_DISPLAY_CHARS = 20
 HASH = re.compile(r"[a-f0-9]{64}\Z")
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 # Only stable application reasons, not arbitrary adapter exception strings.
@@ -102,6 +110,163 @@ def label_value(document,value):
     return raw
 
 
+def _roller_places(document):
+    """Eight captured rollers in the exact supported physical place order."""
+    if document is None or document["dials"] or len(document["digits"])!=8:return None
+    digits=document["digits"]
+    if not all(a["exponent"]-b["exponent"]==1 and
+               a["rect"]["x"]+a["rect"]["width"]<=b["rect"]["x"]
+               for a,b in zip(digits,digits[1:])):return None
+    return tuple((d["id"],d["exponent"]) for d in digits)
+
+
+def _display_mask(places,classes):
+    if places is None or len(classes)!=len(places) or not any(c is not None for c in classes):return None
+    positions={exp:str(c) if c is not None else "?" for (_,exp),c in zip(places,classes)}
+    # Zeros strictly outside the calibrated place range are its positional
+    # scale (not inferred missing digits). Inside the range keep every place.
+    high=max(0,places[0][1]);low=min(0,places[-1][1])
+    whole="".join(positions.get(e,"0") for e in range(high,-1,-1))
+    fraction="".join(positions.get(e,"0") for e in range(-1,low-1,-1))
+    value=whole+("."+fraction if fraction else "")
+    return value if len(value)<=MAX_DISPLAY_CHARS else None
+
+
+def _score_ppm(value):
+    return math.floor(value*1_000_000) if type(value) in (float,int) and math.isfinite(value) and 0<=value<=1 else None
+
+
+def _captured_mask(document,fence,pending,original,sequence):
+    """Only original last-frame matched V2 observations, never fused evidence.
+
+    The scheduler passes the tiny pending observation reference after commit,
+    without retaining its aligned pixels in the learning worker.
+    """
+    from .digit_evidence import PendingDigitEvidence
+    from .window_model import WindowDiagnosticObservation
+    places=_roller_places(document)
+    if (places is None or type(pending) is not PendingDigitEvidence or pending.aligned is not True
+            or pending.alignment_reason!="aligned" or pending.capture_digest!=original.digest
+            or pending.sequence!=sequence or sequence!=fence.last_sequence
+            or tuple((r.id,r.weight_ml,r.kind) for r in fence.layout.regions)!=
+            tuple((rid,10**(exponent+6),"roller") for rid,exponent in places)
+            or type(pending.observed) is not tuple or len(pending.observed)!=8):return None
+    # Unique expected region IDs and exact exponents; no invented assignment.
+    items={}
+    for item in pending.observed:
+        if type(item) is not WindowDiagnosticObservation or type(item.region_id) is not str or item.region_id in items:return None
+        items[item.region_id]=item
+    if set(items)!={r for r,_ in places}:return None
+    ordered=[items[rid] for rid,_ in places]
+    if any(type(o.exponent) is not int or o.exponent!=exponent for o,(_,exponent) in zip(ordered,places)):return None
+    count=ordered[0].center_count
+    if not integer(count,0,96) or any(type(o.center_count) is not int or o.center_count!=count for o in ordered):return None
+    indexes=Counter(o.center_index for o in ordered if integer(o.center_index,0,95))
+    if len(indexes)>count:return None
+    classes=[]
+    for o in ordered:
+        score=_score_ppm(o.raw_confidence);presence=_score_ppm(o.center_presence)
+        # Invalid offset, unknown/tied, duplicate center, low majority or
+        # ambiguous/unmatched never supply a character, even under #49.
+        valid=(integer(o.raw_candidate,0,9) and o.raw_reason=="visible_digit" and
+               score is not None and score>500_000 and o.raw_top_score==o.raw_confidence and
+               presence is not None and presence>=750_000 and
+               integer(o.center_index,0,95) and indexes[o.center_index]==1 and
+               o.invalid_peak is None and type(o.center_offset) in (int,float) and
+               math.isfinite(o.center_offset) and -.5<=o.center_offset<=.5 and
+               o.evidence.reason not in ("window_center_offset_invalid","window_center_unmatched",
+                   "window_center_ambiguous","window_geometry_invalid","phase_engine_unavailable"))
+        classes.append(o.raw_candidate if valid else None)
+    return _display_mask(places,classes)
+
+
+def _legacy_mask(row):
+    """Derive only from validated retained same-observation last-frame metadata."""
+    from .digit_evidence import parse_frame
+    geometry=parse_geometry(row["geometry"]);places=_roller_places(geometry)
+    evidence=parse_frame(row["metadata"])
+    if (places is None or evidence is None or evidence["meter_id"]!=row["meter_id"]
+            or evidence["observation_id"]!=row["observation_id"]
+            or evidence["calibration_revision"]!=row["calibration_revision"]
+            or evidence["acquisition_revision"]!=row["acquisition_revision"]):return None
+    frame=evidence["frame"]
+    if (frame["capture_digest"]!=row["sha256"] or frame["capture_sequence"]!=str(row["capture_sequence"])
+            or frame["frame_index"]!=row["frame_index"] or frame["aligned"] is not True or
+            tuple((d["region_id"],d["exponent"]) for d in frame["digits"])!=places):return None
+    count=frame["center_count"]
+    indexes=Counter(d["center_index"] for d in frame["digits"] if d["center_index"] is not None)
+    if not integer(count,0,96) or len(indexes)>count:return None
+    classes=[]
+    for d in frame["digits"]:
+        valid=(d["reason"] in ("raw_digit","low_raw_score","context_supported","roller_single_source")
+               and integer(d["candidate"],0,9) and integer(d["raw_score_ppm"],500_001,1_000_000)
+               and integer(d["center_presence_ppm"],750_000,1_000_000)
+               and integer(d["center_index"],0,95) and indexes[d["center_index"]]==1)
+        classes.append(d["candidate"] if valid else None)
+    return _display_mask(places,classes)
+
+
+def migrate_learning_display(db):
+    """v13 -> v14. Preserve existing labels; exact available pending evidence only."""
+    if "suggested_display" not in {r[1] for r in db.execute("PRAGMA table_info(learning_examples)")}:
+        db.execute("""ALTER TABLE learning_examples ADD COLUMN suggested_display TEXT
+                      CHECK(suggested_display IS NULL OR length(suggested_display) BETWEEN 1 AND 20)""")
+    # Existing diagnostics retain at most 50 pairs globally, with up to 10
+    # frames each. Only the exact last frame of each retained pair is eligible;
+    # no images read, no current calibration or model, no inference at upgrade.
+    # Start with the small retained diagnostic table, then indexed exact
+    # parent/example lookups; never scan all historical learning examples.
+    frames=db.execute("""SELECT observation_id,frame_index,metadata FROM reading_digit_evidence d
+        WHERE d.frame_index=(SELECT max(x.frame_index) FROM reading_digit_evidence x
+                             WHERE x.observation_id=d.observation_id)
+          AND length(d.metadata) BETWEEN 1 AND 8192 LIMIT 501""").fetchall()
+    if len(frames)>500:return
+    for frame in frames:
+        example=db.execute("""SELECT e.id,e.meter_id,e.observation_id,e.geometry,e.sha256,
+             e.capture_sequence,e.calibration_revision,e.acquisition_revision
+            FROM reading_attempts a JOIN learning_examples e
+                ON e.meter_id=a.meter_id AND e.observation_id=a.observation_id
+            WHERE a.observation_id=? AND e.status='pending' AND e.suggested_display IS NULL
+              AND e.attempt_completed_at_ms=a.completed_at_ms AND e.attempt_status=a.status
+              AND length(e.geometry) BETWEEN 1 AND 8192""",(frame["observation_id"],)).fetchone()
+        if example is None:continue
+        row={**dict(example),"frame_index":frame["frame_index"],"metadata":frame["metadata"]}
+        try:mask=_legacy_mask(row)
+        except Exception:mask=None
+        if mask is not None:
+            db.execute("UPDATE learning_examples SET suggested_display=? WHERE id=?",(mask,row["id"]))
+
+
+def render_learning_preview(original,document):
+    """Geometry-only crop in captured EXIF upright + calibrated rotation.
+
+    Reference-sized capture only. This is not a registered observation, and
+    its differently encoded JPEG is never substituted for the original.
+    """
+    from .vision import oriented_image
+    try:
+        if (type(original) is not VerifiedJpeg or document is None or
+            (original.width,original.height)!=(document["reference"]["width"],document["reference"]["height"])):return None
+        upright=oriented_image(original,document["orientation"])
+        width,height=upright.size
+        rectangles=[r["rect"] for r in document["digits"]+document["dials"]]
+        left=min(r["x"] for r in rectangles)*width//NORMALIZED
+        top=min(r["y"] for r in rectangles)*height//NORMALIZED
+        right=(max(r["x"]+r["width"] for r in rectangles)*width+NORMALIZED-1)//NORMALIZED
+        bottom=(max(r["y"]+r["height"] for r in rectangles)*height+NORMALIZED-1)//NORMALIZED
+        padding=max(6,min(64,round(min(right-left,bottom-top)*.12)))
+        crop=upright.crop((max(0,left-padding),max(0,top-padding),
+                           min(width,right+padding),min(height,bottom+padding)))
+        crop.thumbnail(MAX_PREVIEW_SIZE,Image.Resampling.LANCZOS)
+        for quality in (85,70):
+            out=io.BytesIO();crop.save(out,"JPEG",quality=quality)
+            data=out.getvalue()
+            if len(data)<=MAX_PREVIEW_BYTES:return verify_jpeg(data)
+    except Exception:
+        return None
+    return None
+
+
 def create_learning_tables(db):
     db.execute("""CREATE TABLE IF NOT EXISTS learning_settings(
         meter_id TEXT PRIMARY KEY REFERENCES meters(id) ON DELETE CASCADE,
@@ -113,6 +278,7 @@ def create_learning_tables(db):
         status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','uncertain')),
         label_ml INTEGER CHECK(label_ml>=0),
         suggested_ml INTEGER CHECK(suggested_ml>=0),
+        suggested_display TEXT CHECK(suggested_display IS NULL OR length(suggested_display) BETWEEN 1 AND 20),
         resolution_ml INTEGER NOT NULL CHECK(resolution_ml>0),
         observation_id TEXT NOT NULL, attempt_status TEXT NOT NULL CHECK(attempt_status IN ('accepted','rejected','provisional','failed')),
         attempt_reason TEXT NOT NULL CHECK(length(attempt_reason) BETWEEN 1 AND 64),
@@ -136,14 +302,19 @@ def create_learning_tables(db):
 
 
 _FIELDS="""id,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,
-           sha256,width,height,suggested_ml,label_ml,resolution_ml"""
+           sha256,width,height,suggested_ml,suggested_display,label_ml,resolution_ml"""
 
 
 def example_dto(row):
+    display=row["suggested_display"]
+    if (type(display) is not str or len(display)>MAX_DISPLAY_CHARS or
+            not re.fullmatch(r"[0-9?]{1,13}(?:\.[0-9?]{1,6})?",display)):
+        display=None
     return {"id":row["id"],"status":row["status"],"revision":row["revision"],
             "attempt_status":row["attempt_status"],"attempt_reason":row["attempt_reason"],
             "attempt_completed_at_ms":row["attempt_completed_at_ms"],"sha256":row["sha256"],
             "width":row["width"],"height":row["height"],"suggested_raw_m3":format_m3(row["suggested_ml"]),
+            "suggested_display":display,
             "label_m3":format_m3(row["label_ml"]),"resolution_m3":format_m3(row["resolution_ml"])}
 
 
@@ -264,8 +435,21 @@ class LearningStore:
             return image if (image.digest,image.width,image.height)==(row["sha256"],row["width"],row["height"]) else None
         except Exception:return None
 
+    def preview(self,meter,eid):
+        with self.store.connect() as db:
+            row=db.execute("""SELECT image,sha256,width,height,geometry FROM learning_examples WHERE meter_id=?
+                AND id=? AND image_bytes=length(image) AND image_bytes BETWEEN 1 AND ?
+                AND length(geometry) BETWEEN 1 AND ?""",(meter,eid,MAX_IMAGE_BYTES,MAX_GEOMETRY_BYTES)).fetchone()
+        if row is None:return None
+        try:
+            image=verify_jpeg(row["image"])
+            if (image.digest,image.width,image.height)!=(row["sha256"],row["width"],row["height"]):return None
+            result=render_learning_preview(image,parse_geometry(row["geometry"]))
+            return (result,image.digest) if result is not None else None
+        except Exception:return None
+
     def collect(self,fence,config,token,original,*,sequence,captured_at_ms,clock_verified,completed_at_ms,
-                deadline,allowed=lambda:True):
+                deadline,allowed=lambda:True,pending=None):
         """Best effort, called only after mandatory durable record; no waiting writer."""
         def current():return time.monotonic()<deadline and allowed()
         if (not revision(token) or type(original) is not VerifiedJpeg or not integer(captured_at_ms,0,MAX_TIMESTAMP)
@@ -282,6 +466,9 @@ class LearningStore:
             if (resolution!=fence.layout.resolution_ml or document["reference"]["digest"]!=fence.reference_digest
                     or config["revision"]!=fence.generation or config["geometry_revision"]!=fence.geometry_revision
                     or not current()):return False
+            try:display=_captured_mask(document,fence,pending,original,sequence)
+            except Exception:display=None
+            if not current():return False
             meter=fence.snapshot.meter_id
             with self.store.connect(timeout=0) as db:
                 db.set_progress_handler(lambda:0 if current() else 1,1000)
@@ -338,11 +525,11 @@ class LearningStore:
                     except ValueError:suggestion=None
                 if not current():return False
                 db.execute("""INSERT INTO learning_examples(
-                    id,meter_id,suggested_ml,resolution_ml,observation_id,attempt_status,attempt_reason,
+                    id,meter_id,suggested_ml,suggested_display,resolution_ml,observation_id,attempt_status,attempt_reason,
                     attempt_completed_at_ms,capture_sequence,capture_observed_at_ms,capture_clock_verified,
                     sha256,width,height,image,image_bytes,calibration_revision,acquisition_revision,geometry,provenance,normal_total_ml)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
-                    (str(uuid4()),meter,suggestion,resolution,fence.observation_id,parent["status"],parent["reason"],
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (str(uuid4()),meter,suggestion,display,resolution,fence.observation_id,parent["status"],parent["reason"],
                      completed_at_ms,sequence,captured_at_ms,int(clock_verified),original.digest,original.width,original.height,
                      original.data,len(original.data),fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
                      geometry,policy,normal))

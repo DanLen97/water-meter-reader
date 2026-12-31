@@ -685,6 +685,16 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if image is None:raise HTTPException(404,"Learning example image not found")
         return Response(image.data,media_type="image/jpeg",headers=image.headers)
 
+    @app.get("/api/v1/meters/{meter_id}/learning/examples/{example_id}/preview")
+    async def get_learning_preview(meter_id:str,example_id:str,request:Request):
+        check_meter_id(meter_id);learning_example_id(example_id)
+        await claim_image_slot(request)
+        result=await learning_call(learning.preview,meter_id,example_id)
+        if result is None:raise HTTPException(404,"Learning example preview not available")
+        image,source_digest=result
+        return Response(image.data,media_type="image/jpeg",
+                        headers={**image.headers,"X-WMR-Source-SHA256":source_digest})
+
     @app.get("/api/v1/meters/{meter_id}/learning/export")
     async def export_learning_examples(meter_id:str):
         check_meter_id(meter_id)

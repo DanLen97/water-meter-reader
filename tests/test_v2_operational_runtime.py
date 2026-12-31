@@ -67,6 +67,8 @@ class EightDigitSession(SyntheticSession):
                 if self.calls!=call or i!=place:continue
                 if fault=="absent":outputs['presence'][0,center]=-20
                 elif fault=="invalid":outputs['center_offset'][0,center]=.5012
+                elif fault=="unknown":
+                    outputs['digit'][0,digit,center]=-20;outputs['digit'][0,10,center]=20
                 elif fault=="conflict":
                     outputs['digit'][0,digit,center]=0;outputs['digit'][0,3,center]=1
                 elif fault=="weak":
@@ -189,6 +191,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(learning.image(METER,example["id"]),self.images[3])
         self.assertEqual(example["status"],"pending");self.assertIsNone(example["label_m3"])
         self.assertEqual(example["suggested_raw_m3"],"0.001")
+        self.assertEqual(example["suggested_display"],"00000.001")
         self.clock.advance(5);self.sampler()
         fence,decision,allowed,_=await self.execute(frame_indexes=(4,5,6))
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
@@ -196,6 +199,134 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         # normal sample; neither mandatory acceptance nor prior sample changed.
         self.assertEqual(learning.snapshot(METER)["examples"],[example])
         self.assertEqual(self.readings.last_accepted(METER).observation_id,fence.observation_id)
+
+    async def test_learning_partial_display_is_exact_last_frame_and_survives_pruning(self):
+        from reader.learning_store import LearningStore
+        from reader.reading_store import Retention
+        self.readings=CommittingStore(self.store)
+        learning=LearningStore(self.store)
+        learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute(roller_faults=((4,7,"unknown"),))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+        example=learning.snapshot(METER)["examples"][0]
+        self.assertEqual(example["sha256"],self.images[3].digest)
+        self.assertEqual(example["suggested_display"],"00000.00?")
+        self.assertIsNone(example["suggested_raw_m3"]);self.assertIsNone(example["label_m3"])
+        with self.assertRaises(ValueError):
+            learning.label(METER,example["id"],0,"confirmed",example["suggested_display"])
+        ReadingStore(self.store,Retention(diagnostic_count=0)).apply_retention()
+        self.assertEqual(learning.snapshot(METER)["examples"][0]["suggested_display"],"00000.00?")
+        self.assertIsNone(self.readings.last_accepted(METER))
+
+    async def test_learning_weak_visible_class_remains_unconfirmed_mask(self):
+        from reader.learning_store import LearningStore
+        self.readings=CommittingStore(self.store)
+        learning=LearningStore(self.store);learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute(roller_faults=((4,7,"weak"),))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+        example=learning.snapshot(METER)["examples"][0]
+        self.assertEqual(example["suggested_display"],"00000.001")
+        self.assertIsNone(example["label_m3"]);self.assertIsNone(example["suggested_raw_m3"])
+
+    async def test_learning_invalid_offset_does_not_fill_digit_from_other_frames(self):
+        from reader.learning_store import LearningStore
+        self.readings=CommittingStore(self.store)
+        learning=LearningStore(self.store);learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute(roller_faults=((4,2,"invalid"),))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+        example=learning.snapshot(METER)["examples"][0]
+        self.assertEqual(example["suggested_display"],"00?00.001")
+        self.assertIsNone(example["label_m3"])
+
+    async def test_learning_previous_unknown_does_not_mask_actual_last_visible_frame(self):
+        from reader.learning_store import LearningStore
+        self.readings=CommittingStore(self.store)
+        learning=LearningStore(self.store);learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute(unknown=True)
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+        self.assertEqual(learning.snapshot(METER)["examples"][0]["suggested_display"],"00000.001")
+
+    async def test_learning_mask_strict_current_frame_identity_majority_and_assignment(self):
+        from reader.learning_store import _captured_mask,geometry_snapshot,parse_geometry
+        from reader.digit_evidence import PendingDigitEvidence
+        from reader.window_model import WindowDiagnosticObservation
+        from reader.wheel_phase import WheelPhaseEvidence
+        fence=self.readings.prepare(METER,self.config["revision"],3)
+        document=parse_geometry(geometry_snapshot(self.config))
+        observations=tuple(WindowDiagnosticObservation(
+            region["id"],region["exponent"],WheelPhaseEvidence("uncertain","window_phase_uncertain"),
+            raw_candidate=i,raw_confidence=.96,center_presence=.9,center_index=i*10,
+            center_count=8,raw_top_score=.96,raw_reason="visible_digit",center_offset=0.)
+            for i,region in enumerate(DIGITS))
+        image=self.images[3]
+        pending=PendingDigitEvidence(image.digest,fence.last_sequence,True,"aligned",None,observations,True)
+        def mask(value=pending):return _captured_mask(document,fence,value,image,fence.last_sequence)
+        self.assertEqual(mask(),"01234.567")
+        self.assertIsNone(mask(replace(pending,capture_digest=self.images[2].digest)))
+        self.assertIsNone(mask(replace(pending,sequence=fence.first_sequence)))
+        self.assertIsNone(mask(replace(pending,aligned=False,alignment_reason="alignment_failed")))
+        def changed(i,**kwargs):
+            items=list(observations);items[i]=replace(items[i],**kwargs)
+            return replace(pending,observed=tuple(items))
+        self.assertIsNone(mask(changed(1,exponent=12)))
+        self.assertEqual(mask(changed(1,raw_confidence=.5,raw_top_score=.5)),"0?234.567")
+        self.assertEqual(mask(changed(1,center_presence=.7499)),"0?234.567")
+        self.assertEqual(mask(changed(1,center_offset=.501)),"0?234.567")
+        self.assertEqual(mask(changed(1,center_index=0)),"??234.567")
+        self.assertEqual(mask(changed(1,raw_reason="tied_class")),"0?234.567")
+        self.assertEqual(mask(changed(1,evidence=WheelPhaseEvidence("unreadable","window_center_ambiguous"))),"0?234.567")
+
+    async def test_learning_v13_migration_only_exact_retained_last_frame(self):
+        from reader.learning_store import LearningStore
+        import copy
+        # Actual synthetic V2 outputs and the real mandatory/optional writer,
+        # serialized here to avoid races between independent optional workers.
+        learning=LearningStore(self.store);token=learning.configure(METER,0,True)["revision"]
+        fence,decision,allowed,record=await self.execute(roller_faults=((4,7,"unknown"),))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
+        real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+        self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertTrue(self.append(real,fence,record))
+        self.assertTrue(learning.collect(fence,self.config,token,self.images[3],
+            sequence=fence.last_sequence,captured_at_ms=record["completed_at_ms"]-500,clock_verified=True,
+            completed_at_ms=record["completed_at_ms"],deadline=time.monotonic()+2))
+        example=learning.snapshot(METER)["examples"][0];eid=example["id"]
+        self.assertIsNone(example["suggested_display"])
+        with self.store.connect() as db:
+            row=db.execute("SELECT frame_index,metadata FROM reading_digit_evidence WHERE observation_id=? ORDER BY frame_index DESC LIMIT 1",(fence.observation_id,)).fetchone()
+            original=json.loads(row["metadata"]);idx=row["frame_index"]
+            db.execute("ALTER TABLE learning_examples DROP COLUMN suggested_display")
+            db.execute("PRAGMA user_version=13")
+        self.store.initialize()
+        self.assertEqual(learning.snapshot(METER)["examples"][0]["suggested_display"],"00000.00?")
+        self.assertEqual(learning.image(METER,eid),self.images[3])
+        # Exact identity/placement failures abstain, never pick another frame.
+        cases=[("frame","capture_digest","f"*64),("frame","capture_sequence",str(fence.first_sequence)),
+               ("root","calibration_revision","c"*64),("root","acquisition_revision","d"*64),
+               ("root","meter_id","aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"),("root","observation_id","bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb"),
+               ("digit","region_id","unassigned")]
+        for scope,key,value in cases:
+            doc=copy.deepcopy(original)
+            target=doc["frame"] if scope=="frame" else doc["frame"]["digits"][0] if scope=="digit" else doc
+            target[key]=value
+            text=json.dumps(doc,sort_keys=True,separators=(",",":"))
+            with self.store.connect() as db:
+                db.execute("UPDATE reading_digit_evidence SET metadata=?,size_bytes=length(CAST(? AS BLOB))+coalesce(length(sheet),0) WHERE observation_id=? AND frame_index=?",(text,text,fence.observation_id,idx))
+                db.execute("UPDATE learning_examples SET suggested_display=NULL WHERE id=?",(eid,))
+                db.execute("PRAGMA user_version=13")
+            self.store.initialize()
+            self.assertIsNone(learning.snapshot(METER)["examples"][0]["suggested_display"],scope+":"+key)
+        # Confirmed human label remains authoritative even if exact old
+        # optical evidence can be restored.
+        learning.label(METER,eid,0,"confirmed","0.002")
+        text=json.dumps(original,sort_keys=True,separators=(",",":"))
+        with self.store.connect() as db:
+            db.execute("UPDATE reading_digit_evidence SET metadata=?,size_bytes=length(CAST(? AS BLOB))+coalesce(length(sheet),0) WHERE observation_id=? AND frame_index=?",(text,text,fence.observation_id,idx))
+            db.execute("PRAGMA user_version=13")
+        self.store.initialize()
+        final=learning.snapshot(METER)["examples"][0]
+        self.assertEqual(final["label_m3"],"0.002");self.assertEqual(final["revision"],1)
+        self.assertIsNone(final["suggested_display"])
 
     async def test_learning_opt_in_token_prevents_mid_attempt_enable_and_aba(self):
         from reader.learning_store import LearningStore
