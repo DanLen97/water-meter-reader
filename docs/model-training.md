@@ -47,7 +47,16 @@ memory. The unit tests use tiny generated and mocked inputs only, and need
 neither CUDA nor downloaded crops.
 
 The downloader reads the fixed manifest [inputs.json](../tools/model_training/inputs.json)
-and checks SHA-256 on all files. Existing wrong files fail verification rather
+and checks SHA-256 on all files and exact sizes on the four data files.
+Network access occurs only in the developer-side downloader, which accepts
+the pinned HTTPS Hugging Face URL and redirects only to the exact observed
+delivery host `us.aws.cdn.hf.co`. If that delivery host changes, review the new
+endpoint before updating the allowlist; do not broaden it to arbitrary hosts.
+Redirects are capped at five, each socket operation has a 15-second timeout,
+each transfer has a 180-second hard deadline, and the download command has a
+300-second aggregate transfer deadline. Each response is capped at its exact
+pinned size and verified before atomic placement; failures leave no partial
+installed file. Existing wrong files fail verification rather
 than being silently overwritten; replace them by removing the mismatched file
 and rerunning download. Both trainers verify inputs before loading any
 datasets. The V2 trainer also verifies the checkpoint against the receipt

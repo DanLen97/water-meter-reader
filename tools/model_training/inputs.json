@@ -108,7 +108,8 @@
       "role": "grouped train/validation/test",
       "path": "datasets/badger-55/slots.parquet",
       "author": "Three (S3CUR)",
-      "url": "https://huggingface.co/datasets/S3CUR/badger-55-watermeter/resolve/b49bf7505cf1212de4e4e803bc39e8ce70c6d37e/slots.parquet"
+      "url": "https://huggingface.co/datasets/S3CUR/badger-55-watermeter/resolve/b49bf7505cf1212de4e4e803bc39e8ce70c6d37e/slots.parquet",
+      "size_bytes": 29511245
     },
     {
       "license": "CC BY 4.0",
@@ -116,7 +117,8 @@
       "role": "holdout only",
       "path": "datasets/nliaudat-licensed/GWF_watermeter.parquet",
       "author": "nliaudat",
-      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/GWF_watermeter.parquet"
+      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/GWF_watermeter.parquet",
+      "size_bytes": 861585
     },
     {
       "license": "CC BY 4.0",
@@ -124,7 +126,8 @@
       "role": "grouped train/validation/test",
       "path": "datasets/nliaudat-licensed/real_integra.parquet",
       "author": "nliaudat",
-      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/real_integra.parquet"
+      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/real_integra.parquet",
+      "size_bytes": 2440126
     },
     {
       "license": "CC BY 4.0",
@@ -132,7 +135,8 @@
       "role": "grouped train/validation/test",
       "path": "datasets/nliaudat-licensed/real_integra_bad_predictions.parquet",
       "author": "nliaudat",
-      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/real_integra_bad_predictions.parquet"
+      "url": "https://huggingface.co/datasets/nliaudat/digit-meter-dataset/resolve/a5e6f6f6a490af17c73ea28740dfd396ae3451da/data/real_integra_bad_predictions.parquet",
+      "size_bytes": 2540833
     }
   ],
   "schema_version": 1

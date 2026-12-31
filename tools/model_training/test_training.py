@@ -1,11 +1,13 @@
 """Offline smoke tests: generated examples and mocked parquet rows only."""
+from email.message import Message
 import hashlib
 import io
 import json
 from pathlib import Path
+import subprocess
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import numpy as np
 from PIL import Image
@@ -15,6 +17,15 @@ import inputs
 import licensed_crops as crops
 import train_original_strip as v1
 import train_original_rollover_v2 as v2
+
+
+class FakeResponse(io.BytesIO):
+    def __init__(self, data=b"", status=200, headers=None):
+        super().__init__(data)
+        self.status = status
+        self.headers = Message()
+        for key, value in (headers or {}).items():
+            self.headers[key] = value
 
 
 class InputsTest(unittest.TestCase):
@@ -32,26 +43,119 @@ class InputsTest(unittest.TestCase):
             self.assertRegex(d["url"], r"^https://huggingface.co/datasets/.+/resolve/[a-f0-9]{40}/.+\.parquet$")
             self.assertRegex(d["sha256"], r"^[a-f0-9]{64}$")
             self.assertEqual(d["license"], "CC BY 4.0")
+        self.assertEqual([d['size_bytes'] for d in manifest['datasets']], [29511245,861585,2440126,2540833])
         self.assertEqual(manifest["datasets"][1]["role"], "holdout only")
 
     def test_downloader_only_installs_matching_bytes(self):
         blob = b"synthetic download fixture"
-        manifest = {"fonts": [], "datasets": [{
-            "path": "datasets/example.parquet", "url": "https://example.invalid/data",
-            "sha256": hashlib.sha256(blob).hexdigest(),
-        }]}
+        entry = self._entry(blob)
+        manifest = {"fonts": [], "datasets": [entry]}
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            target = root / manifest["datasets"][0]["path"]
-            with patch.object(inputs, "urlopen", return_value=io.BytesIO(b"wrong")):
-                with self.assertRaises(ValueError):
-                    inputs.download(root, manifest)
-            self.assertFalse(target.exists())
-            with patch.object(inputs, "urlopen", return_value=io.BytesIO(blob)):
+            target = root / entry["path"]
+            for wrong in (b"wrong", b"x" * len(blob)):
+                with patch.object(inputs, "_run_fetch", side_effect=lambda e,p,t: p.write_bytes(wrong)):
+                    with self.assertRaises(ValueError):
+                        inputs.download(root, manifest)
+                self.assertFalse(target.exists())
+                self.assertEqual(list(target.parent.iterdir()), [])
+            with patch.object(inputs, "_run_fetch", side_effect=lambda e,p,t: p.write_bytes(blob)):
                 inputs.download(root, manifest)
             self.assertEqual(target.read_bytes(), blob)
-            with patch.object(inputs, "urlopen", side_effect=AssertionError("expected cached input")):
+            with patch.object(inputs, "_run_fetch", side_effect=AssertionError("expected cached input")):
                 inputs.download(root, manifest)
+
+    @staticmethod
+    def _entry(blob):
+        return {"path": "datasets/example.parquet",
+                "url": inputs.MANIFEST["datasets"][0]["url"],
+                "size_bytes": len(blob), "sha256": hashlib.sha256(blob).hexdigest()}
+
+    @staticmethod
+    def _connection(response):
+        conn = MagicMock()
+        conn.getresponse.return_value = response
+        return conn
+
+    def test_redirect_allowlist_and_https_socket_timeout(self):
+        blob = b"synthetic"
+        entry = self._entry(blob)
+        for location in (
+            "http://us.aws.cdn.hf.co/object",
+            "https://127.0.0.1/object",
+            "https://[::1]/object",
+            "https://us.aws.cdn.hf.co.evil.example/object",
+            "https://fake-us.aws.cdn.hf.co/object",
+            "https://evil@us.aws.cdn.hf.co/object",
+            "https://us.aws.cdn.hf.co:8443/object",
+            "https://huggingface.co/unauthorized/data",
+            "https://us.aws.cdn.hf.co/object#fragment",
+        ):
+            with self.subTest(location=location):
+                redirect = FakeResponse(status=302, headers={"Location":location})
+                with patch.object(inputs.http.client, "HTTPSConnection", return_value=self._connection(redirect)) as https:
+                    with self.assertRaises(ValueError):
+                        inputs._fetch(entry["url"], io.BytesIO(), entry)
+                    self.assertEqual(https.call_count, 1)
+        with patch.object(inputs.http.client, "HTTPSConnection") as https:
+            with self.assertRaises(ValueError):
+                inputs._fetch("https://evil.example/data", io.BytesIO(), entry)
+            https.assert_not_called()
+        target = io.BytesIO()
+        redirect = FakeResponse(status=302, headers={"Location":"https://us.aws.cdn.hf.co/object?signed=1"})
+        data = FakeResponse(blob, headers={"Content-Length":str(len(blob))})
+        with patch.object(inputs.http.client, "HTTPSConnection",
+                          side_effect=[self._connection(redirect),self._connection(data)]) as https:
+            inputs._fetch(entry["url"], target, entry)
+        self.assertEqual(target.getvalue(), blob)
+        self.assertEqual([c.args[0] for c in https.call_args_list], ["huggingface.co","us.aws.cdn.hf.co"])
+        self.assertTrue(all(c.kwargs == {"port":443, "timeout":inputs.READ_TIMEOUT} for c in https.call_args_list))
+
+    def test_redirect_limit(self):
+        entry = self._entry(b"fixture")
+        def connection(*args, **kwargs):
+            return self._connection(FakeResponse(status=302, headers={"Location":"https://us.aws.cdn.hf.co/object"}))
+        with patch.object(inputs.http.client, "HTTPSConnection", side_effect=connection) as https:
+            with self.assertRaisesRegex(ValueError, "redirect limit"):
+                inputs._fetch(entry["url"], io.BytesIO(), entry)
+            self.assertEqual(https.call_count, inputs.MAX_REDIRECTS + 1)
+
+    def test_response_byte_limit_hash_and_read_timeout(self):
+        blob = b"synthetic"
+        entry = self._entry(blob)
+        for response, message in (
+            (FakeResponse(blob + b"X"), "exceeds pinned size"),
+            (FakeResponse(blob[:-1]), "shorter"),
+            (FakeResponse(b"x"*len(blob)), "SHA-256"),
+            (FakeResponse(blob, headers={"Content-Length":str(len(blob)+1)}), "Content-Length"),
+        ):
+            with self.subTest(message=message):
+                target = io.BytesIO()
+                with patch.object(inputs.http.client, "HTTPSConnection", return_value=self._connection(response)):
+                    with self.assertRaisesRegex(ValueError, message):
+                        inputs._fetch(entry["url"], target, entry)
+                self.assertLessEqual(len(target.getvalue()), len(blob))
+        response = FakeResponse(blob)
+        with patch.object(response, "read1", side_effect=TimeoutError("simulated socket timeout")):
+            with patch.object(inputs.http.client, "HTTPSConnection", return_value=self._connection(response)):
+                with self.assertRaises(TimeoutError):
+                    inputs._fetch(entry["url"], io.BytesIO(), entry)
+
+    def test_hard_deadline_leaves_no_temporary_file(self):
+        entry = self._entry(b"fixture")
+        manifest = {"fonts": [], "datasets": [entry]}
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / entry["path"]
+            with patch.object(inputs.subprocess, "run", side_effect=subprocess.TimeoutExpired("worker", 180)) as run:
+                with self.assertRaisesRegex(TimeoutError, "deadline"):
+                    inputs.download(root, manifest)
+            self.assertFalse(target.exists())
+            self.assertEqual(list(target.parent.iterdir()), [])
+            self.assertLessEqual(run.call_args.kwargs["timeout"], inputs.FILE_TIMEOUT)
+            with patch.object(inputs.time, "monotonic", side_effect=[0, inputs.TOTAL_TIMEOUT + 1]):
+                with self.assertRaisesRegex(TimeoutError, "deadline"):
+                    inputs.download(root, manifest)
 
     def test_hash_and_v1_receipt_fail_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
