@@ -166,6 +166,57 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         return real.append_digit_evidence(fence,record["diagnostic"],record.get("accepted_digests",()),
                                            completed_at_ms=record["completed_at_ms"],deadline=time.monotonic()+2)
 
+    async def rotated_reference_sheet_case(self,frame_count,expected_sheets):
+        # The input JPEG is bounded to 1600x1200; applying the configured
+        # orientation expands its registered reference to 1530x1829. No
+        # physical camera, model weights, or private capture is involved.
+        from reader.vision import oriented_image
+        from reader.digit_evidence import MAX_PENDING_ALIGNED_BYTES
+        orientation={"quarter_turns":1,"fine_millidegrees":-13000}
+        self.images=[]
+        for i in range(frame_count+1):
+            im=frame().resize((1600,1200))
+            ImageDraw.Draw(im).rectangle((795,595,805,605),fill=(160+i*15,170,180))
+            out=io.BytesIO();im.save(out,"JPEG",quality=95)
+            self.images.append(verify_jpeg(out.getvalue()))
+        upright=oriented_image(self.images[0],orientation)
+        self.assertEqual(upright.size,(1530,1829))
+        # Both frames previously exceeded the per-attempt 8 MiB limit
+        # individually. Keep the exact aligned reference, not a thumbnail.
+        self.assertGreater(upright.width*upright.height*4,8*1024*1024)
+        digits=[{**r,"rect":{"x":200000+i*76000,"y":445000,"width":68000,"height":110000}}
+                for i,r in enumerate(DIGITS)]
+        tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
+        self.store=Store(Path(tmp.name)/"rotated.sqlite3");self.store.initialize()
+        self.store.create_source(SOURCE,"Synthetic","http://192.168.10.2/image",None,None)
+        self.config=self.store.create_setup(METER,"Synthetic",SOURCE,0,self.images[0],orientation,
+                                            digits,[],{**OP,"frames_per_attempt":frame_count,"retry_count":1})
+        self.readings=CommittingStore(self.store);self.readings.initialize()
+        fence,decision,allowed,_=await self.execute(frame_indexes=tuple(range(1,frame_count+1)))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
+        detail=self.readings.digit_evidence(METER,fence.observation_id)
+        self.assertIsNotNone(detail)
+        self.assertEqual([f["has_sheet"] for f in detail["frames"]],expected_sheets)
+        self.assertLessEqual(2*upright.width*upright.height*4,MAX_PENDING_ALIGNED_BYTES)
+        self.assertGreater(3*upright.width*upright.height*4,MAX_PENDING_ALIGNED_BYTES)
+        path=f"/api/v1/meters/{METER}/attempts/{fence.observation_id}/digit-evidence"
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            response=client.get(path);self.assertEqual(response.status_code,200)
+            self.assertEqual(response.json(),detail)
+            for i,expected in enumerate(expected_sheets):
+                self.assertEqual(detail["frames"][i]["capture_digest"],self.images[i+1].digest)
+                sheet=client.get(path+f"/{i}/sheet")
+                self.assertEqual(sheet.status_code,200 if expected else 404)
+                if expected:
+                    self.assertEqual(sheet.headers["cache-control"],"no-store")
+                    image=verify_jpeg(sheet.content);self.assertEqual((image.width,image.height),(640,96))
+
+    async def test_two_default_frames_keep_sheets_on_large_rotated_reference(self):
+        await self.rotated_reference_sheet_case(2,[True,True])
+
+    async def test_large_rotated_reference_over_cap_keeps_metadata_and_acceptance(self):
+        await self.rotated_reference_sheet_case(3,[True,True,False])
+
     async def test_context_assisted_runtime_durable_evidence_and_no_anchor_renewal(self):
         self.readings=CommittingStore(self.store)
         # Three independent images qualify a v1 raw optical anchor.

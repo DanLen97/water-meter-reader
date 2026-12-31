@@ -52,8 +52,11 @@ rendering/storage budget cannot retain it, details remain unavailable, never
 reconstructed. Optional contact-sheet rendering and detail insertion occur only after the
 mandatory attempt, reading and any required contextual proof have committed.
 One process-wide nonwaiting optional worker reserve (no queue) has a separate
-one-second deadline; retained aligned RGB references are capped at 8 MiB per
-attempt. The worker does not use mandatory image slots or the scheduling record
+one-second deadline; retained aligned RGB references are capped at 32 MiB per
+attempt (at most 96 MiB across two default concurrent attempts and the single
+detached worker, conservatively four bytes per pixel). This accommodates two
+1600x1200 captures expanded by a 90 degree and -13 degree orientation (~21.35 MiB);
+frames beyond the cap retain metadata only. The worker does not use mandatory image slots or the scheduling record
 budget. A stalled worker prevents another optional worker from accumulating,
 not subsequent measurements. The late append revalidates the retained exact
 parent, identity and stored contextual proof, uses a nonwaiting database writer
