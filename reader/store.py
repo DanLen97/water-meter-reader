@@ -25,7 +25,12 @@ def record(row: sqlite3.Row) -> dict:
         whole, fraction = divmod(volume, ML_PER_M3)
         baseline = f"{whole}.{fraction:06d}".rstrip("0").rstrip(".")
     return {"id": row["id"], "name": row["name"], "mode": "demo",
-            "baseline_m3": baseline, "source_id": row["source_id"]}
+            "baseline_m3": baseline, "source_id": row["source_id"],
+            "acquisition_enabled": row["acquisition_enabled"] == 1}
+
+
+_METER_RECORDS = """SELECT m.*,json_extract(c.document,'$.operation.enabled') AS acquisition_enabled
+                    FROM meters m JOIN meter_configuration c ON c.meter_id=m.id"""
 
 
 def source_record(row: sqlite3.Row) -> dict:
@@ -38,8 +43,8 @@ class Store:
         self.path = path
 
     @contextmanager
-    def connect(self):
-        connection = sqlite3.connect(self.path, timeout=5)
+    def connect(self, *, timeout=5):
+        connection = sqlite3.connect(self.path, timeout=timeout)
         connection.row_factory = sqlite3.Row
         connection.execute('PRAGMA foreign_keys = ON')
         try:
@@ -159,11 +164,11 @@ class Store:
     def meters(self):
         with self.connect() as db:
             return [record(row) for row in db.execute(
-                "SELECT * FROM meters ORDER BY rowid")]
+                _METER_RECORDS+" ORDER BY m.rowid")]
 
     def get(self, meter_id: str):
         with self.connect() as db:
-            row = db.execute("SELECT * FROM meters WHERE id = ?", (meter_id,)).fetchone()
+            row = db.execute(_METER_RECORDS+" WHERE m.id = ?", (meter_id,)).fetchone()
             return None if row is None else record(row)
 
     def create(self, meter_id: str, name: str, baseline_ml: int | None, source_id: str | None = None):
@@ -177,7 +182,7 @@ class Store:
             insert_state(db, meter_id)
             if baseline_ml is not None:
                 record_manual_baseline(db, meter_id, baseline_ml, False)
-            return record(db.execute("SELECT * FROM meters WHERE id = ?", (meter_id,)).fetchone())
+            return record(db.execute(_METER_RECORDS+" WHERE m.id = ?", (meter_id,)).fetchone())
 
     def update(self, meter_id: str, changes: dict):
         with self.connect() as db:
@@ -204,7 +209,35 @@ class Store:
                 save_state(db, meter_id, state)
             db.execute("UPDATE meters SET name = ?, baseline_ml = ?, source_id = ? WHERE id = ?",
                        (name, baseline, source_id, meter_id))
-            return record(db.execute("SELECT * FROM meters WHERE id = ?", (meter_id,)).fetchone())
+            return record(db.execute(_METER_RECORDS+" WHERE m.id = ?", (meter_id,)).fetchone())
+
+    def delete_meter(self, meter_id, expected_revision):
+        """Delete one meter and its FK-scoped records, never its source.
+
+        Caller holds the idle MQTT worker guard; the same database writer
+        transaction fences all settings, attempts and broker send gates.
+        Existing retained ownership must be cleaned by explicitly authorized
+        MQTT reconciliation before deletion, never by this endpoint.
+        """
+        from .mqtt_output import KINDS, meter_topic
+        with self.connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM meters WHERE id=?",(meter_id,)).fetchone() is None:
+                return False
+            require_revision(load_state(db,meter_id),expected_revision)
+            settings=db.execute("SELECT installation_id,enabled FROM mqtt_settings WHERE singleton=1").fetchone()
+            if settings is None or settings["enabled"]:
+                raise ConfigurationConflict("Disable Home Assistant output before deleting a meter")
+            installation=settings["installation_id"]
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mqtt_owned'").fetchone():
+                topics=tuple(meter_topic(installation,meter_id,kind,config) for kind in KINDS for config in (False,True))
+                placeholders=','.join('?' for _ in topics)
+                if db.execute(f"SELECT 1 FROM mqtt_owned WHERE installation=? AND topic IN ({placeholders}) LIMIT 1",
+                              (installation,*topics)).fetchone():
+                    raise ConfigurationConflict("Complete pending Home Assistant retained-topic cleanup before deleting this meter")
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mqtt_event_floor'").fetchone():
+                db.execute("DELETE FROM mqtt_event_floor WHERE installation=? AND meter=?",(installation,meter_id))
+            return db.execute("DELETE FROM meters WHERE id=?",(meter_id,)).rowcount==1
 
     @staticmethod
     def check_source(db, source_id):
@@ -381,6 +414,20 @@ class Store:
             meter = db.execute("SELECT * FROM meters WHERE id=?", (meter_id,)).fetchone()
             return configuration_record(db, meter, state, reference_meta(db, meter_id))
 
+    @staticmethod
+    def _require_acquisition(db,meter_id,state,reference,source_id,operation,baseline,was_enabled):
+        if not was_enabled:
+            Store._check_enable_capacity(db)
+        if (source_id is None or reference is None or not state["baseline_confirmed"]
+                or baseline_issue(state,reference,baseline) is not None or operation["max_rate_m3_per_hour"] is None
+                or state["confirmed_geometry_revision"]!=state["geometry_revision"]
+                or state["confirmed_reference_digest"]!=reference["digest"]
+                or state["confirmed_source_id"]!=source_id):
+            raise CalibrationError("Acquisition requires confirmed current camera, geometry, baseline and maximum rate")
+        from .reading_store import requires_resume
+        if requires_resume(db,meter_id,state,reference,source_id):
+            raise ConfigurationConflict("Review manual replacement or resume before enabling acquisition")
+
     def patch_configuration(self, meter_id, expected_revision, step, changes, image=None):
         with self.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -435,6 +482,19 @@ class Store:
                                                previous_geometry=old, previous_anchors=state["anchors"])
                     state.update(**validated, anchors=anchors)
                     geometry_changed = True
+            elif step == "acquisition":
+                # Dedicated enable-only mutation; never reconfirm, replace or
+                # alter a baseline, HA inclusion, geometry or other operation.
+                enabled=changes["enabled"]
+                if type(enabled) is not bool:
+                    raise CalibrationError("Acquisition enabled must be a boolean")
+                if enabled:
+                    self._require_acquisition(db,meter_id,state,reference,source_id,state["operation"],baseline,was_enabled)
+                    capacity=state["operation"].get("rollover_capacity_m3")
+                    if capacity is not None:
+                        frame=orientation_frame(reference_dimensions(reference),state["orientation"])
+                        validate_rollover_capacity(state,frame,capacity)
+                state["operation"]["enabled"]=enabled
             elif step == "operation":
                 operation = validate_operation(changes["operation"],previous=state["operation"])
                 baseline = parse_m3(operation["baseline_m3"])
@@ -465,17 +525,7 @@ class Store:
                     frame = orientation_frame(reference_dimensions(reference),state["orientation"])
                     validate_rollover_capacity(state,frame,operation["rollover_capacity_m3"])
                 if operation["enabled"]:
-                    if not was_enabled:
-                        self._check_enable_capacity(db)
-                    if (source_id is None or reference is None or not state["baseline_confirmed"]
-                            or issue is not None or operation["max_rate_m3_per_hour"] is None
-                            or state["confirmed_geometry_revision"]!=state["geometry_revision"]
-                            or state["confirmed_reference_digest"]!=reference["digest"]
-                            or state["confirmed_source_id"]!=source_id):
-                        raise CalibrationError("Acquisition requires confirmed current camera, geometry, baseline and maximum rate")
-                    from .reading_store import requires_resume
-                    if requires_resume(db,meter_id,state,reference,source_id):
-                        raise ConfigurationConflict("Review manual replacement or resume before enabling acquisition")
+                    self._require_acquisition(db,meter_id,state,reference,source_id,operation,baseline,was_enabled)
                 state["operation"] = {key:value for key,value in operation.items() if key != "baseline_m3"}
             else:
                 raise CalibrationError("Unknown configuration step")

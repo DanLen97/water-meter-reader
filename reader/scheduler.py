@@ -375,6 +375,35 @@ class Scheduler:
         return min((slot.due_at for meter_id, slot in self._slots.items()
                     if slot.due_at is not None and meter_id not in self._running), default=None)
 
+    def request_now(self,meter_id:str,generation:int,*,before_schedule:Callable[[],None]|None=None) -> bool:
+        """Advance one existing eligible due slot, never run another attempt.
+
+        Do not bypass an active attempt, scheduled retry backoff or provisional
+        corroboration. A request adds no queue entries or concurrency capacity.
+        A bounded synchronous metadata callback may capture the last committed
+        attempt identity while this slot is idle. No event-loop yield or lease
+        lock spans the callback. Failed metadata lookup never advances the slot.
+        Normal dispatch, persisted preparation/commit fences and completion
+        scheduling remain authoritative.
+        """
+        def eligible(slot,now):
+            return (not self._closed and self._runner_active and slot is not None
+                    and slot.plan.eligible and slot.plan.generation==generation
+                    and meter_id not in self._running and not slot.retry_index and slot.provisional is None
+                    and slot.due_at is not None and slot.due_at>now)
+        with self._lease_lock:
+            slot=self._slots.get(meter_id)
+            if not eligible(slot,self._now()):return False
+        # All slot mutation and dispatch runs on this same event loop. There
+        # is deliberately no await between checking idle, reading and queuing.
+        if before_schedule is not None:before_schedule()
+        with self._lease_lock:
+            now=self._now()
+            if self._slots.get(meter_id) is not slot or not eligible(slot,now):return False
+            slot.due_at=now
+            self._wake.set()
+            return True
+
     def dispatch_due(self) -> int:
         """Start only currently due work within the available capacity."""
         if self._closed:

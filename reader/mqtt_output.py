@@ -141,6 +141,12 @@ class OutputJournal:
                             (installation,meter,*key))
         return True
 
+def meter_topic(installation: str,meter_id: str,kind: str,config: bool=False) -> str:
+    """Exact owned topic identity shared by reconciliation and local deletion guard."""
+    uid=f"wmr_{installation}_{meter_id}_{kind}"
+    return f"homeassistant/sensor/{uid}/config" if config else f"water_meter_reader/{installation}/{meter_id}/{kind}"
+
+
 class MqttReconciler:
     """Serial, snapshot-driven output. No queued historical values.
 
@@ -157,8 +163,7 @@ class MqttReconciler:
         self._lock=Lock()
 
     def _topic(self,meter_id: str,kind: str,config: bool=False) -> str:
-        uid=f"wmr_{self.installation}_{meter_id}_{kind}"
-        return f"homeassistant/sensor/{uid}/config" if config else f"water_meter_reader/{self.installation}/{meter_id}/{kind}"
+        return meter_topic(self.installation,meter_id,kind,config)
 
     def _desired(self,meter: MeterOutput) -> dict[str,str]:
         result={}

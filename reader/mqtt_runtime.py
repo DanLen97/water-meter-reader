@@ -136,6 +136,19 @@ class MqttRuntime:
         self._stop.set()
         self._wake.set()
 
+    @contextmanager
+    def idle_guard(self):
+        """Prevent stale journal reservations while deleting a local meter.
+
+        Do not wait on a worker performing network I/O; callers report busy.
+        The protected local transaction never initiates transport or cleanup.
+        """
+        acquired=self._lock.acquire(blocking=False)
+        try:
+            yield acquired
+        finally:
+            if acquired:self._lock.release()
+
     def tick(self) -> ReconcileResult:
         if self._stop.is_set() or not self._lock.acquire(blocking=False):
             return ReconcileResult("superseded")
