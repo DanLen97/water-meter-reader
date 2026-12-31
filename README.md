@@ -12,6 +12,10 @@ The reader runs as a standalone Docker/Compose service with a local browser setu
 
 For the local V2 roller model, use the [verified model-package setup](docs/development.md#local-v2-model-package). The exact approved V2 package permits normal guarded local measurement attempts for eight confirmed rollers without dials, subject to the model, clock and consensus policy. Home Assistant output still requires separate explicit opt-in. See the [model card](docs/model-card.md) and [training recipe](docs/model-training.md) for model evidence and provenance. See [compatible local model package contracts](docs/model-packages.md) for alternative diagnostic models.
 
+## Optional demo camera
+
+Start a synthetic standalone JPEG camera for setup and testing without a physical meter. See [the demo camera guide](docs/demo-camera.md) for standalone startup, Reader integration and deterministic settings.
+
 ## Home Assistant OS app (experimental)
 
 The [Home Assistant OS app](water_meter_reader/DOCS.md) runs locally through administrator-only authenticated ingress, without a published host port or required Home Assistant API access. Configuration, readings and diagnostics persist in the app's private data. The optional exact V2 model uses the same restricted operational policy. Acquisition and Home Assistant inclusion remain off by default.
