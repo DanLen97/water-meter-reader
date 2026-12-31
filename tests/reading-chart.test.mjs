@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {parseSeries,seriesRange,chartGeometry,nearestPoint,formatMl} from '../web/reading-chart.mjs';
+import {parseSeries,seriesRange,chartGeometry,nearestPoint,pointNear,formatMl} from '../web/reading-chart.mjs';
 const meter='11111111-1111-4111-8111-111111111111',now=2208988800000;
 const point=(time,total_m3)=>({observed_at_ms:time,total_m3});
 const series=points=>({meter_id:meter,points});
@@ -64,4 +64,14 @@ test('regular five-minute accepted series highlights one missing confirmation bu
   assert.equal(g.line.match(/M/g).length,2);
   // Two gaps provide too little evidence for a historical cadence inference.
   const sparse=chartGeometry(data.slice(2,5),720);assert.deepEqual(sparse.gapBands,[]);
+});
+
+
+test('pointer hit test selects only an actual retained point within a visual radius, never a long gap',()=>{
+  const data=parseSeries(series([point(now-3*3600000,'1'),point(now,'2')]),meter),g=chartGeometry(data,400);
+  assert.equal(pointNear(g,g.points[0].x,g.points[0].y,1,1,16),0);
+  assert.equal(pointNear(g,g.points[1].x-10,g.points[1].y,1,1,16),1);
+  assert.equal(pointNear(g,(g.points[0].x+g.points[1].x)/2,(g.points[0].y+g.points[1].y)/2,1,1,16),-1);
+  assert.equal(pointNear(g,g.points[1].x-10,g.points[1].y,2,1,16),-1);
+  assert.equal(pointNear(g,g.points[1].x,g.points[1].y+25,1,1,16),-1);
 });

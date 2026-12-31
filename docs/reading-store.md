@@ -112,7 +112,11 @@ The small diagnostic graph is on the History tab only. Its 6 h / 24 h / 7 d /
 All ranges select actual retained timestamps (the default 24 h ends at the
 browser's current time). Empty and single-point ranges are shown explicitly.
 The vertical coordinates use exact integer millilitre differences, and point
-inspection shows the actual local timestamp and exact cumulative m³ value.
+inspection shows the actual local timestamp (including stored fractional seconds
+and UTC offset) and exact cumulative m³ value in a point-anchored tooltip.
+Hover and touch require a nearby retained point; keyboard navigation uses the
+same actual points. There is no permanent visible detail row, and an accessible
+point description remains available.
 Line segments link only adjacent observations no more than one hour apart and
 not separated by a long gap relative to the visible lower median positive
 spacing. With at least three positive intervals, the gap threshold is the
