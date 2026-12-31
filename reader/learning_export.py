@@ -18,10 +18,9 @@ from fastapi import HTTPException
 from starlette.responses import StreamingResponse
 
 from .calibration import confirmed_display_bounds_ml, format_m3, orientation_frame
-from .consensus import Reason
 from .images import MAX_IMAGE_BYTES, verify_jpeg
 from .learning_store import (MAX_METER_COUNT, MAX_TOTAL_BYTES, MAX_GEOMETRY_BYTES,
-                             MAX_REVISION, MAX_TIMESTAMP, parse_geometry)
+                             MAX_REVISION, MAX_TIMESTAMP, LEARNING_REASONS, parse_geometry)
 from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY
 from .store import Store
 from .volume import MAX_VOLUME_ML, parse_m3
@@ -38,16 +37,6 @@ _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
 _POLICIES = frozenset(p.policy_id for p in (V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY))
 _ATTEMPT_STATUSES = frozenset(("accepted", "rejected", "provisional", "failed"))
-# Only reviewed, stable adapter/consensus reason codes can leave the database;
-# arbitrary exception messages, user strings and source configuration cannot.
-_REASONS = frozenset(r.value for r in Reason) | frozenset((
-    "prepare_error", "prepare_timeout", "snapshot_stale", "capture_error", "capture_timeout",
-    "invalid_frame", "frame_budget", "evaluation_error", "evaluation_timeout", "invalid_evaluation",
-    "adapter_cancelled", "scheduler_error", "record_unconfirmed", "invalid_evidence", "invalid_provisional",
-    "configuration_review_required", "invalid_source", "camera_redirect", "camera_auth", "camera_http",
-    "camera_timeout", "camera_connection", "camera_busy", "image_type", "image_invalid", "image_size",
-    "image_dimensions",
-))
 
 
 def _matched(pattern, value):
@@ -143,7 +132,7 @@ def _manifest(row, meter_id):
             or parse_m3(geometry["resolution_m3"]) != resolution
             or not _matched(_SHA, row["sha256"]) or not _matched(_SHA, row["calibration_revision"])
             or not _matched(_SHA, row["acquisition_revision"])
-            or row["attempt_status"] not in _ATTEMPT_STATUSES or row["attempt_reason"] not in _REASONS
+            or row["attempt_status"] not in _ATTEMPT_STATUSES or row["attempt_reason"] not in LEARNING_REASONS
             or not _integer(row["attempt_completed_at_ms"], 0, MAX_TIMESTAMP)
             or not _integer(row["capture_sequence"], 1)
             or not _integer(row["capture_observed_at_ms"], 0, MAX_TIMESTAMP)
@@ -194,7 +183,7 @@ class _ExportResponse(StreamingResponse):
             while chunk := file.read(_CHUNK_BYTES):
                 yield chunk
         super().__init__(chunks(), media_type="application/zip", headers={
-            "Content-Disposition": 'attachment; filename="learning-examples.zip"',
+            "Content-Disposition": 'attachment; filename="water-meter-learning.zip"',
             "Content-Length": str(size), "Cache-Control": "no-store",
         })
         # If a response is abandoned before ASGI invocation, its last reference

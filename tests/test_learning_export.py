@@ -102,7 +102,7 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
             db.execute("UPDATE learning_examples SET label_ml=2500000,revision=3 WHERE id=?", (chosen,))
         response=self.export()
         self.assertEqual(response.headers["cache-control"],"no-store")
-        self.assertIn("attachment", response.headers["content-disposition"])
+        self.assertEqual(response.headers["content-disposition"],'attachment; filename="water-meter-learning.zip"')
         content=await self.body(response)
         self.assertEqual(int(response.headers["content-length"]),len(content))
         with zipfile.ZipFile(io.BytesIO(content)) as archive:
@@ -207,7 +207,7 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
             response=client.get(path)
             self.assertEqual(response.status_code,200,response.text[:100] if response.status_code!=200 else "")
             self.assertEqual(response.headers["cache-control"],"no-store")
-            self.assertIn("attachment",response.headers["content-disposition"])
+            self.assertEqual(response.headers["content-disposition"],'attachment; filename="water-meter-learning.zip"')
             with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
                 self.assertEqual(archive.read(f"images/{chosen}.jpg"),image.data)
                 self.assertEqual(len(archive.read("manifest.jsonl").splitlines()),1)
