@@ -217,7 +217,7 @@ test("edits source name and demo baseline independently, preserves exact value a
     await page.getByText("Kamerazuordnung gespeichert.",{exact:true}).waitFor();
     assert.deepEqual(calls[0].body,{expected_revision:0,step:"source",name:"Test Wasser"});
     await page.getByRole("button",{name:"5 Betrieb",exact:true}).click();
-    const baseline=page.getByLabel("Manueller Demo-Ausgangswert (m³)");
+    const baseline=page.getByLabel("Manueller Ausgangswert (m³)");
     await baseline.fill("9223372036854,775808");
     const saveButton=page.getByRole("button",{name:"Speichern",exact:true});
     await saveButton.scrollIntoViewIfNeeded();const originalPosition=await saveButton.boundingBox();
@@ -243,6 +243,7 @@ test("new demo meter is created only after all required wizard steps, with no HT
   await withPage(320,"en-US",async({page,calls,setFailCreate})=>{
     const malicious="<img src=x onerror=alert(1)>";
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByText("Enter a meter name of 1–100 characters.",{exact:true}).waitFor();
@@ -251,6 +252,7 @@ test("new demo meter is created only after all required wizard steps, with no HT
     await page.getByRole("button",{name:"Cancel",exact:true}).click();
     assert.equal(calls.length,0);
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByLabel("Meter name").fill(malicious);
     await page.getByRole("button",{name:"Continue",exact:true}).click();
@@ -258,15 +260,15 @@ test("new demo meter is created only after all required wizard steps, with no HT
     assert.equal(await page.getByLabel("Meter name").inputValue(),malicious);
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await completeWizardGeometry(page);
-    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Manual baseline (m³)").fill("0.000001");
     await page.getByLabel("Maximum rate (m³/h)").fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
     assert.equal(calls.length,0);
-    setFailCreate();await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    setFailCreate();await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByText("Creation failed. Your setup is retained.",{exact:true}).waitFor();
-    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    assert.equal(await page.getByLabel("Manual baseline (m³)").inputValue(),"0.000001");
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByRole("heading",{name:malicious,exact:true}).waitFor();
     assert.equal(await page.locator("img").count(),0);
     assert.deepEqual(calls[0].body,calls[1].body);
@@ -312,7 +314,8 @@ test("recovers list and mismatched detail responses, with accessible preferences
 test("empty installation requires a reference and explicit baseline before adding a meter, never invents a reading",async()=>{
   await withPage(1200,"en-US",async({page,calls})=>{
     await page.getByRole("heading",{name:"No meters",exact:true}).waitFor();
-    await page.getByRole("button",{name:"Create demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Create meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});await page.getByLabel("Meter name").fill("Calibrated");
     await page.getByRole("button",{name:"Continue",exact:true}).click();await page.getByLabel("Upload JPEG reference").waitFor();
     await page.getByRole("button",{name:"Continue",exact:true}).click();
@@ -320,21 +323,21 @@ test("empty installation requires a reference and explicit baseline before addin
     assert.equal(calls.length,0);
     await completeWizardGeometry(page);
     await page.getByLabel("Maximum rate (m³/h)").fill("2");
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByText("Review all regions and explicitly confirm geometry.",{exact:true}).waitFor();
     await page.getByLabel("Confirm geometry",{exact:true}).check();
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByText("Enter an exact baseline and explicitly confirm it.",{exact:true}).waitFor();
     assert.equal(calls.length,0);
-    await page.getByLabel("Manual demo baseline (m³)").fill("0");
+    await page.getByLabel("Manual baseline (m³)").fill("0");
     await page.getByLabel("Confirm baseline",{exact:true}).check();
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByRole("heading",{name:"Calibrated",exact:true}).waitFor();
     assert.equal(calls.length,1);assert.equal(calls[0].body.operation.baseline_m3,"0");
     await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
     await page.getByRole("tab",{name:"Overview"}).focus();await page.keyboard.press("ArrowRight");
     assert.equal(await page.getByRole("tab",{name:"Configuration"}).getAttribute("aria-selected"),"true");
-    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0");
+    assert.equal(await page.getByLabel("Manual baseline (m³)").inputValue(),"0");
     await page.getByRole("tab",{name:"History"}).click();
     await page.getByText("No readings available.",{exact:true}).waitFor();
   },{empty:true});
@@ -344,13 +347,16 @@ test("uncertain save requires reloading and checking the stored state before ano
   await withPage(320,"en-US",async({page,calls,setUncertainPatch})=>{
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByRole("button",{name:"1 Image source",exact:true}).click();
+    // Wait for both the configuration and camera list before editing the rendered input.
+    await page.locator("#camera-source:not([disabled])").waitFor();
     await page.getByLabel("Meter name").fill("Possibly saved");
+    assert.equal(await page.getByLabel("Meter name").inputValue(),"Possibly saved");
     setUncertainPatch();await page.getByRole("button",{name:"Save assignment",exact:true}).click();
     await page.getByText("Save could not be confirmed. Check the stored configuration before retrying.",{exact:true}).waitFor();
     assert.equal(await page.getByRole("button",{name:"Save assignment",exact:true}).isDisabled(),true);
     await page.getByRole("tab",{name:"Overview"}).click();await page.getByRole("tab",{name:"Configuration"}).click();
     assert.equal(await page.getByRole("button",{name:"Save assignment",exact:true}).isDisabled(),true);
-    assert.equal(calls.length,1);
+    assert.deepEqual(calls,[{method:"PATCH",body:{expected_revision:0,step:"source",name:"Possibly saved"}}]);
     await page.getByRole("button",{name:"Reload and review"}).click();
     await page.getByRole("heading",{name:"Possibly saved",exact:true}).waitFor();
     await page.getByRole("tab",{name:"Configuration"}).click();await page.getByRole("button",{name:"1 Image source",exact:true}).click();
@@ -545,6 +551,7 @@ test("German camera diagnostics remain localized and do not invent a reading",as
 test("guided calibration requires a reviewed reference, exact regions and explicit baseline before setup",async()=>{
   await withPage(320,"en-US",async({page,calls})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("button",{name:"1 Image source",exact:true}).waitFor();
     await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByLabel("Meter name").fill("Synthetic calibrated meter");
@@ -556,12 +563,12 @@ test("guided calibration requires a reviewed reference, exact regions and explic
     await page.getByLabel("Decimal exponent").fill("-6");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByRole("button",{name:"Continue",exact:true}).click();
-    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Manual baseline (m³)").fill("0.000001");
     await page.getByLabel("Maximum rate (m³/h)").fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
     assert.equal(calls.length,0);
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByRole("heading",{name:"Synthetic calibrated meter",exact:true}).waitFor();
     assert.equal(calls.length,1);
     assert.equal(calls[0].body.orientation.quarter_turns,1);
@@ -606,17 +613,18 @@ test("pointer-dragged roller stays a local draft until explicit independent save
 test("wizard rejects a changed selected camera revision, retains drafts and requires explicit source review before a new setup",async()=>{
   await withPage(320,"en-US",async({page,calls,changeSource,meterRecords})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Revision guarded meter");
     await page.getByLabel("Camera source",{exact:true}).selectOption("44444444-4444-4444-8444-444444444444");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await completeWizardGeometry(page);
-    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Manual baseline (m³)").fill("0.000001");
     await page.getByLabel("Maximum rate (m³/h)").fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
     changeSource();
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByText("The selected camera changed. Review it again before continuing.",{exact:true}).first().waitFor();
     assert.equal(calls.length,1);assert.equal(calls[0].body.source_revision,0);
     assert.equal(meterRecords.size,1);
@@ -630,13 +638,13 @@ test("wizard rejects a changed selected camera revision, retains drafts and requ
     assert.equal(await page.getByLabel("Decimal exponent").inputValue(),"-6");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await page.getByRole("button",{name:"Continue",exact:true}).click();
-    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
+    assert.equal(await page.getByLabel("Manual baseline (m³)").inputValue(),"0.000001");
     assert.equal(await page.getByLabel("Confirm geometry",{exact:true}).isChecked(),false);
     assert.equal(await page.getByLabel("Confirm baseline",{exact:true}).isChecked(),false);
     assert.equal(calls.length,1);
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByRole("heading",{name:"Revision guarded meter",exact:true}).waitFor();
     assert.equal(calls.length,2);assert.equal(calls[1].body.source_revision,1);
     assert.equal(calls[1].body.reference_jpeg_base64,calls[0].body.reference_jpeg_base64);
@@ -675,6 +683,7 @@ test("dirty regions prevent reference changes and both drafts can be explicitly 
 test("reselecting byte-identical wizard reference preserves rotated geometry and original bytes",async()=>{
   await withPage(320,"en-US",async({page,calls})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Unchanged image");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
@@ -696,15 +705,16 @@ test("reselecting byte-identical wizard reference preserves rotated geometry and
 test("replacing a reference keeps the historical manual value but visibly invalidates its current confirmation",async()=>{
   await withPage(320,"en-US",async({page,calls})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Calibration boundary");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await completeWizardGeometry(page);
-    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Manual baseline (m³)").fill("0.000001");
     await page.getByLabel("Maximum rate (m³/h)").fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByRole("heading",{name:"Calibration boundary",exact:true}).waitFor();
     await page.getByRole("tab",{name:"Configuration"}).click();
     await page.getByText("Stored baseline confirmed.",{exact:true}).waitFor();
@@ -714,7 +724,7 @@ test("replacing a reference keeps the historical manual value but visibly invali
     await page.getByRole("button",{name:"Store reference",exact:true}).click();
     await page.getByText("Reference image stored.",{exact:true}).waitFor();
     await page.getByRole("button",{name:"5 Operation",exact:true}).click();
-    assert.equal(await page.getByLabel("Manual demo baseline (m³)").inputValue(),"0.000001");
+    assert.equal(await page.getByLabel("Manual baseline (m³)").inputValue(),"0.000001");
     await page.getByText("Manual baseline stored, not confirmed for the current calibration.",{exact:true}).waitFor();
     assert.equal(await page.getByLabel("Confirm baseline",{exact:true}).isDisabled(),true);
     assert.equal(await page.getByText("Stored baseline confirmed.",{exact:true}).count(),0);
@@ -760,6 +770,7 @@ test("same-field remote rename requires explicit choice instead of silent rebase
 test("late reference capture from camera A is revoked after choosing camera B in the wizard",async()=>{
   await withPage(320,"en-US",async({page,calls,setCaptureDelay})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Second camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Capture provenance");
     await page.getByLabel("Camera source",{exact:true}).selectOption("44444444-4444-4444-8444-444444444444");
@@ -780,6 +791,7 @@ test("late reference capture from camera A is revoked after choosing camera B in
 test("using a camera test frame is explicit and a later name-only source revision revokes the camera-derived reference",async()=>{
   await withPage(320,"en-US",async({page,calls})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Test frame provenance");
     await page.getByLabel("Camera source",{exact:true}).selectOption("44444444-4444-4444-8444-444444444444");
@@ -804,6 +816,7 @@ test("using a camera test frame is explicit and a later name-only source revisio
 test("oversized raw JPEG SOF is rejected before browser decode or configuration write",async()=>{
   await withPage(320,"en-US",async({page,calls})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Header bounds");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
@@ -819,6 +832,7 @@ test("oversized raw JPEG SOF is rejected before browser decode or configuration 
 test("first local image automatically proposes tentative regions, adopting one changes only its draft and requires explicit significance",async()=>{
   await withPage(320,"en-US",async({page,calls,proposalCalls})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Synthetic proposals");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
@@ -847,6 +861,7 @@ test("first local image automatically proposes tentative regions, adopting one c
 test("late proposal from an old orientation is discarded and explicit retry uses the current orientation",async()=>{
   await withPage(320,"en-US",async({page,calls,proposalCalls,setProposalDelay})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Rotated proposal fixture");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
@@ -869,15 +884,16 @@ test("late proposal from an old orientation is discarded and explicit retry uses
 test("stored reference suggestions use revision and digest, never replace confirmed geometry or persist on adoption",async()=>{
   await withPage(1200,"en-US",async({page,calls,proposalCalls,setProposalMode})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Confirmed proposal fixture");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
     await completeWizardGeometry(page);
-    await page.getByLabel("Manual demo baseline (m³)").fill("0.000001");
+    await page.getByLabel("Manual baseline (m³)").fill("0.000001");
     await page.getByLabel("Maximum rate (m³/h)").fill("2");
     await page.getByLabel("Confirm geometry",{exact:true}).check();
     await page.getByLabel("Confirm baseline",{exact:true}).check();
-    await page.getByRole("button",{name:"Add demo meter",exact:true}).click();
+    await page.getByRole("button",{name:"Add meter",exact:true}).click();
     await page.getByRole("heading",{name:"Confirmed proposal fixture",exact:true}).waitFor();
     const original=calls[0].body.digits[0];
     setProposalMode("provisional");
@@ -910,6 +926,7 @@ test("stored reference suggestions use revision and digest, never replace confir
 test("manual fallback remains usable after empty and busy proposal responses without shifting status controls",async()=>{
   await withPage(320,"de-DE",async({page,calls,setProposalError})=>{
     await page.getByRole("button",{name:"Neuer Zähler",exact:true}).click();
+    await page.getByRole("button",{name:"Erweiterte Einrichtung",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Zählername").fill("Manuell");
     await page.getByRole("button",{name:"Weiter",exact:true}).click();
@@ -934,6 +951,7 @@ test("manual fallback remains usable after empty and busy proposal responses wit
 test("late proposals for replaced raw image and malformed orientation metadata cannot paint the current draft",async()=>{
   await withPage(320,"en-US",async({page,calls,proposalCalls,setProposalMode,setProposalDelay,setProposalMismatch})=>{
     await page.getByRole("button",{name:"New meter",exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.getByRole("option",{name:"Kitchen camera",exact:true}).waitFor({state:"attached"});
     await page.getByLabel("Meter name").fill("Replaced proposal fixture");
     await page.getByRole("button",{name:"Continue",exact:true}).click();
@@ -966,15 +984,16 @@ test('configuration operation step explicitly tests saved recognition without ac
     assert.equal(await page.getByRole('button',{name:'Test recognition',exact:true}).isEnabled(),false);
     assert.deepEqual(diagnosticCalls,[]);
     await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByLabel('Meter name',{exact:true}).fill('Diagnostic test meter');
     await page.getByRole('button',{name:'Continue',exact:true}).click();
     await completeWizardGeometry(page);
     await page.getByLabel('Maximum rate (m³/h)').fill('2');
-    await page.getByLabel('Manual demo baseline (m³)').fill('0');
+    await page.getByLabel('Manual baseline (m³)').fill('0');
     await page.getByLabel('Confirm geometry',{exact:true}).check();
     await page.getByLabel('Confirm baseline',{exact:true}).check();
-    await page.getByRole('button',{name:'Add demo meter',exact:true}).click();
+    await page.getByRole('button',{name:'Add meter',exact:true}).click();
     await page.getByRole('heading',{name:'Diagnostic test meter',exact:true}).waitFor();
     await page.getByRole('tab',{name:'Configuration',exact:true}).click();
     await page.getByRole('button',{name:'5 Operation',exact:true}).click();
@@ -1058,6 +1077,7 @@ test('manual resume confirms continuity independently, rollover is explicitly co
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
   await withPage(320,'en-US',async({page,calls,resumeCalls})=>{
     await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.getByRole("button",{name:"Advanced setup",exact:true}).click();
     await page.locator('#camera-source:not([disabled])').waitFor();
     await page.getByRole('option',{name:'Kitchen camera',exact:true}).waitFor({state:'attached'});
     await page.getByLabel('Camera source',{exact:true}).selectOption('44444444-4444-4444-8444-444444444444');
@@ -1067,10 +1087,10 @@ test('manual resume confirms continuity independently, rollover is explicitly co
     await page.getByRole('button',{name:'Continue',exact:true}).click();
     await completeWizardGeometry(page);
     await page.getByLabel('Maximum rate (m³/h)').fill('2');
-    await page.getByLabel('Manual demo baseline (m³)').fill('0');
+    await page.getByLabel('Manual baseline (m³)').fill('0');
     await page.getByLabel('Confirm geometry',{exact:true}).check();
     await page.getByLabel('Confirm baseline',{exact:true}).check();
-    await page.getByRole('button',{name:'Add demo meter',exact:true}).click();
+    await page.getByRole('button',{name:'Add meter',exact:true}).click();
     await page.getByRole('heading',{name:'Reviewed meter',exact:true}).waitFor();
     assert.equal(calls[0].body.operation.enabled,false);
     assert.equal(calls[0].body.operation.rollover_capacity_m3,null);
@@ -1222,4 +1242,153 @@ test('ingress index document keeps assets, reading requests, diagnostic images a
     assert(requests.some(r=>r.path.endsWith('/history')&&r.query==='?limit=100'));
     assert(requests.some(r=>r.method==='PATCH'&&r.intent==='same-origin'));
   },{ingress:true,indexPath:true,readingData:{accepted,attempt}});
+});
+
+test('guided setup combines image and rotation, maps digit places automatically and validates manual reading',async()=>{
+  await withPage(700,'en-US',async({page,calls})=>{
+    await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
+    await page.getByLabel('Meter name',{exact:true}).fill('Guided water meter');
+    await page.getByLabel('Upload JPEG reference').setInputFiles({name:'synthetic.jpg',mimeType:'image/jpeg',buffer:testJpeg});
+    await page.locator('.reference-workspace svg').waitFor();
+    assert.equal(await page.locator('.stepper button').count(),4);
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByLabel('Digits before decimal').selectOption('1');
+    await page.getByLabel('Digits after decimal').selectOption('1');
+    await page.getByRole('button',{name:'Add digit',exact:true}).click();
+    await page.getByRole('button',{name:'Add digit',exact:true}).click();
+    assert.equal(await page.getByLabel('Decimal exponent').count(),0);
+    await page.getByText('2 of 2 digits marked',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByRole('button',{name:'Skip pointers',exact:true}).click();
+    await page.getByLabel('Manual baseline (m³)').fill('10');
+    await page.getByText('Allowed range: 0 to 9.9 m³',{exact:false}).waitFor();
+    await page.getByText('The baseline is outside the configured display range.',{exact:false}).waitFor();
+    await page.getByLabel('Manual baseline (m³)').fill('1.23');
+    await page.getByText('The baseline does not match the configured resolution.',{exact:false}).waitFor();
+    await page.getByLabel('Manual baseline (m³)').fill('1.2');
+    await page.getByLabel('Maximum rate (m³/h)').fill('2');
+    await page.getByLabel('Confirm geometry',{exact:true}).check();
+    await page.getByLabel('Confirm baseline',{exact:true}).check();
+    await page.getByRole('button',{name:'Add meter',exact:true}).click();
+    await page.getByRole('heading',{name:'Guided water meter',exact:true}).waitFor();
+    assert.deepEqual(calls[0].body.digits.map(x=>x.exponent),[0,-1]);
+    assert.equal(calls[0].body.operation.baseline_m3,'1.2');
+    assert.equal(calls[0].body.operation.enabled,false);
+    assert.equal(calls[0].body.operation.ha_included,false);
+  });
+});
+
+test('guided rotation uses non-persistent guides and one/five-degree adjustments in both languages',async()=>{
+  await withPage(700,'de-DE',async({page,calls})=>{
+    await page.getByRole('button',{name:'Neuer Zähler',exact:true}).click();
+    await page.getByLabel('Zählername',{exact:true}).fill('Wasser');
+    await page.getByLabel('JPEG-Referenz hochladen').setInputFiles({name:'synthetic.jpg',mimeType:'image/jpeg',buffer:testJpeg});
+    await page.locator('.reference-workspace svg').waitFor();
+    assert.equal(await page.locator('.alignment-guides line').count(),6);
+    await page.getByRole('button',{name:'1 Grad im Uhrzeigersinn',exact:true}).click();
+    assert.equal(await page.locator('#fine-angle').inputValue(),'1');
+    await page.getByRole('button',{name:'5 Grad gegen den Uhrzeigersinn',exact:true}).click();
+    assert.equal(await page.locator('#fine-angle').inputValue(),'-4');
+    await page.getByLabel('Ausrichtungshilfen anzeigen',{exact:true}).uncheck();
+    assert.equal(await page.locator('.alignment-guides line').count(),0);
+    await page.getByLabel('Sprache',{exact:true}).selectOption('en');
+    await page.getByRole('button',{name:'Rotate 5 degrees clockwise',exact:true}).click();
+    assert.equal(await page.locator('#fine-angle').inputValue(),'1');
+    await page.getByLabel('Show alignment guides',{exact:true}).check();
+    assert.equal(await page.locator('.alignment-guides line').count(),6);
+    assert.deepEqual(calls,[]);
+    assert.equal(await page.getByText('No camera (demo)',{exact:true}).count(),0);
+  });
+});
+
+test('guided manual drag and optional pointer keep geometry review explicit with automatic place and no write until confirmation',async()=>{
+  await withPage(700,'en-US',async({page,calls})=>{
+    await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
+    await page.getByLabel('Meter name',{exact:true}).fill('Manual guided pointer');
+    await page.getByLabel('Upload JPEG reference').setInputFiles({name:'synthetic.jpg',mimeType:'image/jpeg',buffer:testJpeg});
+    await page.locator('.reference-workspace svg').waitFor();
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByLabel('Digits before decimal').selectOption('1');
+    await page.getByLabel('Digits after decimal').selectOption('0');
+    await page.getByText('No reliable suggestions. Add regions manually.',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Mark manually',exact:true}).click();
+    const drag=async(x,y,x2,y2)=>{
+      const canvas=page.locator('.calibration-canvas');await canvas.scrollIntoViewIfNeeded();
+      const box=await canvas.boundingBox();
+      await page.mouse.move(box.x+box.width*x,box.y+box.height*y);
+      await page.mouse.down();await page.mouse.move(box.x+box.width*x2,box.y+box.height*y2,{steps:5});await page.mouse.up();
+    };
+    await drag(.08,.02,.39,.39);
+    await page.getByText('1 of 1 digits marked',{exact:true}).waitFor();
+    assert.equal(calls.length,0);
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByRole('button',{name:'Mark manually',exact:true}).click();
+    await drag(.51,.08,.92,.94);
+    await page.getByLabel('Direction',{exact:true}).selectOption('cw');
+    await page.getByText('Value per division: 100 L',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByText('Check the center, zero position and direction of every pointer.',{exact:true}).waitFor();
+    await page.getByLabel('Center, zero position and direction checked',{exact:true}).check();
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByLabel('Manual baseline (m³)').fill('1.2');
+    await page.getByLabel('Maximum rate (m³/h)').fill('2');
+    await page.getByLabel('Confirm geometry',{exact:true}).check();
+    await page.getByLabel('Confirm baseline',{exact:true}).check();
+    await page.getByRole('button',{name:'Add meter',exact:true}).click();
+    await page.getByRole('heading',{name:'Manual guided pointer',exact:true}).waitFor();
+    assert.equal(calls.length,1);
+    assert.deepEqual(calls[0].body.digits.map(x=>x.exponent),[0]);
+    assert.deepEqual(calls[0].body.dials.map(x=>x.exponent),[-1]);
+    assert.equal(calls[0].body.dials[0].direction,'cw');
+  });
+});
+
+test('guided rotation after digit mapping reorders physical positions and requires explicit review before save',async()=>{
+  await withPage(700,'en-US',async({page,calls})=>{
+    await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
+    await page.getByLabel('Meter name',{exact:true}).fill('Rotated guided meter');
+    await page.getByLabel('Upload JPEG reference').setInputFiles({name:'synthetic.jpg',mimeType:'image/jpeg',buffer:testJpeg});
+    await page.locator('.reference-workspace svg').waitFor();
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByLabel('Digits before decimal').selectOption('2');
+    await page.getByLabel('Digits after decimal').selectOption('0');
+    await page.getByRole('button',{name:'Add digit',exact:true}).click();
+    await page.getByRole('button',{name:'Add digit',exact:true}).click();
+    assert.equal(await page.locator('#place-wholePlaces option[value="13"]').count(),0);
+    await page.getByText('Fine-tune position',{exact:true}).click();
+    const x=page.getByLabel('X (%)',{exact:true});
+    await x.fill('0');
+    assert.equal(await x.evaluate(el=>document.activeElement===el),true);
+    await page.getByText('Value per place: 10 m³',{exact:true}).waitFor();
+    assert.match(await page.locator('.region-list [aria-pressed="true"]').innerText(),/^Digit 1/);
+    await x.fill('40');
+    assert.equal(await x.evaluate(el=>document.activeElement===el),true);
+    await page.getByText('Value per place: 1 m³',{exact:true}).waitFor();
+    assert.match(await page.locator('.region-list [aria-pressed="true"]').innerText(),/^Digit 2/);
+    const original=await page.locator('svg .roi-box').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('data-region-id')));
+    await page.getByRole('button',{name:'Back',exact:true}).click();
+    await page.getByRole('button',{name:'Rotate 90 degrees clockwise',exact:true}).click();
+    await page.getByRole('button',{name:'Rotate 90 degrees clockwise',exact:true}).click();
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByText('Rotation changed. Check the digit order from left to right.',{exact:true}).waitFor();
+    assert.deepEqual(await page.locator('svg .roi-box').evaluateAll(nodes=>nodes.map(n=>n.getAttribute('data-region-id'))),original.slice().reverse());
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByText('Review the digit order after rotating the image.',{exact:true}).waitFor();
+    assert.equal(calls.length,0);
+    await page.getByLabel('I checked the digit order after rotation',{exact:true}).check();
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await page.getByRole('button',{name:'Skip pointers',exact:true}).click();
+    await page.getByLabel('Manual baseline (m³)').fill('12');
+    await page.getByLabel('Maximum rate (m³/h)').fill('2');
+    await page.getByLabel('Confirm geometry',{exact:true}).check();
+    await page.getByLabel('Confirm baseline',{exact:true}).check();
+    await page.getByRole('button',{name:'Add meter',exact:true}).click();
+    await page.getByRole('heading',{name:'Rotated guided meter',exact:true}).waitFor();
+    assert.deepEqual(calls[0].body.digits.map(x=>x.id),original.slice().reverse());
+    assert.deepEqual(calls[0].body.digits.map(x=>x.exponent),[1,0]);
+    assert(calls[0].body.digits[0].rect.x<calls[0].body.digits[1].rect.x);
+  });
 });
