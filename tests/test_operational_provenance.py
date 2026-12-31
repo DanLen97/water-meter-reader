@@ -214,6 +214,12 @@ class OperationalStoreTests(unittest.TestCase):
         from datetime import datetime,timezone,timedelta
         self.assertEqual(output.latest_accepted.event_sequence,fence.first_sequence)
         self.assertEqual(output.latest_accepted.observed_at,datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(milliseconds=evidence.frames[0].time_ms))
+        # History chart shares the real accepted event time, not the later
+        # consumed partial capture or a fabricated second measurement.
+        series=self.readings.reading_series(METER)
+        self.assertEqual(len(series["points"]),2)
+        self.assertEqual(series["points"][-1],{"observed_at_ms":evidence.frames[0].time_ms,
+                                               "total_m3":dto["last_accepted"]["total_m3"]})
         # Publication rechecks original complete index, proof hash and actual
         # scores. Optional diagnostic pruning cannot invalidate the proof.
         def allowed_output():
