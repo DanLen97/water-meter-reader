@@ -36,15 +36,17 @@ export function attemptEvent(value){
 function envelope(value,meter){if(!object(value)||typeof meter!=='string'||!idPattern.test(meter)||value.meter_id!==meter)throw new Error('mismatched meter history');}
 const futureScheduleStates=new Set(['scheduled','retry_wait','corroboration_wait']);
 const inactiveScheduleStates=new Set(['paused','unavailable','running','due']);
-export function scheduleSnapshot(value){
-  const unavailable={state:'unavailable',next_attempt_at_ms:null,next_attempt_in_ms:null};
-  if(!object(value))return unavailable;
+function validatedSchedule(value){
+  if(!object(value))return null;
   const {state,next_attempt_at_ms,next_attempt_in_ms}=value;
   if(futureScheduleStates.has(state)&&integer(next_attempt_in_ms)&&next_attempt_in_ms>0&&(next_attempt_at_ms===null||epoch(next_attempt_at_ms)))return {state,next_attempt_at_ms,next_attempt_in_ms};
   if(inactiveScheduleStates.has(state)&&next_attempt_at_ms===null&&next_attempt_in_ms===null)return {state,next_attempt_at_ms,next_attempt_in_ms};
   // Scheduling is optional presentation data: malformed values never invalidate
   // the reading or diagnostic evidence, but cannot provide a deadline.
-  return unavailable;
+  return null;
+}
+export function scheduleSnapshot(value){
+  return validatedSchedule(value)??{state:'unavailable',next_attempt_at_ms:null,next_attempt_in_ms:null};
 }
 export function readingSnapshot(value,meter){
   envelope(value,meter);
@@ -60,7 +62,8 @@ export function readingSnapshot(value,meter){
   if(latest_diagnostic&&(!latest_diagnostic.has_diagnostic||!latest_attempt||
     (latest_diagnostic.observation_id===latest_attempt.observation_id&&JSON.stringify(latest_diagnostic)!==JSON.stringify(latest_attempt))||
     (latest_attempt.has_diagnostic&&latest_diagnostic.observation_id!==latest_attempt.observation_id)))throw new Error('inconsistent retained diagnostic');
-  return {meter_id:meter,last_accepted:value.last_accepted===null?null:acceptedEvent(value.last_accepted),latest_attempt,latest_diagnostic,manual_baseline_m3:value.manual_baseline_m3,manual_baseline_confirmed:value.manual_baseline_confirmed,manual_event_id:value.manual_event_id,resume_required:value.resume_required,schedule:scheduleSnapshot(value.schedule)};
+  const liveSchedule=validatedSchedule(value.schedule);
+  return {meter_id:meter,last_accepted:value.last_accepted===null?null:acceptedEvent(value.last_accepted),latest_attempt,latest_diagnostic,manual_baseline_m3:value.manual_baseline_m3,manual_baseline_confirmed:value.manual_baseline_confirmed,manual_event_id:value.manual_event_id,resume_required:value.resume_required,schedule:liveSchedule??scheduleSnapshot(null),schedule_source:liveSchedule?'live':Object.hasOwn(value,'schedule')?'invalid':'legacy'};
 }
 export function historySnapshot(value,meter){
   envelope(value,meter);
@@ -76,7 +79,7 @@ export const reasonText=(reason,language='en')=>(Object.hasOwn(reasons,reason)?r
 const statusLabels={accepted:['Bestätigt','Accepted'],rejected:['Abgelehnt','Rejected'],provisional:['Weitere Bestätigung nötig','Provisional'],failed:['Fehlgeschlagen','Failed']};
 const node=(tag,text,className)=>{const el=document.createElement(tag);if(text!==undefined)el.textContent=text;if(className)el.className=className;return el;};
 function control(label,action){const b=node('button',label);b.type='button';b.addEventListener('click',action);return b;}
-export function readingPanel({meterId,language='en',history=false,request,resourceUrl,isCurrent=()=>true,onHistory,paused=false}){
+export function readingPanel({meterId,language='en',history=false,request,resourceUrl,isCurrent=()=>true,onHistory,onAcquisitionStatus,paused=false}){
   const t=(de,en)=>language==='de'?de:en;
   const panel=node('div',undefined,'content reading-panel');
   const heading=node('div',undefined,'history-heading');
@@ -90,7 +93,17 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   const volume=value=>volumeText(value,language),time=value=>timestampText(value,language);
   const locale=language==='de'?'de-AT':'en-GB';
   let pending=false,timer=null,manualPending=false,manualButton=null,lastSnapshot=null,historyFilter='all';
-  const manualAvailable=()=>paused===false&&lastSnapshot?.schedule.state!=='paused';
+  // Only a live scheduled state can accept an ordinary request-now. A
+  // legacy backend that does not advertise scheduling may fall back to the
+  // selected meter configuration, but malformed/unavailable status cannot.
+  const manualAvailable=()=>lastSnapshot?.schedule_source==='legacy'?paused===false:lastSnapshot?.schedule_source==='live'&&lastSnapshot.schedule.state==='scheduled';
+  const manualTitle=()=>{
+    if(manualAvailable())return '';
+    if(lastSnapshot?.schedule_source==='legacy'&&paused===true)return t('Geplante Diagnosen sind deaktiviert.','Scheduled diagnostics are paused.');
+    const reasons={paused:t('Geplante Diagnosen sind deaktiviert.','Scheduled diagnostics are paused.'),running:t('Ein Diagnoseversuch läuft bereits.','A diagnostic attempt is already running.'),due:t('Ein geplanter Diagnoseversuch ist bereits fällig.','A scheduled diagnostic attempt is already due.'),retry_wait:t('Eine Wiederholung ist bereits geplant.','A retry is already scheduled.'),corroboration_wait:t('Ein weiterer Diagnoseversuch ist bereits geplant.','A corroborating diagnostic attempt is already scheduled.')};
+    return lastSnapshot?.schedule_source==='live'&&Object.hasOwn(reasons,lastSnapshot.schedule.state)?reasons[lastSnapshot.schedule.state]:t('Betriebsstatus nicht verfügbar.','Acquisition status unavailable.');
+  };
+  const legacyPausedBadge=node('span',t('Geplante Diagnosen deaktiviert','Scheduled diagnostics paused'),'history-status is-neutral');legacyPausedBadge.hidden=true;
   const scheduleStatus=node('section',undefined,'schedule-status');scheduleStatus.setAttribute('aria-label',t('Nächster geplanter Diagnoseversuch','Next planned diagnostic attempt'));
   const scheduleHeading=node('h3',t('Nächster geplanter Diagnoseversuch','Next planned diagnostic attempt'));
   const scheduleState=node('p','', 'schedule-state');scheduleState.setAttribute('aria-live','polite');
@@ -116,18 +129,20 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       t('Nur ein lokaler Diagnoseversuch, keine bestätigte Messung.','Local diagnostic attempt only, not a confirmed reading.');
     scheduleTime.textContent=future?(schedule.next_attempt_at_ms===null?t('Server-Uhrzeit nicht verfügbar.','Server clock unavailable.'):
       t('Server-Uhrzeit (ungefähr, nicht qualifiziert; lokale Anzeige): ','Server clock (approximate, not qualified; local display): ')+time(schedule.next_attempt_at_ms))+' '+t('Keine bestätigte Messung.','Not a confirmed reading.') : '';
-    if(manualButton){manualButton.disabled=!manualAvailable()||manualPending||pending;manualButton.title=manualAvailable()?'':paused===true||schedule.state==='paused'?t('Geplante Diagnosen sind deaktiviert.','Scheduled diagnostics are paused.'):t('Betriebsstatus nicht verfügbar.','Acquisition status unavailable.');}
+    legacyPausedBadge.hidden=lastSnapshot?.schedule_source!=='legacy'||paused!==true;
+    if(lastSnapshot?.schedule_source==='live'&&schedule.state!=='unavailable'&&onAcquisitionStatus)onAcquisitionStatus(schedule.state!=='paused');
+    if(manualButton){manualButton.disabled=!manualAvailable()||manualPending||pending;manualButton.title=manualTitle();}
   }
   function displaySnapshot(next){
     // Schedule readback changes continuously even when the evidence does not.
     // Preserve the expanded last attempt, selected image and scroll on a
     // schedule-only change rather than replacing the entire overview.
-    const {schedule:nextSchedule,...nextEvidence}=next;
-    const {schedule:oldSchedule,...oldEvidence}=lastSnapshot??{};
+    const {schedule:nextSchedule,schedule_source:nextSource,...nextEvidence}=next;
+    const {schedule:oldSchedule,schedule_source:oldSource,...oldEvidence}=lastSnapshot??{};
     const evidenceChanged=!lastSnapshot||JSON.stringify(nextEvidence)!==JSON.stringify(oldEvidence);
     lastSnapshot=next;
     if(evidenceChanged)overview(next);
-    if(evidenceChanged||JSON.stringify(nextSchedule)!==JSON.stringify(oldSchedule))updateSchedule(nextSchedule);
+    if(evidenceChanged||nextSource!==oldSource||JSON.stringify(nextSchedule)!==JSON.stringify(oldSchedule))updateSchedule(nextSchedule);
   }
   function statusKind(a){
     if(!a)return 'neutral';
@@ -198,13 +213,13 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     else readoutActions.append(node('p',t('Noch keine bestätigte Messung','No confirmed reading yet'),'readout empty'));
     manualButton=control(t('Jetzt Messwert aktualisieren','Update reading now'),()=>requestNow());manualButton.className='primary';manualButton.disabled=!manualAvailable()||manualPending||pending;
     const action=node('div',undefined,'reading-now');action.append(manualButton);
-    if(!manualAvailable())manualButton.title=paused===true?t('Geplante Diagnosen sind deaktiviert.','Scheduled diagnostics are paused.'):t('Betriebsstatus nicht verfügbar.','Acquisition status unavailable.');
+    manualButton.title=manualTitle();
     readoutActions.append(action);last.append(readoutActions,manualStatus);
     if(r)last.append(line(t('Rohstand am Zähler','Raw meter display'),volume(r.raw_m3)),line(t('Letzter gültiger Messzeitpunkt','Last valid reading time'),time(r.observed_at_ms)));
     summary.append(last);
     const a=v.latest_attempt;
     const meterStatus=node('div',undefined,'attempt-status');
-    if(paused===true)meterStatus.append(node('span',t('Geplante Diagnosen deaktiviert','Scheduled diagnostics paused'),'history-status is-neutral'));
+    meterStatus.append(legacyPausedBadge);
     meterStatus.append(badge(a));
     if(a)meterStatus.append(node('p',reasonText(a.reason,language),'small'),node('p',time(a.completed_at_ms),'muted small'));
     summary.append(meterStatus,scheduleStatus);

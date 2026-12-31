@@ -247,3 +247,38 @@ test('manual button is visibly disabled during automatic readback and restored o
     assert.equal(requests.filter(x=>x.method==='POST').length,0);
   });
 });
+
+
+test('recognized live scheduler state overrides stale paused metadata and disables impossible manual requests',async()=>{
+  const base=snapshot(hint,hint);
+  await withPanel({paused:true,reading:{...base,schedule:inactiveSchedule('paused')},clock:true},async(page,requests,setReading)=>{
+    const manual=page.getByRole('button',{name:'Update reading now'}),schedule=page.locator('.schedule-status');
+    await schedule.getByText('Paused',{exact:true}).waitFor();assert(await manual.isDisabled());
+    setReading({...base,schedule:futureSchedule('scheduled')});await page.clock.runFor(30000);
+    await schedule.getByText('Scheduled',{exact:true}).waitFor();
+    await page.locator('.reading-now button:not([disabled])').waitFor();
+    assert.equal(await page.locator('.attempt-status').getByText('Scheduled diagnostics paused',{exact:true}).isVisible(),false);
+    for(const [state,label] of [['running','Running'],['due','Due'],['retry_wait','Waiting to retry'],['corroboration_wait','Waiting for corroboration'],['unavailable','Unavailable'],['paused','Paused']]){
+      setReading({...base,schedule:['retry_wait','corroboration_wait'].includes(state)?futureSchedule(state):inactiveSchedule(state)});await page.clock.runFor(30000);
+      await schedule.getByText(label,{exact:true}).waitFor();assert(await manual.isDisabled(),state+' cannot accept a normal manual request');
+    }
+    setReading({...base,schedule:futureSchedule('scheduled')});await page.clock.runFor(30000);
+    await schedule.getByText('Scheduled',{exact:true}).waitFor();await page.locator('.reading-now button:not([disabled])').waitFor();
+    assert.equal(requests.filter(x=>x.method==='POST').length,0);
+    assert.equal(await page.getByRole('button',{name:'Refresh reading status'}).count(),0);
+  });
+});
+
+test('known live availability never bypasses fresh configuration validation; missing legacy schedule falls back safely',async()=>{
+  const base=snapshot(hint,hint);
+  await withPanel({paused:true,reading:{...base,schedule:futureSchedule('scheduled')},configuration:{id:meter,revision:7,operation:{enabled:false}}},async(page,requests)=>{
+    const manual=page.getByRole('button',{name:'Update reading now'});await manual.click();
+    await page.getByText(/Request unavailable/).waitFor();assert.equal(requests.filter(x=>x.method==='POST').length,0);
+  });
+  await withPanel({paused:false,reading:base,clock:true},async(page,requests,setReading)=>{
+    const manual=page.getByRole('button',{name:'Update reading now'});await manual.waitFor();assert.equal(await manual.isDisabled(),false,'older backend falls back to initial enabled configuration');
+    setReading({...base,schedule:{state:'scheduled',next_attempt_at_ms:null,next_attempt_in_ms:0}});await page.clock.runFor(30000);
+    await page.locator('.schedule-status').getByText('Unavailable',{exact:true}).waitFor();assert(await manual.isDisabled(),'malformed advertised status cannot authorize a manual action');
+    assert.equal(requests.filter(x=>x.method==='POST').length,0);
+  });
+});

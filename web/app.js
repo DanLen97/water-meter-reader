@@ -257,8 +257,17 @@ function meterNavigation() {
   const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",openWizard,{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,button("Home Assistant",openIntegration,{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}));
   return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
 }
+// A live scheduler readback can supersede an earlier collection/detail read
+// when another tab pauses or resumes this meter. Update only its navigation
+// and heading, never rerender the active reading panel or mutate configuration.
+function applyLiveAcquisition(id,enabled){
+  if(typeof enabled!=="boolean"||state.mutation||state.page!=="meter"||state.tab!=="overview"||state.record?.id!==id||state.record.acquisition_enabled===enabled)return;
+  const record={...state.record,acquisition_enabled:enabled};replaceRecord(record);
+  const heading=workspace.querySelector(".meter-detail > .detail-head p");if(heading){heading.textContent=meterStatus(record);heading.className=enabled?"meter-active":"";}
+  const rail=workspace.querySelector(".rail");if(rail)rail.replaceWith(meterNavigation());
+}
 function overviewView(record) {
-  return readingPanel({meterId:record.id,language,request,resourceUrl:appUrl,paused:record.acquisition_enabled===null?null:!record.acquisition_enabled,onHistory:()=>selectTab("history",true),isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
+  return readingPanel({meterId:record.id,language,request,resourceUrl:appUrl,paused:record.acquisition_enabled===null?null:!record.acquisition_enabled,onHistory:()=>selectTab("history",true),onAcquisitionStatus:enabled=>applyLiveAcquisition(record.id,enabled),isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
 }
 function historyView(record) {
   return readingPanel({meterId:record.id,language,history:true,request,resourceUrl:appUrl,isCurrent:()=>state.page==='meter'&&state.tab==='history'&&state.record?.id===record.id});

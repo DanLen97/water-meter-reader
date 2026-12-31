@@ -30,7 +30,7 @@ async function fixture(options={}) {
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   if(options.extraSource)sourceRecords.set("77777777-7777-4777-8777-777777777777",{id:"77777777-7777-4777-8777-777777777777",name:"Second camera",url:"http://192.168.10.9/snapshot.jpg",has_credentials:false,revision:0});
-  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[],manualCalls=[];let manualReading=null;let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[],manualCalls=[];let manualReading=null;let liveSchedule=options.schedule;let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
@@ -97,7 +97,7 @@ async function fixture(options={}) {
       const data=(manualReading||options.readingData)&&id===initial.id?(manualReading||options.readingData):options.resumeData&&id==='22222222-2222-4222-8222-222222222222'?options.resumeData:null;
       if(data&&options.readingDelay)await new Promise(resolve=>setTimeout(resolve,options.readingDelay));
       if(url.pathname.endsWith('/history'))return reply(200,{meter_id:id,readings:data?.accepted?[data.accepted]:[],attempts:options.historyAttempts??(data?.attempt?[data.attempt]:[])});
-      return reply(200,{meter_id:id,last_accepted:data?.accepted??null,latest_attempt:data?.attempt??null,manual_baseline_m3:record.baseline_m3,manual_baseline_confirmed:!!(options.resumeData&&data===options.resumeData),manual_event_id:options.resumeData&&data===options.resumeData?12:null,resume_required:!!(resumePending&&data===options.resumeData),...(options.schedule?{schedule:options.schedule}:{})});
+      return reply(200,{meter_id:id,last_accepted:data?.accepted??null,latest_attempt:data?.attempt??null,manual_baseline_m3:record.baseline_m3,manual_baseline_confirmed:!!(options.resumeData&&data===options.resumeData),manual_event_id:options.resumeData&&data===options.resumeData?12:null,resume_required:!!(resumePending&&data===options.resumeData),...(liveSchedule?{schedule:liveSchedule}:{})});
     }
     if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/attempts\/[^/]+\/diagnostic\/(original|overlay)$/.test(url.pathname)){
       const [, , , ,id,,oid]=url.pathname.split('/');if(id!==initial.id||oid!==options.readingData?.attempt.observation_id)return reply(404,{detail:'missing diagnostic'});
@@ -190,7 +190,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,manualCalls,setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,manualCalls,setSchedule:value=>{liveSchedule=value;},setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -199,6 +199,7 @@ async function withPage(width,language,run,fixtureOptions={}){
   const browser=await chromium.launch(options);
   try{
     const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:"light"});
+    if(fixtureOptions.clock)await page.clock.install();
     page.setDefaultTimeout(5000); const errors=[],external=[];
     page.on("pageerror",error=>errors.push(String(error)));
     await page.route("**/*",route=>{if(route.request().url().startsWith(f.origin+"/"))return route.continue();/* Windows antivirus may inject this URL into an HTTP document. Abort it too; only omit the known host from application-initiated URL assertions. */ if(!(process.platform==="win32"&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==="1"&&new URL(route.request().url()).hostname==="me.kis.v2.scr.kaspersky-labs.com"))external.push(route.request().url());return route.abort();});
@@ -1699,4 +1700,21 @@ test('overview has one explicit update action and displays only server-reported 
     assert.equal(calls.length+manualCalls.length,0);
     assert(requests.every(r=>r.path!== '/api/v1/meters/'+initial.id+'/reading/request-now'));
   },{ingress:true,acquisitionEnabled:true,schedule});
+});
+
+
+test('live scheduler transitions reconcile meter header, navigation and guarded update in the same overview',async()=>{
+  const paused={state:'paused',next_attempt_at_ms:null,next_attempt_in_ms:null};
+  const scheduled={state:'scheduled',next_attempt_at_ms:null,next_attempt_in_ms:45000};
+  await withPage(1200,'en-US',async({page,calls,manualCalls,setSchedule})=>{
+    const manual=page.getByRole('button',{name:'Update reading now'}),status=page.locator('.schedule-status'),head=page.locator('.detail-head'),rail=page.locator('.desktop-nav .meter-nav[aria-current="true"]');
+    await status.getByText('Paused',{exact:true}).waitFor();await head.getByText('Paused',{exact:true}).waitFor();assert(await manual.isDisabled());
+    setSchedule(scheduled);await page.clock.runFor(30000);
+    await status.getByText('Scheduled',{exact:true}).waitFor();await head.getByText('Scheduled active',{exact:true}).waitFor();await rail.getByText('Scheduled active',{exact:true}).waitFor();await page.locator('.reading-now button:not([disabled])').waitFor();
+    setSchedule({state:'running',next_attempt_at_ms:null,next_attempt_in_ms:null});await page.clock.runFor(30000);
+    await status.getByText('Running',{exact:true}).waitFor();assert(await manual.isDisabled());assert.match(await manual.getAttribute('title'),/already running/);
+    setSchedule(paused);await page.clock.runFor(30000);
+    await status.getByText('Paused',{exact:true}).waitFor();await head.getByText('Paused',{exact:true}).waitFor();await rail.getByText('Paused',{exact:true}).waitFor();assert(await manual.isDisabled());
+    assert.equal(calls.length+manualCalls.length,0);assert.equal(await page.getByRole('button',{name:'Refresh reading status'}).count(),0);
+  },{ingress:true,schedule:paused,clock:true});
 });
