@@ -23,6 +23,19 @@ stops the service without deleting this volume; `docker compose up -d`
 starts it again and preserves the meter IDs and configuration. Do not use
 `down --volumes` unless you deliberately want to erase the demo database.
 
+## Workspace links and browser history
+
+The address bar identifies the selected meter and tab, including the active
+configuration step. Copy the current link or reload to return to the same
+view. The browser's Back and Forward buttons navigate these views; global
+Home Assistant settings have their own link. The fragment works both
+standalone and under the existing authenticated HA ingress mount. Missing or
+unknown meter links fall back to the first accessible meter, or the empty
+workspace when there are none. Navigation does not save or confirm anything.
+The new-meter route opens a fresh wizard after reload; unsaved wizard data
+is not stored in the URL or restored by browser history. In-flight explicit
+writes keep their existing navigation guard.
+
 ## Local V2 model package
 
 The selected experimental roller model is **own-window-rollover-v2**. The

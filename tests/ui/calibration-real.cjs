@@ -362,10 +362,8 @@ test("complete wizard stores only explicitly confirmed EXIF-upright geometry and
     assert.notEqual(config.confirmed_geometry_revision,config.geometry_revision);
     await verifyRaw();
     await page.reload();
-    await page.getByRole("heading",{name:"Demo meter",exact:true}).waitFor();
-    await selectMeter(page,meter.id,meterName);
-    await page.getByRole("tab",{name:"Configuration"}).click();
-    await action(page,"2 Reference").click();
+    await page.getByRole("heading",{name:meterName,exact:true}).waitFor();
+    await activeStep(page,"2 Reference");
     assert.equal(Number(await page.getByLabel("Fine angle (°)",{exact:true}).inputValue()),17);
     await preview.waitFor();
     assert.equal(await preview.getAttribute("viewBox"),"0 0 753 647");
