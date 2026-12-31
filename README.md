@@ -8,7 +8,7 @@ The reader is planned as a standalone Docker/Compose service with a local browse
 
 1. Install Docker with Compose.
 2. From the repository directory, run `docker compose up --build --wait`.
-3. Open <http://127.0.0.1:8080/> and configure your camera and meter.
+3. Open <http://127.0.0.1:8080/> and configure your camera and meter. Home Assistant is disabled by default (globally and for each new meter). Local diagnostics work without MQTT.
 
 For the local V2 roller model, use the [verified model-package setup](docs/development.md#local-v2-model-package). This enables optical diagnostics, not automatic publication. See the [model card](docs/model-card.md) and [training recipe](docs/model-training.md) for model evidence and provenance.
 
