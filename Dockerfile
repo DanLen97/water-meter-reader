@@ -23,7 +23,7 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY reader/ reader/
 COPY web/ web/
 
-# No AI model is selected or bundled.
+# No model artifact is bundled. A trusted local package is an explicit diagnostic opt-in.
 USER reader
 EXPOSE 8080
 HEALTHCHECK --interval=10s --timeout=3s --start-period=10s --retries=3 \

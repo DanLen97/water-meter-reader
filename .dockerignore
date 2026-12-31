@@ -40,3 +40,5 @@
 !reader/mqtt_transport.py
 !reader/mqtt_settings.py
 !reader/mqtt_runtime.py
+!reader/model_package.py
+!reader/window_model.py

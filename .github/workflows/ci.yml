@@ -31,7 +31,7 @@ jobs:
           for path in AGENTS.md .env .git/config prototype/index.html secrets/mqtt.txt \
             uploads/image.jpg captures/image.jpg cache/image.png data/reader.sqlite3 \
             reader/.env reader/__pycache__/store.pyc reader/private.py reader/nested/app.py \
-            web/camera.jpg web/private/index.html web/.secret web/app.js.bak; do
+            web/camera.jpg web/private/index.html web/.secret web/app.js.bak reader/model.onnx models/manifest.json models/model.onnx; do
             mkdir -p "$context_dir/$(dirname "$path")"
             printf 'synthetic private canary\n' > "$context_dir/$path"
           done
@@ -64,11 +64,14 @@ jobs:
           PY
       - name: Verify no selected phase model through saved-reference diagnostic
         run: |
-          docker compose exec -T reader sh -c 'test ! -e /opt/wmr-models'
+          docker compose exec -T reader sh -c 'test ! -e /opt/wmr-model-package'
           python - <<'PY'
           import base64, io, json, urllib.request
           from PIL import Image, ImageDraw
           base = "http://127.0.0.1:8080/api/v1"
+          with urllib.request.urlopen(base + "/recognition-engine", timeout=15) as response:
+              assert json.load(response) == {"phase":{"available":False,"model_id":None,"diagnostic_only":True},
+                                             "stock":{"available":True,"diagnostic_only":True}}
           def post(path, body):
               request = urllib.request.Request(base + path, data=json.dumps(body).encode(),
                   headers={"Content-Type": "application/json"}, method="POST")
@@ -92,6 +95,7 @@ jobs:
           row = result["regions"][0]
           phase = row["phase"]
           assert result["engine"] == "phase" and result["revision"] == config["revision"], result
+          assert result["model_id"] is None and result["diagnostic_only"] is True, result
           assert row["status"] == "unreadable" and row["reason"] == "phase_engine_unavailable", row
           assert row["candidate"] is None and row["confidence"] is None, row
           assert phase["raw_phase_tenth"] is None and phase["masses"] is None, phase

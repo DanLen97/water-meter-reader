@@ -24,6 +24,7 @@ from .recognition_diagnostic import build_recognition_diagnostic
 from .roller import DigitEngine
 from .tesseract_roller import TesseractDigitEngine
 from .wheel_phase import WheelPhaseEngine, UnavailableWheelPhaseEngine
+from .window_model import WindowDiagnosticModel, configured_window_model
 from .configuration import ConfigurationConflict
 from .scheduler_runtime import AcquisitionRuntime, system_sample
 from .phase_runtime import PhaseVision
@@ -144,6 +145,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                proposal_timeout_seconds: float = 8,
                digit_engine: DigitEngine | None = None,
                phase_engine: WheelPhaseEngine | None = None,
+               window_model: WindowDiagnosticModel | None = None,
                recognition_timeout_seconds: float = 10,
                start_scheduler: bool = True, scheduled_capture=None,
                scheduled_recognize=None, scheduled_sample=system_sample) -> FastAPI:
@@ -164,6 +166,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     recognition_engine = digit_engine if digit_engine is not None else TesseractDigitEngine(
         Path("/usr/bin/tesseract"),Path("/usr/share/tesseract-ocr/5/tessdata"))
     wheel_engine = phase_engine if phase_engine is not None else UnavailableWheelPhaseEngine()
+    # The optional window package is diagnostic-only. It is never passed to
+    # scheduled acquisition, qualification, the reading store or MQTT output.
+    if window_model is None and phase_engine is None:
+        window_model = configured_window_model()
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
@@ -304,6 +310,13 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @app.get("/healthz")
     def health():
         return {"status": "ok"}
+
+    @app.get("/api/v1/recognition-engine")
+    def recognition_engine_status():
+        return {"phase":{"available":window_model is not None,
+                         "model_id":window_model.model_id if window_model is not None else None,
+                         "diagnostic_only":True},
+                "stock":{"available":True,"diagnostic_only":True}}
 
     @app.get("/api/v1/meters")
     def meters():
@@ -700,7 +713,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                 raise ConfigurationConflict("Geometry changed; reload before testing")
             worker = asyncio.create_task(asyncio.to_thread(
                 build_recognition_diagnostic,reference,config,recognition_engine,
-                max(0,recognition_timeout_seconds-2),wheel_engine,data.get("engine","phase")))
+                max(0,recognition_timeout_seconds-2),wheel_engine,data.get("engine","phase"),window_model))
             def release(completed):
                 proposal_slots.release()
                 if not completed.cancelled():

@@ -12,6 +12,7 @@ from .region_crop import confirmed_geometry, crop_region
 from .roller import DigitEngine, EngineUnavailable, RollerPolicy
 from .wheel_phase import WheelPhaseEngine, PhaseEngineUnavailable, PhasePolicy
 from .wheel_phase_calibration import recognize_reference_wheel_phases
+from .window_model import WindowDiagnosticModel
 from .vision import oriented_image
 from .calibration import CalibrationError
 
@@ -48,7 +49,8 @@ def _preview(image: Image.Image) -> str | None:
 
 def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
                                  engine: DigitEngine, timeout_seconds: float,
-                                 phase_engine: WheelPhaseEngine, selected_engine: str) -> dict:
+                                 phase_engine: WheelPhaseEngine, selected_engine: str,
+                                 window_model: WindowDiagnosticModel | None = None) -> dict:
     frame, geometry = confirmed_geometry(configuration)
     if configuration["reference"] != {"digest":reference.digest,"width":reference.width,"height":reference.height}:
         raise CalibrationError("Confirmed reference mismatch")
@@ -56,8 +58,9 @@ def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
     aligned=oriented_image(reference,configuration["orientation"])
     regions=[]
     if selected_engine=="phase":
-        phases=recognize_reference_wheel_phases(aligned,configuration,
-            _DeadlinePhaseEngine(phase_engine,deadline),PhasePolicy())
+        phases=(window_model.recognize_reference(aligned,configuration,deadline)
+                if window_model is not None else recognize_reference_wheel_phases(aligned,configuration,
+                    _DeadlinePhaseEngine(phase_engine,deadline),PhasePolicy()))
         for observation, region in zip(phases,geometry["digits"]):
             crop,_,_=crop_region(aligned,frame,region["rect"])
             e=observation.evidence
@@ -93,4 +96,6 @@ def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
             "uncertainty_deg":observation.uncertainty_deg,"crop_jpeg_base64":_preview(crop),
         })
     return {"meter_id":configuration["id"],"revision":configuration["revision"],
-            "reference_digest":reference.digest,"engine":selected_engine,"regions":regions}
+            "reference_digest":reference.digest,"engine":selected_engine,
+            "model_id":window_model.model_id if selected_engine=="phase" and window_model is not None else None,
+            "diagnostic_only":True,"regions":regions}

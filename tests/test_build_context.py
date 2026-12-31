@@ -42,6 +42,8 @@ PUBLIC_BUILD_FILES = {
     "reader/wheel_phase.py",
     "reader/phase_carry.py",
     "reader/phase_runtime.py",
+    "reader/model_package.py",
+    "reader/window_model.py",
     "reader/wheel_phase_calibration.py",
 }
 
