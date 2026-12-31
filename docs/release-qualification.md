@@ -139,6 +139,23 @@ is reported explicitly. This only measures the **no-model scheduled
 workload**. It is not representative of actual selected-model inference or an
 independent qualification of the user's mini-PC.
 
+### Separate selected-V2 local Docker resource evidence
+
+A separately authorized Windows Docker run used the exact trusted local V2
+model, the synthetic demo camera, no Home Assistant output, a 512 MiB Reader
+cgroup cap, a real 30-second regular grid cadence, two frames per attempt and
+zero retries. It completed three scheduled attempts over 75.4 seconds with 23
+cgroup samples. All three attempts rejected with `unresolved_region`, retained
+diagnostic images, and produced no accepted reading. Whole-Reader measurements:
+122.02 MiB cgroup peak, 105.98 MiB median cgroup current, 8.35% mean of one CPU
+core, 1745 ms median and 2225 ms maximum persisted attempt duration, and zero
+OOM kills. The disposable project, network and synthetic volume were removed.
+This is **selected-V2 local synthetic resource evidence only**, not the
+no-model helper's benchmark, the intended mini-PC's measurements, or evidence
+that V2 accurately reads a real or a synthetic water-meter face. Rejection here
+is an observed workload outcome, never an accuracy pass. Do not select or tune a
+model, change acceptance, or claim publication readiness from this result.
+
 The full hardware-qualified test remains a separate operator-authorized run:
 a verified explicit local model package (no private paths or weights in
 Git/CI), CPU-only inference, owner-approved distinct real target samples with
