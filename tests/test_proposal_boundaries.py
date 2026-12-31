@@ -164,4 +164,3 @@ class ThinBoundaryTests(unittest.TestCase):
             self.assertEqual(self.assert_row(saved.json(),8),decoded_digits(batch))
             self.assertEqual(client.get(path+"/configuration").json(),config)
             self.assertEqual(client.get(path+"/reference").content,raw)
-
