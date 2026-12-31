@@ -116,6 +116,7 @@ test("real app serves the private demo workspace and persists browser-created co
     await page.getByText("No confirmed reading yet",{exact:true}).waitFor();
     await page.getByRole("tab",{name:"Configuration"}).click();
     assert.equal(await page.getByLabel("Manual baseline (m³)").inputValue(),"0.000001");
+    await page.locator('#baseline-editor-summary').click();
     await page.getByLabel("Manual baseline (m³)").fill("9223372036854.775807");
     await page.getByRole("button",{name:"Save",exact:true}).click();
     await page.getByText("Changes saved.",{exact:true}).waitFor();

@@ -150,6 +150,12 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
   const status=node('p',t('Modellstatus wird geladen.','Loading model status.'),'muted small');
   modelStatus.append(status);
   panel.append(field,modelStatus,node('p',t('Nur Diagnose. Nicht für bestätigte Messwerte oder die Veröffentlichung an Home Assistant qualifiziert.','Diagnostic only. Not qualified for accepted readings or Home Assistant publication.'),'muted small'),button,outcome);
+  function opticalStatus(label,kind){
+    const row=node('strong',undefined,'optical-'+kind);
+    const icon=node('span',kind==='success'?'✓':kind==='uncertain'?'△':'×','optical-status-icon');
+    icon.setAttribute('aria-hidden','true');
+    row.append(icon,node('span',label));return row;
+  }
   let pending=false,blocked=false,metadata=null,statusLoading=true,legacy=false;
   const current=()=>panel.isConnected&&isCurrent();
   const phaseReady=()=>!statusLoading&&metadata?.available===true;
@@ -189,13 +195,14 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
       if(modelId!==null)outcome.append(node('p',t('Ergebnismodell','Result model')+': '+modelId,'muted small'));
       const complete=regions.length>0&&regions.every(r=>r.status==='candidate'&&r.candidate!==null);
       const summary=node('div',undefined,'recognition-summary');
-      summary.append(node('strong',complete?t('✓ Optischer Test erfolgreich','✓ Optical test succeeded'):t('Optischer Test: nicht eindeutig','Optical test: uncertain'),complete?'optical-success':'optical-uncertain'));
+      summary.append(opticalStatus(complete?t('Optischer Test erfolgreich','Optical test succeeded'):t('Optischer Test: nicht eindeutig','Optical test: uncertain'),complete?'success':'uncertain'));
       const rawDigits=regions.filter(r=>r.kind==='digit');
       if(engine==='phase'&&rawDigits.length&&rawDigits.every(r=>typeof r.raw_confidence==='number')){
         const lowest=Math.min(...rawDigits.map(r=>r.raw_confidence));
         summary.append(node('p',new Intl.NumberFormat(de?'de':'en',{maximumFractionDigits:1}).format(lowest*100)+' / 100','optical-score'),
-          node('p',t('Niedrigster optischer Modellscore (unkalibriert), keine Wahrscheinlichkeit.','Lowest optical model score (uncalibrated), not a probability.'),'muted small'));
-      }
+          node('p',config.dials.length?t('Niedrigster Ziffern-Modellscore (unkalibriert; ohne Zeiger), keine Wahrscheinlichkeit.','Lowest raw digit-model score (uncalibrated; excludes dials), not a probability.'):
+            t('Niedrigster optischer Modellscore (unkalibriert), keine Wahrscheinlichkeit.','Lowest optical model score (uncalibrated), not a probability.'),'muted small'));
+      }else summary.append(node('p',t('Kein vergleichbarer Ziffern-Modellscore verfügbar.','No comparable raw digit-model score available.'),'muted small'));
       summary.append(node('p',t('Kein bestätigter Messwert.','Not a confirmed reading.'),'muted small'));
       const details=node('details',undefined,'recognition-details');
       details.append(node('summary',t('Details','Details')));
@@ -236,7 +243,7 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
         error.status===429?t('Lokale Bilderkennung beschäftigt. Versuche es später erneut.','Local recognition is busy. Try again later.'):
         error.status===408?t('Erkennungstest hat das Zeitlimit erreicht.','Recognition test timed out.'):
         t('Erkennungstest nicht verfügbar.','Recognition test unavailable.');
-      outcome.replaceChildren(node('p',message,'notice'));
+      outcome.replaceChildren(opticalStatus(message,'error'),node('p',t('Kein bestätigter Messwert.','Not a confirmed reading.'),'muted small'));
     }}
     finally{pending=false;if(current())refreshControls();}
   });

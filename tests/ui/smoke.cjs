@@ -230,6 +230,7 @@ test("edits source name and demo baseline independently, preserves exact value a
     await page.getByText("Kamerazuordnung gespeichert.",{exact:true}).waitFor();
     assert.deepEqual(calls[0].body,{expected_revision:0,step:"source",name:"Test Wasser"});
     await page.getByRole("button",{name:"5 Betrieb",exact:true}).click();
+    await page.locator('#baseline-editor-summary').click();
     const baseline=page.getByLabel("Manueller Ausgangswert (m³)");
     await baseline.fill("9223372036854,775808");
     const saveButton=page.getByRole("button",{name:"Speichern",exact:true});
@@ -745,7 +746,8 @@ test("replacing a reference keeps the historical manual value but visibly invali
     await page.getByRole("button",{name:"5 Operation",exact:true}).click();
     assert.equal(await page.getByLabel("Manual baseline (m³)").inputValue(),"0.000001");
     await page.getByText("Manual baseline stored, not confirmed for the current calibration.",{exact:true}).waitFor();
-    assert.equal(await page.getByLabel("Confirm baseline",{exact:true}).isDisabled(),true);
+    await page.locator('#baseline-editor-summary').click();
+    assert.equal(await page.locator('#review-baseline').isDisabled(),true);
     assert.equal(await page.getByText("Stored baseline confirmed.",{exact:true}).count(),0);
     assert.equal(calls.length,2);
   });
@@ -1530,4 +1532,79 @@ test('manual update uses the guarded acquisition endpoint from the actual overvi
     assert.equal(await page.locator('.readout').filter({hasText:'Noch keine bestätigte Messung'}).count(),1);
     const box=await update.boundingBox(),readout=await page.locator('.readout').boundingBox();assert(box&&readout&&box.x>=readout.x&&Math.abs(box.y-readout.y)<40,'manual action should be beside the readout at desktop width');
   },{ingress:true,acquisitionEnabled:true,manualReading:{accepted:null,attempt}});
+});
+
+
+test('reference proposals appear above the full preview in guided setup and independent editing at desktop and mobile widths',async()=>{
+  for(const width of [1200,320])await withPage(width,'en-US',async({page,calls})=>{
+    const assertAbove=async()=>{
+      const area=page.locator('.reference-workspace');await area.waitFor();
+      const positions=await area.evaluate(el=>{const box=x=>{const r=x.getBoundingClientRect();return {top:r.top,bottom:r.bottom,width:r.width};};return {area:box(el),proposal:box(el.querySelector('.proposal-panel')),preview:box(el.querySelector('[data-calibration-preview]'))};});
+      assert(positions.proposal.bottom<=positions.preview.top,'proposal options must precede the image visually');
+      assert(positions.proposal.width>=positions.area.width-4,'proposal section must span reference workspace');
+    };
+    await page.getByRole('button',{name:'New meter',exact:true}).click();await page.getByLabel('Upload JPEG reference').setInputFiles({name:'synthetic.jpg',mimeType:'image/jpeg',buffer:testJpeg});await page.locator('.reference-workspace svg').waitFor();await assertAbove();
+    await page.getByRole('button',{name:'Cancel',exact:true}).click();await page.getByRole('tab',{name:'Configuration',exact:true}).click();await page.getByRole('button',{name:'2 Reference',exact:true}).click();await page.getByLabel('Upload JPEG reference').waitFor();await assertAbove();assert.equal(calls.length,0);
+  });
+});
+
+test('existing baseline is separately disclosed, explicitly reviewed and only stored on Save',async()=>{
+  await withPage(700,'en-US',async({page,calls})=>{
+    await page.getByRole('button',{name:'New meter',exact:true}).click();
+    await page.getByRole('button',{name:'Advanced setup',exact:true}).click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
+    await page.getByLabel('Meter name',{exact:true}).fill('Baseline review fixture');
+    await page.getByRole('button',{name:'Continue',exact:true}).click();
+    await completeWizardGeometry(page);
+    await page.getByLabel('Manual baseline (m³)').fill('0.000001');
+    await page.getByLabel('Maximum rate (m³/h)',{exact:true}).fill('2');
+    await page.getByLabel('Confirm geometry',{exact:true}).check();
+    await page.getByLabel('Confirm baseline',{exact:true}).check();
+    await page.getByRole('button',{name:'Add meter',exact:true}).click();
+    await page.getByRole('heading',{name:'Baseline review fixture',exact:true}).waitFor();
+    assert.equal(calls.length,1);
+    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+    const disclosure=page.locator('#baseline-editor-summary');
+    const baseline=page.getByLabel('Manual baseline (m³)',{exact:true});
+    const review=page.locator('#review-baseline');
+    const fresh=page.locator('#refresh-baseline');
+    await disclosure.waitFor();
+    assert.equal(await baseline.isVisible(),false);
+    assert.equal(await page.getByRole('checkbox',{name:'Confirm baseline',exact:true}).count(),0);
+    await disclosure.click();
+    assert.equal(await baseline.isVisible(),true);
+    await baseline.fill('0.000002');await review.click();
+    assert.equal(await review.getAttribute('aria-pressed'),'true');
+    assert.equal(calls.length,1,'editing and review must not write');
+    await baseline.fill('0.000003');
+    assert.equal(await review.getAttribute('aria-pressed'),'false');
+    assert.equal(await fresh.getAttribute('aria-pressed'),'false');
+    await page.getByText('Unsaved draft, not confirmed.',{exact:true}).waitFor();
+    const save=async(n)=>{
+      const response=page.waitForResponse(r=>r.request().method()==='PATCH'&&new URL(r.url()).pathname.endsWith('/configuration'));
+      await page.getByRole('button',{name:'Save',exact:true}).click();await response;
+      await page.locator('#review-baseline:not([disabled])').waitFor({state:'attached'});
+      assert.equal(calls.length,n);
+    };
+    await save(2);
+    assert.equal(calls[1].body.operation.baseline_m3,'0.000003');
+    assert.equal(calls[1].body.confirm_baseline,false);
+    assert.equal(Object.hasOwn(calls[1].body,'refresh_baseline'),false);
+    if(!await baseline.isVisible())await disclosure.click();
+    await review.click();
+    assert.equal(calls.length,2);
+    await save(3);
+    assert.equal(calls[2].body.confirm_baseline,true);
+    assert.equal(Object.hasOwn(calls[2].body,'refresh_baseline'),false);
+    if(!await baseline.isVisible())await disclosure.click();
+    await baseline.fill('0.000004');await fresh.click();
+    assert.equal(await fresh.getAttribute('aria-pressed'),'true');
+    assert.equal(await review.getAttribute('aria-pressed'),'false');
+    assert.equal(calls.length,3,'fresh reset must not write before Save');
+    await save(4);
+    assert.equal(calls[3].body.operation.baseline_m3,'0.000004');
+    assert.equal(calls[3].body.confirm_baseline,true);
+    assert.equal(calls[3].body.refresh_baseline,true);
+    assert.equal(calls[3].body.operation.enabled,false);
+  },{empty:true});
 });

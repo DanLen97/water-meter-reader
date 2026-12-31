@@ -198,7 +198,10 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       const header=node('summary');header.append(node('time',clock.format(new Date(date)),'history-time muted'));
       const acceptedStatus=r?{status:'accepted',reason:'coherent_complete_burst',optical_hint_m3:null}:a;
       const eventBadge=!r&&a.status==='accepted'?node('span',t('Bestätigter Versuch (Messwert nicht verfügbar)','Accepted attempt (reading unavailable)'),'history-status is-neutral'):badge(acceptedStatus);
-      header.append(eventBadge,node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
+      // Only a matching attempt supplies its reason. Never manufacture an
+      // acceptance reason for a historical reading whose attempt was pruned.
+      const reason=a&&(!r||a.status==='accepted')?reasonText(a.reason,language):'';
+      header.append(eventBadge,node('span',reason,'history-reason muted'),node('span',r?volume(r.total_m3):a.status==='accepted'?'-':volume(a.optical_hint_m3??a.candidate_raw_m3),'history-value'));
       row.append(header);
       if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));row.append(detail);}
       if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a));}

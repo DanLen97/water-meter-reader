@@ -81,6 +81,7 @@ test('mismatched revision or malformed region evidence does not expose any candi
   await fixture(async(page,calls)=>{
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Recognition test unavailable.',{exact:true}).waitFor();
+    assert.equal(await page.locator('.optical-error .optical-status-icon').innerText(),'×');
     assert.equal(await page.getByText('Candidate: 0',{exact:true}).count(),0);
     assert.equal(calls.length,1);
   },400,{reply:{...reply,revision:8}});
@@ -308,8 +309,8 @@ test('complete strict optical test has a green-only diagnostic result and lowest
   ]};
   await fixture(async(page,calls)=>{
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
-    await page.getByText('✓ Optical test succeeded',{exact:true}).waitFor();
-    assert.equal(await page.locator('.optical-success').count(),1);
+    await page.getByText('Optical test succeeded',{exact:true}).waitFor();
+    assert.equal(await page.locator('.optical-success .optical-status-icon').innerText(),'✓');
     await page.getByText('92 / 100',{exact:true}).waitFor();
     await page.getByText('Lowest optical model score (uncalibrated), not a probability.',{exact:true}).waitFor();
     await page.getByText('Not a confirmed reading.',{exact:true}).waitFor();
@@ -324,10 +325,26 @@ test('a high raw optical score does not color uncertain phase evidence green',as
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Optical test: uncertain',{exact:true}).waitFor();
     assert.equal(await page.locator('.optical-success').count(),0);
+    assert.equal(await page.locator('.optical-uncertain .optical-status-icon').innerText(),'△');
     await page.getByText('98.5 / 100',{exact:true}).waitFor();
     await page.getByText('Not a confirmed reading.',{exact:true}).waitFor();
     await openDiagnosticDetails(page);
     await page.getByText('Raw model hint (not an accepted reading): 7',{exact:true}).waitFor();
     assert.equal(await page.getByText('Candidate: 7',{exact:true}).count(),0);
   },320,{metadata,reply:mixed,defaultEngine:'phase'});
+});
+
+test('a complete phase digit score explicitly excludes analog dials',async()=>{
+  const withDial={...config,dials:[{id:'p1',exponent:-1}]};
+  const mixed={...phaseReply,regions:[
+    {...phaseReply.regions[0],raw_candidate:2,raw_confidence:.97},
+    {...phaseReply.regions[0],id:'d2',raw_candidate:2,raw_confidence:.92},
+    {id:'p1',kind:'dial',status:'uncertain',reason:'boundary_ambiguous',candidate:null,confidence:null,crop_jpeg_base64:null}
+  ]};
+  await fixture(async(page)=>{
+    await page.getByRole('button',{name:'Test recognition',exact:true}).click();
+    await page.getByText('Lowest raw digit-model score (uncalibrated; excludes dials), not a probability.',{exact:true}).waitFor();
+    assert.equal(await page.locator('.optical-success').count(),0);
+    assert.equal(await page.locator('.optical-uncertain').count(),1);
+  },320,{metadata,config:withDial,reply:mixed,defaultEngine:'phase'});
 });

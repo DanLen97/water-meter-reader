@@ -1176,9 +1176,9 @@ function referenceView(record,entry){
     refreshProposalViews(entry);
   };
   return element("div",{className:"source-workspace reference-workspace"+(guidedSetup(entry)?" guided-reference":"")},
+    element("div",{className:"reference-proposals"},element("h2",{},t("Referenz & Ausrichtung","Reference & alignment")),proposalControls(entry)),
     element("div",{"data-calibration-preview":""},canvasGeometry(entry,{reference:true})),
     element("div",{className:"source-main"},
-      element("h2",{},t("Referenz & Ausrichtung","Reference & alignment")),proposalControls(entry),
       blocked?paragraph(t("Speichere oder verwirf zuerst die ungespeicherten Ziffern- oder Zeigerbereiche.","Save or discard unsaved digit or dial regions first."),"notice"):null,paragraph(t("Das unveränderte JPEG bleibt erhalten. Gedrehte Vorschau ist vorläufig; gespeicherte Originalbereiche werden neu berechnet und müssen erneut geprüft und bestätigt werden.","The original JPEG is retained. The rotated preview is tentative; saved original regions are recalculated and must be reviewed and confirmed again."),"muted small"),
       element("div",{className:"reference-sources"},button(t("Kamerabild als Referenz laden","Capture reference image"),()=>captureReference(entry,record),{disabled:!sourceId||state.mutation||entry.referenceLoading||blocked||!!entry.assignmentEdited||!!entry.sourceReviewRequired}),
         element("span",{className:"reference-or"},t("oder","or")),element("div",{className:"field"},element("label",{for:"reference-file"},t("JPEG-Referenz hochladen","Upload JPEG reference")),
@@ -1399,7 +1399,19 @@ function operationFieldHelp(fieldNode,label,help){
 }
 function operationView(entry,wizard=false){
   const o=entry.operation;
-  const change=(key,value)=>{invalidateProposals(entry,{pendingOnly:true});o[key]=value;if(entry.dirty)entry.dirty.operation=true;if(key==="baseline_m3"){o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&!value){o.refreshBaseline=false;const fresh=document.querySelector("#refresh-baseline");if(fresh)fresh.setAttribute("aria-pressed","false");const freshStatus=document.querySelector("#baseline-reset-status");if(freshStatus)freshStatus.textContent=t("Neuen Ausgangspunkt nur bei tatsächlichem Bedarf bewusst bestätigen.","Explicitly confirm a fresh starting point only when necessary.");}if(key==="baseline_m3"||key==="confirmBaseline"&&value||key==="refreshBaseline"&&value){o.enabled=false;const enabled=document.querySelector("#enable-acquisition");if(enabled)enabled.checked=false;}};
+  const baselineChanged=()=>!wizard&&(o.baseline_m3.trim()!==""&&canonicalDecimal(o.baseline_m3.trim().replace(",","."))===null||
+    (o.baseline_m3.trim()===""?null:canonicalDecimal(o.baseline_m3.trim().replace(",",".")))!==entry.config.operation.baseline_m3);
+  const reviewAllowed=()=>completeGeometryValid(entry.geometry,currentFrame(entry))&&!entry.dirty?.reference&&!entry.dirty?.digits&&!entry.dirty?.dials;
+  const draftReviewText=()=>o.refreshBaseline?t("Neuer Ausgangswert für das Speichern bestätigt.","Fresh baseline confirmed for saving."):
+    o.confirmBaseline?t("Ausgangswert für das Speichern bestätigt.","Baseline confirmed for saving."):
+    baselineChanged()?t("Ungespeicherter Entwurf, nicht bestätigt.","Unsaved draft, not confirmed."):t("Keine neue Bestätigung.","No new confirmation.");
+  const updateReview=()=>{
+    if(wizard)return;
+    const review=document.querySelector("#review-baseline");if(review)review.setAttribute("aria-pressed",String(o.confirmBaseline&&!o.refreshBaseline));
+    const status=document.querySelector("#baseline-review-status");if(status)status.textContent=draftReviewText();
+    const marker=document.querySelector("#baseline-draft-marker");if(marker)marker.textContent=baselineChanged()||o.confirmBaseline||o.refreshBaseline?t(" · Ungespeichert"," · Unsaved"):"";
+  };
+  const change=(key,value)=>{invalidateProposals(entry,{pendingOnly:true});o[key]=value;if(entry.dirty)entry.dirty.operation=true;if(key==="baseline_m3"){o.confirmBaseline=false;const box=document.querySelector("#confirm-baseline");if(box)box.checked=false;}if(key==="baseline_m3"||key==="confirmBaseline"&&!value){o.refreshBaseline=false;const fresh=document.querySelector("#refresh-baseline");if(fresh)fresh.setAttribute("aria-pressed","false");const freshStatus=document.querySelector("#baseline-reset-status");if(freshStatus)freshStatus.textContent=t("Neuen Ausgangspunkt nur bei tatsächlichem Bedarf bewusst bestätigen.","Explicitly confirm a fresh starting point only when necessary.");}if(key==="baseline_m3"||key==="confirmBaseline"&&value||key==="refreshBaseline"&&value){o.enabled=false;const enabled=document.querySelector("#enable-acquisition");if(enabled)enabled.checked=false;}updateReview();};
   const fieldsHelp={
     interval_seconds:t("Abstand zwischen Diagnoseversuchen. Standard 300 s = 5 Minuten.","Time between diagnostic attempts. Default 300 s = 5 minutes."),
     max_rate_m3_per_hour:t("Bekannte Plausibilitätsgrenze laut Datenblatt des Zählers. Beispiel: 5 m³/h, nicht automatisch übernommen.","Known plausibility limit from the meter specification. Example: 5 m³/h, not automatically selected."),
@@ -1411,11 +1423,42 @@ function operationView(entry,wizard=false){
     const f=field(label,"op-"+key,String(o[key]),v=>change(key,v),opts);
     return fieldsHelp[key]?operationFieldHelp(f,label,fieldsHelp[key]):f;
   };
+  const baselineField=()=>fieldFor(t("Manueller Ausgangswert (m³)","Manual baseline (m³)"),"baseline_m3",{inputmode:"decimal",maxlength:32});
+  const baselinePanel=()=>{
+    const draftMarker=element("span",{id:"baseline-draft-marker"},baselineChanged()||o.confirmBaseline||o.refreshBaseline?t(" · Ungespeichert"," · Unsaved"):"");
+    const panel=element("details",{className:"baseline-editor",open:!!(entry.baselinePanelOpen||baselineChanged()||o.confirmBaseline||o.refreshBaseline)},
+      element("summary",{id:"baseline-editor-summary"},t("Manuellen Ausgangswert bearbeiten und prüfen","Edit and review manual baseline"),draftMarker),
+      baselineField(),
+      paragraph(t("Direkt vom Zähler ablesen. Ein Ausgangswert ist keine automatische Messung.","Read directly from the meter. A baseline is not an automatic reading."),"muted small"),
+      button(t("Ausgangswert für das Speichern bestätigen","Confirm baseline for saving"),()=>{
+        if(state.mutation||!reviewAllowed())return;
+        if(o.confirmBaseline&&!o.refreshBaseline){change("confirmBaseline",false);render();return;}
+        const raw=o.baseline_m3.trim(),baseline=canonicalDecimal(raw.replace(",","."));
+        const error=raw&&baseline===null?"baseline":baselineCompatibility(entry,baseline);
+        if(error){state.formError=error;render();return;}
+        change("refreshBaseline",false);change("confirmBaseline",true);state.formError=null;render();
+      },{id:"review-baseline","aria-pressed":String(o.confirmBaseline&&!o.refreshBaseline),disabled:state.mutation||!reviewAllowed()}),
+      element("p",{id:"baseline-review-status",className:"muted small","aria-live":"polite"},draftReviewText()),
+      element("div",{className:"baseline-reset"},
+      button(t("Neuen Ausgangswert bestätigen","Confirm fresh manual baseline"),()=>{
+        if(state.mutation||!reviewAllowed())return;
+        if(o.refreshBaseline){change("refreshBaseline",false);change("confirmBaseline",false);render();return;}
+        const raw=o.baseline_m3.trim(),baseline=canonicalDecimal(raw.replace(",","."));
+        const error=raw&&baseline===null?"baseline":baselineCompatibility(entry,baseline);
+        if(error){state.formError=error;render();return;}
+        change("refreshBaseline",true);change("confirmBaseline",true);state.formError=null;render();
+      },{id:"refresh-baseline","aria-pressed":String(o.refreshBaseline),disabled:state.mutation||!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)}),
+      element("p",{id:"baseline-reset-status",className:"muted small"},o.refreshBaseline?t("Neuer Ausgangswert bestätigt. Speichern übernimmt ihn; bisherige Messungen bleiben unverändert.","Fresh baseline confirmed. Saving stores it; previous accepted readings are unchanged."):t("Nur bei einem bewusst neu gesetzten Ausgangspunkt verwenden (z. B. Zählertausch). Anschließend speichern.","Use only for an intentional fresh starting point (e.g. meter replacement). Then save."))));
+    panel.addEventListener("toggle",()=>{if(panel.isConnected)entry.baselinePanelOpen=panel.open;});
+    return panel;
+  };
   return element("div",{className:"form-area"},
-    element("h2",{},t("Ausgangswert & Plausibilität","Baseline & plausibility")),
-    fieldFor(t("Manueller Ausgangswert (m³)","Manual baseline (m³)"),"baseline_m3",{inputmode:"decimal",maxlength:32}),
-    paragraph(t("Exakter manueller Wert, keine automatische Messung.","Exact manual value, not an automatic reading."),"muted small"),
-    checkbox(t("Ausgangswert bestätigen","Confirm baseline"),"confirm-baseline",o.confirmBaseline,v=>change("confirmBaseline",v),!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)),
+    element("h2",{},wizard?t("Ausgangswert & Plausibilität","Baseline & plausibility"):t("Betrieb","Operation")),
+    wizard?[baselineField(),paragraph(t("Exakter manueller Wert, keine automatische Messung.","Exact manual value, not an automatic reading."),"muted small"),
+      checkbox(t("Ausgangswert bestätigen","Confirm baseline"),"confirm-baseline",o.confirmBaseline,v=>change("confirmBaseline",v),!reviewAllowed())]:
+      element("section",{className:"baseline-summary"},element("h3",{},t("Manueller Ausgangswert","Manual baseline")),
+        paragraph(t("Gespeicherter Ausgangswert: ","Stored baseline: ")+displayVolume(entry.config.operation.baseline_m3),"small"),
+        baselinePanel()),
     !wizard&&entry.config.operation.baseline_m3!==null?paragraph(entry.config.operation.baseline_confirmed&&!entry.config.operation.baseline_confirmation_error&&completeGeometryValid(entry.config,entry.image?orientationFrame(entry.image,entry.config.orientation):null)?t("Gespeicherter Ausgangswert bestätigt.","Stored baseline confirmed."):t("Manueller Ausgangswert gespeichert, für die aktuelle Kalibrierung nicht bestätigt.","Manual baseline stored, not confirmed for the current calibration."),"muted small"):null,!wizard&&entry.config.operation.baseline_confirmation_error?paragraph(calibrationErrorMessage(entry.config.operation.baseline_confirmation_error),"source-error"):null,
     element("h3",{},t("Zeitplanung & Plausibilität","Schedule & plausibility")),
     element("div",{className:"calibration-fields"},
@@ -1425,15 +1468,6 @@ function operationView(entry,wizard=false){
       fieldFor(t("Wiederholungen","Retries"),"retry_count",{type:"number",min:0,max:5,step:1})),
     fieldFor(t("Überlaufgrenze (m³, leer = aus)","Rollover capacity (m³, empty = off)"),"rollover_capacity_m3",{inputmode:"decimal",maxlength:32}),
     paragraph(t("Überlauf nur bei exakt bekannter Grenze des Zählwerks aktivieren.","Allow rollover only with the exact known display wrap capacity."),"muted small"),
-    !wizard?element("div",{className:"baseline-reset"},
-      button(t("Neuen Ausgangswert bestätigen","Confirm fresh manual baseline"),()=>{
-        if(o.refreshBaseline){change("refreshBaseline",false);change("confirmBaseline",false);render();return;}
-        const raw=o.baseline_m3.trim(),baseline=canonicalDecimal(raw.replace(",","."));
-        const error=raw&&baseline===null?"baseline":baselineCompatibility(entry,baseline);
-        if(error){state.formError=error;render();return;}
-        change("refreshBaseline",true);change("confirmBaseline",true);state.formError=null;render();
-      },{id:"refresh-baseline","aria-pressed":String(o.refreshBaseline),disabled:state.mutation||!completeGeometryValid(entry.geometry,currentFrame(entry))||!!(entry.dirty?.reference||entry.dirty?.digits||entry.dirty?.dials)}),
-      element("p",{id:"baseline-reset-status",className:"muted small"},o.refreshBaseline?t("Neuer Ausgangswert bestätigt. Speichern übernimmt ihn; bisherige Messungen bleiben unverändert.","Fresh baseline confirmed. Saving stores it; previous accepted readings are unchanged."):t("Nur bei einem bewusst neu gesetzten Ausgangspunkt verwenden (z. B. Zählertausch). Anschließend speichern.","Use only for an intentional fresh starting point (e.g. meter replacement). Then save."))):null,
     !wizard?checkbox(t("Geplante Diagnosen aktivieren","Enable scheduled diagnostics"),"enable-acquisition",o.enabled,v=>change("enabled",v),!entry.config.source_id||entry.config.calibration_status!=="confirmed"||!entry.config.operation.baseline_confirmed||!!entry.config.operation.baseline_confirmation_error):null,
     !wizard?paragraph(t("Geplante Erfassung speichert nur Diagnosen; keine bestätigten Messungen.","Scheduled acquisition stores diagnostics only; no accepted readings."),"muted small"):null,
     checkbox(t("In Home Assistant aufnehmen","Include in Home Assistant"),"include-ha",o.ha_included,v=>change("ha_included",v)),

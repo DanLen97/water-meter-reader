@@ -55,6 +55,14 @@ test('history groups dated scroll rows and expands diagnostic details without pr
     await page.getByText('1234.56 m³',{exact:true}).waitFor();
     assert.equal(await page.locator('.history-row').count(),3);
     assert(await page.locator('.history-date').count()>=1);
+    const failedSummary=page.locator('.history-row > summary').filter({hasText:'Failed'});
+    await failedSummary.locator('.history-reason').filter({hasText:/^Camera timed out$/}).waitFor();
+    const rejectedSummary=page.locator('.history-row > summary').filter({hasText:'12.345678 m³'});
+    await rejectedSummary.locator('.history-reason').filter({hasText:/^Time basis not qualified for confirmed readings$/}).waitFor();
+    const confirmedSummary=page.locator('.history-row > summary').filter({hasText:'1234.56 m³'});
+    await confirmedSummary.locator('.history-status.is-confirmed').filter({hasText:'Accepted'}).waitFor();
+    assert.equal(await confirmedSummary.locator('.history-reason').innerText(),'');
+    assert.equal(await page.locator('.history-row[open]').count(),0);
     await page.getByLabel('Filter history').selectOption('confirmed');
     assert.equal(await page.locator('.history-row').count(),1);
     await page.getByLabel('Filter history').selectOption('all');
