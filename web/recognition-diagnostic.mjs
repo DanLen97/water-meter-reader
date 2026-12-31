@@ -149,7 +149,15 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
   const modelStatus=node('div',undefined,'recognition-results');modelStatus.setAttribute('aria-live','polite');
   const status=node('p',t('Modellstatus wird geladen.','Loading model status.'),'muted small');
   modelStatus.append(status);
-  panel.append(field,modelStatus,node('p',t('Nur Diagnose. Nicht für bestätigte Messwerte oder die Veröffentlichung an Home Assistant qualifiziert.','Diagnostic only. Not qualified for accepted readings or Home Assistant publication.'),'muted small'),button,outcome);
+  const statusFrame=node('div',undefined,'recognition-model-status');
+  // Reserve real wrapped text in the current locale while metadata is loading.
+  // The disabled model gate and live message still depend on the fresh response.
+  for(const [heading,detail] of [
+    [t('Modellstatus nicht verfügbar','Model status unavailable'),t('Phasentest deaktiviert, da das Modell nicht verifiziert werden kann. Tesseract kann manuell gewählt werden.','Phase test disabled: model identity could not be verified. Select stock comparison manually.')],
+    [t('Lokales Phasenmodell verfügbar','Local phase model available'),t('Modell','Model')+': '+('W'.repeat(96))]
+  ]){const reserve=node('div',undefined,'recognition-model-reserve');reserve.dataset.heading=heading;reserve.dataset.detail=detail;reserve.setAttribute('aria-hidden','true');statusFrame.append(reserve);}
+  statusFrame.append(modelStatus);
+  panel.append(field,statusFrame,node('p',t('Nur Diagnose. Nicht für bestätigte Messwerte oder die Veröffentlichung an Home Assistant qualifiziert.','Diagnostic only. Not qualified for accepted readings or Home Assistant publication.'),'muted small'),button,outcome);
   function opticalStatus(label,kind){
     const row=node('strong',undefined,'optical-'+kind);
     const icon=node('span',kind==='success'?'✓':kind==='uncertain'?'△':'×','optical-status-icon');

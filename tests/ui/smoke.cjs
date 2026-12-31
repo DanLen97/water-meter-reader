@@ -30,7 +30,7 @@ async function fixture(options={}) {
   const referenceTag=bytes=>`"${createHash("sha256").update(bytes).digest("hex")}"`;
   const sourceRecords=new Map([["44444444-4444-4444-8444-444444444444",{id:"44444444-4444-4444-8444-444444444444",name:"Kitchen camera",url:"http://192.168.10.7/snapshot.jpg",has_credentials:false,revision:0}]]);
   if(options.extraSource)sourceRecords.set("77777777-7777-4777-8777-777777777777",{id:"77777777-7777-4777-8777-777777777777",name:"Second camera",url:"http://192.168.10.9/snapshot.jpg",has_credentials:false,revision:0});
-  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[],manualCalls=[];let manualReading=null;let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
+  const calls = [],proposalCalls=[],diagnosticCalls=[],resumeCalls=[],haCalls=[],manualCalls=[];let manualReading=null;let liveSchedule=options.schedule;let haSettings={revision:0,enabled:false,url:null,has_credentials:false,cleanup_pending:0,status:"disabled",...(options.haSettings||{})},haConflict=false;let resumePending=!!options.resumeData;let phaseResult="transition";let proposalMode=options.proposals?"provisional":"manual",proposalDelay=0,proposalError=0,proposalMismatch=false; let captureError=null,captureDelay=false,failPatch=false,uncertainPatch=false,failCreate=false,failList=!!options.failList,mismatchDetail=!!options.mismatchDetail;
   const server = http.createServer(async (req,res)=>{
     const reply = (status,value)=>{res.writeHead(status,{"Content-Type":"application/json"});res.end(JSON.stringify(value));};
     const url = new URL(req.url,"http://127.0.0.1");
@@ -96,8 +96,8 @@ async function fixture(options={}) {
       const id=url.pathname.split('/')[4],record=meterRecords.get(id);if(!record)return reply(404,{detail:'missing meter'});
       const data=(manualReading||options.readingData)&&id===initial.id?(manualReading||options.readingData):options.resumeData&&id==='22222222-2222-4222-8222-222222222222'?options.resumeData:null;
       if(data&&options.readingDelay)await new Promise(resolve=>setTimeout(resolve,options.readingDelay));
-      if(url.pathname.endsWith('/history'))return reply(200,{meter_id:id,readings:data?.accepted?[data.accepted]:[],attempts:data?.attempt?[data.attempt]:[]});
-      return reply(200,{meter_id:id,last_accepted:data?.accepted??null,latest_attempt:data?.attempt??null,manual_baseline_m3:record.baseline_m3,manual_baseline_confirmed:!!(options.resumeData&&data===options.resumeData),manual_event_id:options.resumeData&&data===options.resumeData?12:null,resume_required:!!(resumePending&&data===options.resumeData)});
+      if(url.pathname.endsWith('/history'))return reply(200,{meter_id:id,readings:data?.accepted?[data.accepted]:[],attempts:options.historyAttempts??(data?.attempt?[data.attempt]:[])});
+      return reply(200,{meter_id:id,last_accepted:data?.accepted??null,latest_attempt:data?.attempt??null,manual_baseline_m3:record.baseline_m3,manual_baseline_confirmed:!!(options.resumeData&&data===options.resumeData),manual_event_id:options.resumeData&&data===options.resumeData?12:null,resume_required:!!(resumePending&&data===options.resumeData),...(liveSchedule?{schedule:liveSchedule}:{})});
     }
     if(req.method==='GET'&&/^\/api\/v1\/meters\/[^/]+\/attempts\/[^/]+\/diagnostic\/(original|overlay)$/.test(url.pathname)){
       const [, , , ,id,,oid]=url.pathname.split('/');if(id!==initial.id||oid!==options.readingData?.attempt.observation_id)return reply(404,{detail:'missing diagnostic'});
@@ -190,7 +190,7 @@ async function fixture(options={}) {
     reply(404,{error:"not_found"});
   });
   await new Promise(resolve=>server.listen(0,"127.0.0.1",resolve));
-  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,manualCalls,setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
+  return {server,origin:"http://127.0.0.1:"+server.address().port,prefix,requests,escaped,meterRecords,calls,proposalCalls,diagnosticCalls,resumeCalls,haCalls,manualCalls,setSchedule:value=>{liveSchedule=value;},setHaConflict:()=>{haConflict=true;},setPhaseResult:mode=>{phaseResult=mode;},changeMeterName:name=>{const c=configFor(initial.id);c.name=name;c.revision++;syncMeter(c);},setProposalMode:mode=>{proposalMode=mode},setProposalDelay:ms=>{proposalDelay=ms},setProposalError:status=>{proposalError=status},setProposalMismatch:()=>{proposalMismatch=true},changeSource:()=>{const source=sourceRecords.get("44444444-4444-4444-8444-444444444444");source.revision++;source.url="http://192.168.10.77/snapshot.jpg";},setCaptureError:code=>{captureError=code},setCaptureDelay:(ms=300)=>{captureDelay=ms},setReferenceReadbackError:status=>{referenceReadbackError=status},setFailPatch:()=>{failPatch=true},setUncertainPatch:()=>{uncertainPatch=true},setFailCreate:()=>{failCreate=true},close:()=>new Promise(resolve=>server.close(resolve))};
 }
 async function withPage(width,language,run,fixtureOptions={}){
   const f=await fixture(fixtureOptions);
@@ -199,6 +199,7 @@ async function withPage(width,language,run,fixtureOptions={}){
   const browser=await chromium.launch(options);
   try{
     const page=await browser.newPage({viewport:{width,height:900},locale:language,colorScheme:"light"});
+    if(fixtureOptions.clock)await page.clock.install();
     page.setDefaultTimeout(5000); const errors=[],external=[];
     page.on("pageerror",error=>errors.push(String(error)));
     await page.route("**/*",route=>{if(route.request().url().startsWith(f.origin+"/"))return route.continue();/* Windows antivirus may inject this URL into an HTTP document. Abort it too; only omit the known host from application-initiated URL assertions. */ if(!(process.platform==="win32"&&process.env.PLAYWRIGHT_ALLOW_WINDOWS_AV_INJECTION==="1"&&new URL(route.request().url()).hostname==="me.kis.v2.scr.kaspersky-labs.com"))external.push(route.request().url());return route.abort();});
@@ -955,7 +956,7 @@ test("manual fallback remains usable after empty and busy proposal responses wit
     await page.getByText("Keine verlässlichen Vorschläge. Bereiche manuell hinzufügen.",{exact:true}).waitFor();
     const next=page.getByRole("button",{name:"Weiter",exact:true});
     await next.scrollIntoViewIfNeeded();
-    const documentBox=()=>next.evaluate(el=>{const r=el.getBoundingClientRect();return {x:r.x+window.scrollX,y:r.y+window.scrollY,width:r.width,height:r.height};});
+    const documentBox=()=>next.evaluate(el=>{const r=el.getBoundingClientRect();return {x:r.x+window.scrollX,y:r.y+window.scrollY+(el.closest('#meter-panel,.wizard')?.scrollTop??0),width:r.width,height:r.height};});
     const before=await documentBox();
     setProposalError(429);await page.getByRole("button",{name:"Vorschläge",exact:true}).click();
     await page.getByText("Bildanalyse ausgelastet. Erneut versuchen oder manuell markieren.",{exact:true}).waitFor();
@@ -1624,7 +1625,7 @@ test('baseline validation preserves explanatory copy and control geometry on nar
     // with an actual movement of controls; the original viewport assertion
     // is preserved in the existing regression above.
     const control=page.getByRole('button',{name:save,exact:true});
-    const box=el=>el.evaluate(n=>{const r=n.getBoundingClientRect();return {x:r.x+window.scrollX,y:r.y+window.scrollY,width:r.width,height:r.height};});
+    const box=el=>el.evaluate(n=>{const r=n.getBoundingClientRect();return {x:r.x+window.scrollX,y:r.y+window.scrollY+(n.closest('#meter-panel,.wizard')?.scrollTop??0),width:r.width,height:r.height};});
     const initialHelp=await freshHelp.innerText();
     const initialReview=await box(reviewStatus);
     const cleanPosition=await box(control);
@@ -1640,4 +1641,80 @@ test('baseline validation preserves explanatory copy and control geometry on nar
     assert.equal(draftReview.height,initialReview.height,'inline review feedback has reserved height');
     assert.deepEqual(await control.boundingBox(),originalPosition,'validation must not move form controls');
   });
+});
+
+
+test('active tab is the only content scroller with stationary tabs and reachable ends on desktop and mobile',async()=>{
+  const attempts=Array.from({length:20},(_,i)=>({observation_id:`dddddddd-dddd-4ddd-8ddd-${String(i).padStart(12,'0')}`,status:'failed',reason:'camera_timeout',candidate_raw_m3:null,optical_hint_m3:null,quality_ppm:null,consecutive_failures:i+1,completed_at_ms:1798636805000+i*1000,has_diagnostic:false}));
+  for(const ingress of [false,true])for(const width of [1200,320])await withPage(width,'en-US',async({page,calls})=>{
+    await page.setViewportSize({width,height:540});
+    await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
+    const panel=page.getByRole('tabpanel'),tabs=page.getByRole('tablist',{name:'Meter view'});
+    async function scrollWithinTab(end){
+      const tabBefore=await tabs.boundingBox();
+      const headerBefore=await page.locator('.top').boundingBox();
+      const layout=await panel.evaluate(el=>({client:el.clientHeight,total:el.scrollHeight,width:el.clientWidth,scrollWidth:el.scrollWidth}));
+      assert(layout.client>0&&layout.total>layout.client,'active tab must be constrained and scrollable');
+      assert(layout.scrollWidth<=layout.width+1,'active tab must not clip horizontally');
+      assert.equal(await panel.getAttribute('tabindex'),'0');
+      await panel.focus();await page.keyboard.press('PageDown');
+      await page.waitForFunction(()=>document.querySelector('#meter-panel').scrollTop>0);
+      await panel.evaluate(el=>el.scrollTop=el.scrollHeight);
+      assert(await panel.evaluate(el=>el.scrollTop)>0);
+      assert.equal(await page.evaluate(()=>window.scrollY),0,'document must not scroll');
+      assert.equal(await page.locator('.detail').evaluate(el=>el.scrollTop),0,'outer meter shell must not scroll');
+      assert.deepEqual(await tabs.boundingBox(),tabBefore,'tabs stay visible and stationary');
+      assert.deepEqual(await page.locator('.top').boundingBox(),headerBefore,'application header stays stationary');
+      const inner=await panel.boundingBox(),last=await end.boundingBox();
+      assert(last&&inner&&last.y>=inner.y-1&&last.y+last.height<=inner.y+inner.height+1,'last control/row is reachable');
+    }
+    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+    await page.getByRole('button',{name:'Save',exact:true}).waitFor();
+    await scrollWithinTab(page.getByRole('button',{name:'Save',exact:true}));
+    const stepper=await page.getByRole('navigation',{name:'Configuration steps'}).boundingBox(),panelBox=await panel.boundingBox();
+    assert(stepper&&panelBox&&stepper.y>=panelBox.y-1&&stepper.y<=panelBox.y+2,'configuration step navigation stays at the panel top');
+    await page.getByRole('tab',{name:'History',exact:true}).click();
+    await page.locator('.history-row').last().waitFor();
+    assert.equal(await panel.evaluate(el=>el.scrollTop),0,'switching tabs starts at top');
+    await scrollWithinTab(page.locator('.history-row > summary').last());
+    await page.getByRole('tab',{name:'Overview',exact:true}).click();
+    await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
+    assert.equal(await panel.evaluate(el=>el.scrollTop),0);
+    assert.equal(calls.length,0);
+  },{ingress,historyAttempts:attempts});
+});
+
+
+test('overview has one explicit update action and displays only server-reported next diagnostic timing',async()=>{
+  const schedule={state:'scheduled',next_attempt_at_ms:1798636805000,next_attempt_in_ms:125000};
+  await withPage(320,'de-DE',async({page,calls,manualCalls,requests})=>{
+    await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
+    const panel=page.getByRole('tabpanel');
+    await panel.getByRole('heading',{name:'Nächster geplanter Diagnoseversuch'}).waitFor();
+    await panel.locator('.schedule-state').getByText('Geplant',{exact:true}).waitFor();
+    await panel.getByText('Noch 2 Min. 5 Sek. beim letzten Statusabruf.',{exact:true}).waitFor();
+    assert.match(await panel.locator('.schedule-time').innerText(),/Server-Uhrzeit \(ungefähr, nicht qualifiziert; lokale Anzeige\)/);
+    assert.match(await panel.locator('.schedule-time').innerText(),/Keine bestätigte Messung/);
+    assert.equal(await panel.getByRole('button',{name:'Messstatus aktualisieren',exact:true}).count(),0);
+    assert.equal(await panel.getByRole('button',{name:'Jetzt Messwert aktualisieren',exact:true}).count(),1);
+    assert.equal(calls.length+manualCalls.length,0);
+    assert(requests.every(r=>r.path!== '/api/v1/meters/'+initial.id+'/reading/request-now'));
+  },{ingress:true,acquisitionEnabled:true,schedule});
+});
+
+
+test('live scheduler transitions reconcile meter header, navigation and guarded update in the same overview',async()=>{
+  const paused={state:'paused',next_attempt_at_ms:null,next_attempt_in_ms:null};
+  const scheduled={state:'scheduled',next_attempt_at_ms:null,next_attempt_in_ms:45000};
+  await withPage(1200,'en-US',async({page,calls,manualCalls,setSchedule})=>{
+    const manual=page.getByRole('button',{name:'Update reading now'}),status=page.locator('.schedule-status'),head=page.locator('.detail-head'),rail=page.locator('.desktop-nav .meter-nav[aria-current="true"]');
+    await status.getByText('Paused',{exact:true}).waitFor();await head.getByText('Paused',{exact:true}).waitFor();assert(await manual.isDisabled());
+    setSchedule(scheduled);await page.clock.runFor(30000);
+    await status.getByText('Scheduled',{exact:true}).waitFor();await head.getByText('Scheduled active',{exact:true}).waitFor();await rail.getByText('Scheduled active',{exact:true}).waitFor();await page.locator('.reading-now button:not([disabled])').waitFor();
+    setSchedule({state:'running',next_attempt_at_ms:null,next_attempt_in_ms:null});await page.clock.runFor(30000);
+    await status.getByText('Running',{exact:true}).waitFor();assert(await manual.isDisabled());assert.match(await manual.getAttribute('title'),/already running/);
+    setSchedule(paused);await page.clock.runFor(30000);
+    await status.getByText('Paused',{exact:true}).waitFor();await head.getByText('Paused',{exact:true}).waitFor();await rail.getByText('Paused',{exact:true}).waitFor();assert(await manual.isDisabled());
+    assert.equal(calls.length+manualCalls.length,0);assert.equal(await page.getByRole('button',{name:'Refresh reading status'}).count(),0);
+  },{ingress:true,schedule:paused,clock:true});
 });

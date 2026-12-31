@@ -147,6 +147,55 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
         finally:
             await scheduler.close();await runner
 
+    async def test_read_only_schedule_reports_actual_due_retry_and_corroboration(self):
+        evidence=object();release=asyncio.Event();started=asyncio.Event()
+        decisions=iter([Evaluation("rejected","blur",retryable=True),
+                        Evaluation("provisional","needs_corroboration",provisional=evidence),
+                        Evaluation("accepted","accepted",decision="confirmed")])
+        async def capture(context,index):
+            if not started.is_set():started.set();await release.wait()
+            return CapturedFrame(b"frame",5)
+        async def evaluate(context,frames,provisional):return next(decisions)
+        scheduler=self.scheduler(capture=capture,evaluate=evaluate)
+        scheduler.configure([plan("a",interval_seconds=60)])
+        self.assertEqual(scheduler.schedule_status("a",1).state,"unavailable")
+        runner=asyncio.create_task(scheduler.run())
+        async def complete(n):
+            async with asyncio.timeout(2):
+                while len(self.outcomes)<n:await asyncio.sleep(0)
+                await scheduler.wait_idle()
+        async def check(state,remaining=None):
+            snapshot=scheduler.schedule_status("a",1)
+            self.assertEqual((snapshot.state,snapshot.next_attempt_in_ms),(state,remaining))
+            wall=1760000000000
+            self.assertEqual(snapshot.display(wall),{"state":state,"next_attempt_in_ms":remaining,
+                "next_attempt_at_ms":None if remaining is None else wall+remaining})
+            self.assertIsNone(snapshot.display(-1)["next_attempt_at_ms"])
+        try:
+            await started.wait();await check("running")
+            self.assertEqual(scheduler.schedule_status("a",2).state,"unavailable")
+            release.set();await complete(1);await check("retry_wait",5000)
+            last_scheduler_sample=scheduler._last_now
+            self.clock.advance(4.5);await check("retry_wait",500)
+            self.assertEqual(scheduler._last_now,last_scheduler_sample,"display is not a scheduling clock sample")
+            good_now=self.clock.time
+            for invalid in (float("nan"),float("inf"),-1,10**1000):
+                self.clock.time=invalid
+                self.assertEqual(scheduler.schedule_status("a",1).state,"unavailable")
+            self.clock.time=good_now
+            await check("retry_wait",500)
+            self.clock.advance(.5);await check("due")
+            await complete(2);await check("corroboration_wait",60000)
+            self.clock.advance(60);await check("due")
+            await complete(3);await check("scheduled",60000)
+            self.assertEqual(scheduler.status()["a"].due_at,125)
+            self.clock.advance(25);await check("scheduled",35000)
+            self.assertTrue(scheduler.request_now("a",1));await check("due")
+            scheduler.configure([])
+            self.assertEqual(scheduler.schedule_status("a",1).state,"unavailable")
+        finally:
+            await scheduler.close();await runner
+
     async def test_completion_based_bounded_retries_and_autonomous_recovery(self):
         decisions = iter([
             Evaluation("rejected", "blur", retryable=True),

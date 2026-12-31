@@ -668,6 +668,16 @@ class ReadingStore:
         return anchor
 
     def overview(self,meter_id):
+        snapshot=self.overview_context(meter_id)
+        return None if snapshot is None else snapshot[0]
+
+    def overview_context(self,meter_id):
+        """Reading DTO plus private persisted revision/enable snapshot for display.
+
+        Keep the configuration fence and reading metadata in the same sqlite
+        read transaction. The runtime validates the generation before projecting
+        an actual next due slot; storage cannot infer scheduler activity.
+        """
         with self.store.connect() as db:
             db.execute("BEGIN")
             meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
@@ -682,13 +692,14 @@ class ReadingStore:
             diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,1 AS has_diagnostic
                 FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
                 WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT 1""",(meter_id,)).fetchone()
-            return {"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
+            result={"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
                     "latest_attempt":self._attempt_dto(recent[0]) if recent else None,
                     "latest_diagnostic":self._attempt_dto(diagnostic) if diagnostic else None,
                     "manual_baseline_m3":config["operation"]["baseline_m3"],
                     "manual_baseline_confirmed":config["operation"]["baseline_confirmed"],
                     "manual_event_id":manual["id"] if manual else None,
                     "resume_required":requires_resume(db,meter_id,state,reference,meter["source_id"])}
+            return result,config["revision"],config["operation"]["enabled"] is True
 
     def history_snapshot(self,meter_id,limit=100):
         if not _integer(limit,1,100):

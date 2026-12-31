@@ -67,6 +67,37 @@ class SchedulerAppTests(unittest.TestCase):
             time.sleep(.025)
         self.fail("No new accepted synthetic reading")
 
+    def test_reading_schedule_reflects_pause_running_and_actual_completion_due(self):
+        self.block_capture=True
+        with self.client() as c:
+            _,config=self.configure(c);meter=config["id"];url="/api/v1/meters/"+meter
+            def reading():return c.get(url+"/reading").json()
+            paused={"state":"paused","next_attempt_at_ms":None,"next_attempt_in_ms":None}
+            self.assertEqual(reading()["schedule"],paused)
+            config=self.enable(c,config)
+            try:
+                self.assertTrue(self.entered.wait(5))
+                self.assertEqual(reading()["schedule"],{"state":"running","next_attempt_at_ms":None,"next_attempt_in_ms":None})
+                self.assertIsNone(reading()["last_accepted"])
+            finally:self.release.set()
+            event=self.wait_reading(c,meter)
+            deadline=time.monotonic()+3
+            while True:
+                before=time.time_ns()//1_000_000;result=reading();after=time.time_ns()//1_000_000
+                schedule=result["schedule"]
+                if schedule["state"]=="scheduled" or time.monotonic()>deadline:break
+                time.sleep(.025)
+            self.assertEqual(schedule["state"],"scheduled")
+            remaining=schedule["next_attempt_in_ms"]
+            self.assertGreater(remaining,0);self.assertLessEqual(remaining,config["operation"]["interval_seconds"]*1000+1)
+            self.assertLessEqual(before+remaining,schedule["next_attempt_at_ms"])
+            self.assertLessEqual(schedule["next_attempt_at_ms"],after+remaining)
+            self.assertEqual(result["last_accepted"],event)
+            response=c.patch(url+"/acquisition",json={"expected_revision":config["revision"],"enabled":False})
+            self.assertEqual(response.status_code,200,response.text)
+            self.assertEqual(reading()["schedule"],paused)
+            self.assertEqual(reading()["last_accepted"],event)
+
     def test_explicit_enable_and_persisted_restart_start_and_drain_scheduler(self):
         with self.client() as client:
             _,config=self.configure(client)

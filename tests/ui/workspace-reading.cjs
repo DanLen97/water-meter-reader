@@ -9,7 +9,7 @@ const hint={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',status:'reject
 const failed={...hint,observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'failed',reason:'camera_timeout',optical_hint_m3:null,completed_at_ms:1798636860000,has_diagnostic:false};
 const accepted={observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',raw_m3:'12.34',total_m3:'1234.56',observed_at_ms:1798636740000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
 function snapshot(attempt,diagnostic){return {meter_id:meter,last_accepted:null,latest_attempt:attempt,latest_diagnostic:diagnostic,manual_baseline_m3:'99.99',manual_baseline_confirmed:false,manual_event_id:null,resume_required:false};}
-async function withPanel({language='en',history=false,reading=snapshot(hint,hint),missingImage=false,manualResult=202,manualReading=null,manualAnchor=undefined,manualResponse=undefined,paused=false,configuration={id:meter,revision:7,operation:{enabled:true}},configurationDelay=0},fn){
+async function withPanel({language='en',history=false,reading=snapshot(hint,hint),missingImage=false,manualResult=202,manualReading=null,manualAnchor=undefined,manualResponse=undefined,paused=false,configuration={id:meter,revision:7,operation:{enabled:true}},configurationDelay=0,readingDelay=0,clock=false},fn){
   const prefix='/api/hassio_ingress/synthetic-reading',requests=[];let current=reading;
   const script=await fs.readFile(path.join(__dirname,'../../web/reading-history.mjs'));
   const style=await fs.readFile(path.join(__dirname,'../../web/styles.css'));
@@ -22,18 +22,18 @@ async function withPanel({language='en',history=false,reading=snapshot(hint,hint
     if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset=utf-8><meta name=viewport content="width=device-width, initial-scale=1"><link rel=stylesheet href=./styles.css><link rel=icon href="data:,"><main></main><script type=module>import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:${history},paused:${paused},resourceUrl,request:async(p,method='GET',data)=>{const r=await fetch(resourceUrl(p),{method,...(data?{body:JSON.stringify(data)}:{})});if(!r.ok){const e=new Error('test response');e.status=r.status;throw e;}return r.json()}}));</script>`);}
     if(local.endsWith('/configuration')&&req.method==='GET'){return setTimeout(()=>{res.writeHead(200,{'Content-Type':'application/json'});res.end(JSON.stringify(configuration));},configurationDelay);}
     if(local.endsWith('/request-now')&&req.method==='POST'){let body='';req.on('data',v=>body+=v);return req.on('end',()=>{requests.findLast(x=>x.path===url.pathname).body=JSON.parse(body);const anchor=manualAnchor===undefined?current.latest_attempt?.observation_id??null:manualAnchor;if(manualReading)current=manualReading;res.writeHead(manualResult,{'Content-Type':'application/json'});res.end(JSON.stringify(manualResponse===undefined?{meter_id:meter,status:'scheduled',anchor_observation_id:anchor}:manualResponse));});}
-    if(local.endsWith('/reading')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify(current));}
+    if(local.endsWith('/reading')){return setTimeout(()=>{res.writeHead(current===null?503:200,{'Content-Type':'application/json'});res.end(JSON.stringify(current));},readingDelay);}
     if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:[accepted],attempts:[hint,failed]}));}
     if(local.includes('/diagnostic/')&&!missingImage){res.writeHead(200,{'Content-Type':'image/png'});return res.end(Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jRZsAAAAASUVORK5CYII=','base64'));}
     res.writeHead(404);res.end();
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
   const browser=await chromium.launch({executablePath:process.env.PLAYWRIGHT_EXECUTABLE,headless:true});
-  try{const page=await browser.newPage({viewport:{width:360,height:720}});await page.goto(`http://127.0.0.1:${server.address().port}${prefix}/`);await fn(page,requests,value=>current=value);}
+  try{const page=await browser.newPage({viewport:{width:360,height:720}});if(clock)await page.clock.install({time:new Date('2040-01-01T00:00:00Z')});await page.goto(`http://127.0.0.1:${server.address().port}${prefix}/`);await fn(page,requests,value=>current=value);}
   finally{await browser.close();await new Promise(resolve=>server.close(resolve));}
 }
 test('overview opens its latest recognition image without click, separates candidate and accepted values and refreshes read-only',async()=>{
-  await withPanel({},async(page,requests,setReading)=>{
+  await withPanel({clock:true},async(page,requests,setReading)=>{
     await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
     await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).waitFor();
     assert.equal(await page.locator('.readout').filter({hasText:'12.345678'}).count(),0);
@@ -43,7 +43,8 @@ test('overview opens its latest recognition image without click, separates candi
     await page.getByRole('button',{name:'Original',exact:true}).click();
     img=page.getByRole('img',{name:'Original image'});await img.waitFor();
     assert.match(await img.getAttribute('src'),new RegExp(hint.observation_id+'/diagnostic/original$'));
-    setReading(snapshot(failed,hint));await page.getByRole('button',{name:'Refresh reading status'}).click();
+    assert.equal(await page.getByRole('button',{name:'Refresh reading status'}).count(),0);
+    setReading(snapshot(failed,hint));await page.clock.runFor(30000);
     await page.getByRole('heading',{name:'Previous retained image'}).waitFor();
     await page.getByText('Camera timed out',{exact:true}).waitFor();
     assert.equal(await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).count(),0);
@@ -53,6 +54,7 @@ test('overview opens its latest recognition image without click, separates candi
 test('history groups dated scroll rows and expands diagnostic details without promotion',async()=>{
   await withPanel({history:true},async(page)=>{
     await page.getByText('1234.56 m³',{exact:true}).waitFor();
+    await page.getByRole('button',{name:'Refresh',exact:true}).waitFor();
     assert.equal(await page.locator('.history-row').count(),3);
     assert(await page.locator('.history-date').count()>=1);
     const failedSummary=page.locator('.history-row > summary').filter({hasText:'Failed'});
@@ -180,5 +182,103 @@ test('manual scheduling fails closed for absent or malformed server anchor',asyn
     assert.equal(requests.filter(x=>x.method==='POST').length,1);
     assert.equal(requests.filter(x=>x.path.endsWith('/reading')).length,1,'malformed acknowledgement cannot authorize polling for a result');
     await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).waitFor();
+  });
+});
+
+const futureSchedule=(state,remaining=90000,wall=1798637000000)=>({state,next_attempt_at_ms:wall,next_attempt_in_ms:remaining});
+const inactiveSchedule=state=>({state,next_attempt_at_ms:null,next_attempt_in_ms:null});
+test('scheduler-only refresh retains photo mode and expanded attempt, uses server duration, and never mutates',async()=>{
+  const base={...snapshot(hint,hint),last_accepted:accepted,schedule:futureSchedule('scheduled')};
+  await withPanel({reading:base,clock:true},async(page,requests,setReading)=>{
+    const schedule=page.locator('.schedule-status');await schedule.getByText('Next planned diagnostic attempt',{exact:true}).waitFor();
+    await schedule.getByText('Scheduled',{exact:true}).waitFor();
+    assert.equal(await schedule.locator('.schedule-state').getAttribute('aria-live'),'polite');
+    assert.match(await schedule.innerText(),/1 min 30 sec/);assert.match(await schedule.innerText(),/server clock.*approximate/i);
+    await page.getByRole('button',{name:'Original',exact:true}).click();await page.locator('.last-attempt > summary').click();
+    setReading({...base,schedule:futureSchedule('retry_wait',5000,null)});await page.clock.runFor(30000);
+    await schedule.getByText('Waiting to retry',{exact:true}).waitFor();
+    assert.match(await schedule.innerText(),/5 sec/);assert.match(await schedule.innerText(),/clock unavailable/i);
+    assert.equal(await page.locator('.last-attempt').getAttribute('open'),'');
+    assert.equal(await page.getByRole('button',{name:'Original',exact:true}).getAttribute('aria-pressed'),'true');
+    assert.equal(await page.getByRole('button',{name:'Refresh reading status'}).count(),0);
+    assert.equal(requests.filter(x=>x.method==='POST').length,0);
+    for(const [state,label] of [['corroboration_wait','Waiting for corroboration'],['due','Due'],['running','Running'],['paused','Paused'],['unavailable','Unavailable']]){
+      setReading({...base,schedule:state==='corroboration_wait'?futureSchedule(state,3000):inactiveSchedule(state)});await page.clock.runFor(30000);
+      await schedule.getByText(label,{exact:true}).waitFor();
+      if(state==='paused')assert(await page.getByRole('button',{name:'Update reading now'}).isDisabled());
+    }
+  });
+});
+test('missing or malformed schedule remains unavailable without hiding existing measurement evidence',async()=>{
+  const base={...snapshot(hint,hint),last_accepted:accepted};
+  await withPanel({reading:base,clock:true},async(page,requests,setReading)=>{
+    const schedule=page.locator('.schedule-status');await schedule.getByText('Unavailable',{exact:true}).waitFor();
+    for(const malformed of [futureSchedule('scheduled',0),futureSchedule('scheduled',-1),futureSchedule('retry_wait',2,'not-an-epoch'),futureSchedule('paused'),{state:'unknown',next_attempt_at_ms:null,next_attempt_in_ms:null}]){
+      const response=page.waitForResponse(r=>r.url().endsWith('/reading'));setReading({...base,schedule:malformed});await page.clock.runFor(30000);await response;
+      await schedule.getByText('Unavailable',{exact:true}).waitFor();
+      await page.getByText('1234.56 m³',{exact:true}).waitFor();
+      await page.getByText('Optical hint (not confirmed): 12.345678 m³',{exact:true}).waitFor();
+    }
+  });
+});
+
+test('automatic retry recovers an unavailable reading without an overview refresh button',async()=>{
+  await withPanel({reading:null,clock:true},async(page,requests,setReading)=>{
+    await page.getByText('Reading data could not be loaded. An automatic status retry follows.',{exact:true}).waitFor();
+    assert.equal(await page.getByRole('button',{name:'Refresh reading status'}).count(),0);
+    setReading({...snapshot(hint,hint),schedule:futureSchedule('scheduled')});await page.clock.runFor(30000);
+    await page.locator('.schedule-status').getByText('Scheduled',{exact:true}).waitFor();
+    await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
+    assert.equal(requests.filter(x=>x.method==='POST').length,0);
+  });
+});
+
+
+test('manual button is visibly disabled during automatic readback and restored only if scheduler permits',async()=>{
+  const base={...snapshot(hint,hint),schedule:futureSchedule('scheduled')};
+  await withPanel({reading:base,clock:true,readingDelay:1500},async(page,requests,setReading)=>{
+    const manual=page.getByRole('button',{name:'Update reading now'});await manual.waitFor();assert.equal(await manual.isDisabled(),false);
+    const next=page.waitForRequest(r=>r.url().endsWith('/reading'));await page.clock.runFor(30000);await next;
+    assert.equal(await manual.isDisabled(),true);
+    const response=page.waitForResponse(r=>r.url().endsWith('/reading'));await response;
+    await page.locator('.reading-now button:not([disabled])').waitFor();
+    setReading({...base,schedule:inactiveSchedule('paused')});await page.clock.runFor(30000);
+    await page.locator('.schedule-status').getByText('Paused',{exact:true}).waitFor();assert(await manual.isDisabled());
+    assert.equal(requests.filter(x=>x.method==='POST').length,0);
+  });
+});
+
+
+test('recognized live scheduler state overrides stale paused metadata and disables impossible manual requests',async()=>{
+  const base=snapshot(hint,hint);
+  await withPanel({paused:true,reading:{...base,schedule:inactiveSchedule('paused')},clock:true},async(page,requests,setReading)=>{
+    const manual=page.getByRole('button',{name:'Update reading now'}),schedule=page.locator('.schedule-status');
+    await schedule.getByText('Paused',{exact:true}).waitFor();assert(await manual.isDisabled());
+    setReading({...base,schedule:futureSchedule('scheduled')});await page.clock.runFor(30000);
+    await schedule.getByText('Scheduled',{exact:true}).waitFor();
+    await page.locator('.reading-now button:not([disabled])').waitFor();
+    assert.equal(await page.locator('.attempt-status').getByText('Scheduled diagnostics paused',{exact:true}).isVisible(),false);
+    for(const [state,label] of [['running','Running'],['due','Due'],['retry_wait','Waiting to retry'],['corroboration_wait','Waiting for corroboration'],['unavailable','Unavailable'],['paused','Paused']]){
+      setReading({...base,schedule:['retry_wait','corroboration_wait'].includes(state)?futureSchedule(state):inactiveSchedule(state)});await page.clock.runFor(30000);
+      await schedule.getByText(label,{exact:true}).waitFor();assert(await manual.isDisabled(),state+' cannot accept a normal manual request');
+    }
+    setReading({...base,schedule:futureSchedule('scheduled')});await page.clock.runFor(30000);
+    await schedule.getByText('Scheduled',{exact:true}).waitFor();await page.locator('.reading-now button:not([disabled])').waitFor();
+    assert.equal(requests.filter(x=>x.method==='POST').length,0);
+    assert.equal(await page.getByRole('button',{name:'Refresh reading status'}).count(),0);
+  });
+});
+
+test('known live availability never bypasses fresh configuration validation; missing legacy schedule falls back safely',async()=>{
+  const base=snapshot(hint,hint);
+  await withPanel({paused:true,reading:{...base,schedule:futureSchedule('scheduled')},configuration:{id:meter,revision:7,operation:{enabled:false}}},async(page,requests)=>{
+    const manual=page.getByRole('button',{name:'Update reading now'});await manual.click();
+    await page.getByText(/Request unavailable/).waitFor();assert.equal(requests.filter(x=>x.method==='POST').length,0);
+  });
+  await withPanel({paused:false,reading:base,clock:true},async(page,requests,setReading)=>{
+    const manual=page.getByRole('button',{name:'Update reading now'});await manual.waitFor();assert.equal(await manual.isDisabled(),false,'older backend falls back to initial enabled configuration');
+    setReading({...base,schedule:{state:'scheduled',next_attempt_at_ms:null,next_attempt_in_ms:0}});await page.clock.runFor(30000);
+    await page.locator('.schedule-status').getByText('Unavailable',{exact:true}).waitFor();assert(await manual.isDisabled(),'malformed advertised status cannot authorize a manual action');
+    assert.equal(requests.filter(x=>x.method==='POST').length,0);
   });
 });

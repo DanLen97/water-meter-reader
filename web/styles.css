@@ -272,3 +272,34 @@ input,select {width:100%;min-width:0;padding:8px}
    reset instructions unchanged through input updates and validation rerenders. */
 #baseline-review-status{min-block-size:3em;overflow-wrap:anywhere}
 #baseline-draft-marker{display:inline-block;min-inline-size:7.5em;min-block-size:1.5em;white-space:nowrap;vertical-align:middle}
+
+/* Keep the application shell and meter tab navigation stationary. Only the
+   active tab panel scrolls, including narrow/mobile and ingress iframes. */
+html{height:100%}
+body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidden}
+.top{flex:none}
+#workspace{display:flex;flex:1;flex-direction:column;min-height:0;min-width:0;overflow:hidden}
+.layout{flex:1;min-height:0;height:auto;grid-template-rows:minmax(0,1fr);overflow:hidden}
+.detail{min-height:0;overflow:auto;scrollbar-gutter:auto}
+.meter-detail{display:flex;flex-direction:column;overflow:hidden}
+.meter-detail>.detail-head,.meter-detail>.tabs{flex:none}
+#meter-panel{flex:1;min-height:0;min-width:0;overflow:auto;scrollbar-gutter:stable;overscroll-behavior:contain}
+#meter-panel:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+.wizard{flex:1;min-height:0;width:100%;overflow:auto;overscroll-behavior:contain}
+@media(max-width:620px){.layout{display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto minmax(0,1fr)}.rail{position:relative;z-index:2;overflow:visible}.detail{overflow:auto}.meter-detail{overflow:hidden}#meter-panel{scrollbar-gutter:auto}}
+
+/* Avoid scroll clamping during asynchronous recognition metadata readback.
+   Grid reserves both bounded localized status shapes without hiding live text. */
+.recognition-model-status{display:grid;min-width:0}
+.recognition-model-status>*{grid-area:1/1;min-width:0}
+.recognition-model-reserve{visibility:hidden;pointer-events:none;overflow-wrap:anywhere;font-size:12px;line-height:1.5}
+.recognition-model-reserve::before,.recognition-model-reserve::after{display:block;content:attr(data-heading)}
+.recognition-model-reserve::after{content:attr(data-detail);margin-top:7px}
+
+/* Scheduler timing is a read-only, unqualified diagnostic plan. */
+.schedule-status{border-top:1px solid var(--line);margin:13px 0;padding-top:10px;overflow-wrap:anywhere;min-width:0}
+.schedule-status h3{font-size:14px;margin-bottom:4px}.schedule-state{font-weight:600}.schedule-status p{margin:3px 0}.schedule-time:empty{display:none}
+
+/* Keep the independent configuration-step navigation reachable as well. */
+#meter-panel:has(>.content>.stepper){scroll-padding-block-start:3.5rem}
+#meter-panel>.content>.stepper{position:sticky;top:0;z-index:4;background:var(--bg)}

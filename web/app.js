@@ -257,8 +257,17 @@ function meterNavigation() {
   const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",openWizard,{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,button("Home Assistant",openIntegration,{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}));
   return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
 }
+// A live scheduler readback can supersede an earlier collection/detail read
+// when another tab pauses or resumes this meter. Update only its navigation
+// and heading, never rerender the active reading panel or mutate configuration.
+function applyLiveAcquisition(id,enabled){
+  if(typeof enabled!=="boolean"||state.mutation||state.page!=="meter"||state.tab!=="overview"||state.record?.id!==id||state.record.acquisition_enabled===enabled)return;
+  const record={...state.record,acquisition_enabled:enabled};replaceRecord(record);
+  const heading=workspace.querySelector(".meter-detail > .detail-head p");if(heading){heading.textContent=meterStatus(record);heading.className=enabled?"meter-active":"";}
+  const rail=workspace.querySelector(".rail");if(rail)rail.replaceWith(meterNavigation());
+}
 function overviewView(record) {
-  return readingPanel({meterId:record.id,language,request,resourceUrl:appUrl,paused:record.acquisition_enabled===null?null:!record.acquisition_enabled,onHistory:()=>selectTab("history",true),isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
+  return readingPanel({meterId:record.id,language,request,resourceUrl:appUrl,paused:record.acquisition_enabled===null?null:!record.acquisition_enabled,onHistory:()=>selectTab("history",true),onAcquisitionStatus:enabled=>applyLiveAcquisition(record.id,enabled),isCurrent:()=>state.page==='meter'&&state.tab==='overview'&&state.record?.id===record.id});
 }
 function historyView(record) {
   return readingPanel({meterId:record.id,language,history:true,request,resourceUrl:appUrl,isCurrent:()=>state.page==='meter'&&state.tab==='history'&&state.record?.id===record.id});
@@ -1562,10 +1571,10 @@ function detailView() {
   const record=state.record;
   if(!record)return element("div",{className:"detail empty-area"},element("h1",{},t("Keine Zähler","No meters")),button(t("Zähler anlegen","Create meter"),openWizard,{className:"primary"}));
   const tabs=[["overview",t("Übersicht","Overview")],["config",t("Konfiguration","Configuration")],["history",t("Verlauf","History")]];
-  return element("div",{className:"detail"},
+  return element("div",{className:"detail meter-detail"},
     element("header",{className:"detail-head"},element("h1",{},record.name),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),
     element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
-    element("div",{id:"meter-panel",role:"tabpanel","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
+    element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record):state.tab==="history"?historyView(record):configView(record)));
 }
 function openWizard(){
   if(state.loading||state.error||state.mutation)return;if(state.page==="integration")clearHaSettings();if(state.record)invalidateProposals(calibrationEntries.get(state.record.id),{pendingOnly:true});
@@ -1777,13 +1786,14 @@ function renderFormAlert() {
 }
 
 function render() {
-  const detailKey=[state.page,state.selectedId,state.tab,state.tab==="config"?state.configStep:null].join(":");
-  const previous=workspace.querySelector(".detail");
+  const detailKey=[state.page,state.selectedId,state.tab,state.tab==="config"?state.configStep:null,state.wizard?.step??null].join(":");
+  const currentScroller=()=>workspace.querySelector("#meter-panel")||workspace.querySelector(".wizard,.detail");
+  const previous=currentScroller();
   const previousScroll=previous?.dataset.viewKey===detailKey?previous.scrollTop:0;
   renderHeader();
   workspace.setAttribute("aria-busy",String(state.loading||state.mutation));
   workspace.replaceChildren(state.page==="wizard"&&state.wizard?wizardView():element("div",{className:"layout"},meterNavigation(),state.page==="integration"?integrationView():detailView()));
-  const detail=workspace.querySelector(".detail");if(detail){detail.dataset.viewKey=detailKey;detail.scrollTop=previousScroll;}
+  const detail=currentScroller();if(detail){detail.dataset.viewKey=detailKey;detail.scrollTop=previousScroll;}
   const dialog=meterActionDialog();if(dialog){workspace.append(dialog);dialog.showModal();}
   renderFormAlert();
 }
