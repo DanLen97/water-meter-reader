@@ -30,7 +30,7 @@ class PhaseSchedulerTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(source["id"],fixture.SOURCE)
             img=images[self.calls];self.calls+=1;return img
         return AcquisitionRuntime(self.store,self.readings,capture=capture,recognize=vision,
-                    clock=self.clock,sample=self.clock.sample),vision
+                    clock=self.clock,sample=self.clock.sample,grid_wall_ns=None),vision
 
     async def once(self,runtime):
         try:

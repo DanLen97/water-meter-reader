@@ -53,7 +53,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             return FrameEvidence((RegionEvidence("digit-one",2_000_000,confidence,"resolved"),
               RegionEvidence("dial-tenth",400_000,confidence,"unknown" if self.reject else "resolved")),990_000,True)
         return AcquisitionRuntime(self.store,self.readings,capture=capture,recognize=recognize,
-            clock=self.clock,sample=self.clock.sample)
+            clock=self.clock,sample=self.clock.sample,grid_wall_ns=None)
     def enable(self,meter_id=METER):
         config=self.store.get_configuration(meter_id)
         op={**OPERATION,"max_rate_m3_per_hour":"360","enabled":True}

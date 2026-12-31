@@ -191,7 +191,7 @@ class RequestNowTests(unittest.TestCase):
     def test_request_now_unqualified_diagnostic_uses_new_pair_and_never_accepts(self):
         fixture=test_scheduler_app.SchedulerAppTests("test_default_unqualified_opt_in_collects_diagnostics_but_no_accepted_measurement")
         fixture.setUp();self.addCleanup(fixture.doCleanups)
-        with TestClient(create_app(fixture.db,scheduled_capture=fixture.capture),base_url="http://localhost") as c:
+        with TestClient(create_app(fixture.db,scheduled_capture=fixture.capture,scheduled_grid_wall_ns=None),base_url="http://localhost") as c:
             source=c.post("/api/v1/sources",json={"name":"Synthetic","url":"http://192.168.10.2/image"}).json()
             from test_calibration_api import OPERATION
             body=setup_body(source_id=source["id"],source_revision=source["revision"],operation={**OPERATION,"enabled":True,"retry_count":0})

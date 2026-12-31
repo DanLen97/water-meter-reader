@@ -120,7 +120,7 @@ class MvpEndToEndTests(unittest.TestCase):
 
     def _client(self):
         return TestClient(create_app(self.database,scheduled_capture=self.meter.capture,
-                    scheduled_recognize=self.meter.recognize,scheduled_sample=self.clock.sample),
+                    scheduled_recognize=self.meter.recognize,scheduled_sample=self.clock.sample,scheduled_grid_wall_ns=None),
                     base_url="http://localhost")
 
     def _reading(self,client):

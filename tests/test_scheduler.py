@@ -70,7 +70,7 @@ class SchedulerTests(unittest.IsolatedAsyncioTestCase):
             self.outcomes.append(outcome)
             return True
 
-        scheduler = Scheduler(clock=self.clock, prepare=kwargs.pop("prepare", prepare), capture=kwargs.pop("capture", capture),
+        scheduler = Scheduler(clock=self.clock, grid_wall_ns=None, prepare=kwargs.pop("prepare", prepare), capture=kwargs.pop("capture", capture),
                               evaluate=kwargs.pop("evaluate", evaluate),
                               record=kwargs.pop("record", record), **kwargs)
         self.schedulers.append(scheduler)

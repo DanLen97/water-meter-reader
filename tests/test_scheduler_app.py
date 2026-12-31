@@ -42,10 +42,10 @@ class SchedulerAppTests(unittest.TestCase):
         return FrameEvidence((RegionEvidence("digit-one",2_000_000,990_000,"resolved"),
                               RegionEvidence("dial-tenth",300_000,990_000,"resolved")),990_000,True)
 
-    def client(self):
+    def client(self,grid_wall_ns=None):
         # This explicitly trusted clock/evidence exists only inside this test.
         return TestClient(create_app(self.db,scheduled_capture=self.capture,scheduled_recognize=self.recognize,
-                           scheduled_sample=lambda:ClockSample(time.time_ns()//1_000_000+10000,time.monotonic(),True)),
+                           scheduled_sample=lambda:ClockSample(time.time_ns()//1_000_000+10000,time.monotonic(),True),scheduled_grid_wall_ns=grid_wall_ns),
                            base_url="http://localhost")
 
     def configure(self,client):
@@ -98,6 +98,35 @@ class SchedulerAppTests(unittest.TestCase):
             self.assertEqual(reading()["schedule"],paused)
             self.assertEqual(reading()["last_accepted"],event)
 
+    def test_clock_grid_schedule_api_and_capture_use_distinct_time_domains(self):
+        ns=1_000_000_000;interval=OPERATION["interval_seconds"]*ns
+        # Independent fake scheduling wall clock anchored to the real monotonic
+        # clock. No system time changes and no fake measurement provenance.
+        boundary=(time.time_ns()//interval+1)*interval
+        base=[time.monotonic_ns(),boundary-2*ns]
+        def wall_ns():return base[1]+time.monotonic_ns()-base[0]
+        with self.client(grid_wall_ns=wall_ns) as c:
+            _,config=self.configure(c);meter=config["id"];url="/api/v1/meters/"+meter
+            base[:]=[time.monotonic_ns(),boundary-2*ns]
+            config=self.enable(c,config)
+            before=c.get(url+"/reading").json()
+            self.assertEqual(before["schedule"]["state"],"scheduled")
+            self.assertEqual(before["schedule"]["next_attempt_at_ms"],boundary//1_000_000)
+            self.assertIsNone(before["last_accepted"]);self.assertEqual(self.calls,0)
+            event=self.wait_reading(c,meter)
+            deadline=time.monotonic()+3
+            while True:
+                result=c.get(url+"/reading").json()
+                if result["schedule"]["state"]=="scheduled" or time.monotonic()>deadline:break
+                time.sleep(.025)
+            self.assertEqual(result["schedule"]["state"],"scheduled")
+            self.assertEqual(result["schedule"]["next_attempt_at_ms"],(boundary+interval)//1_000_000)
+            self.assertEqual(result["last_accepted"],event)
+            self.assertEqual(self.calls,3)
+            # Accepted observation is the actual separately sampled timestamp,
+            # not the scheduled wall boundary or its display projection.
+            self.assertGreaterEqual(event["observed_at_ms"],time.time_ns()//1_000_000)
+
     def test_explicit_enable_and_persisted_restart_start_and_drain_scheduler(self):
         with self.client() as client:
             _,config=self.configure(client)
@@ -149,7 +178,7 @@ class SchedulerAppTests(unittest.TestCase):
                 raise AssertionError("Automatic model inference must not run")
         stock,phase=ManualStock(),ManualPhase()
         with TestClient(create_app(self.db,scheduled_capture=self.capture,digit_engine=stock,
-                                   phase_engine=phase),base_url="http://localhost") as client:
+                                   phase_engine=phase,scheduled_grid_wall_ns=None),base_url="http://localhost") as client:
             _,config=self.configure(client);self.enable(client,config)
             deadline=time.monotonic()+10
             while time.monotonic()<deadline:
