@@ -11,7 +11,6 @@ from .model_package import (INPUT_SHAPES, OUTPUT_SHAPES, MANIFEST_ENV,
                             PACKAGE_DIR, WindowModelSpec, load_package)
 from .region_crop import confirmed_geometry, crop_region
 from .wheel_phase import WheelPhaseEvidence, PhaseEngineUnavailable
-from .wheel_phase_calibration import CalibratedWheelPhase
 
 
 @dataclass(frozen=True)
@@ -20,6 +19,16 @@ class WindowRegion:
     exponent: int
     left: float
     right: float
+
+
+@dataclass(frozen=True)
+class WindowDiagnosticObservation:
+    """Saved-reference display evidence; raw digits never reach phase carry."""
+    region_id: str
+    exponent: int
+    evidence: WheelPhaseEvidence
+    raw_candidate: int | None = None
+    raw_confidence: float | None = None
 
 
 def _unreadable(reason):
@@ -98,6 +107,20 @@ def _sigmoid(value):
     return y/(1+y)
 
 
+def _raw_digit(digit_logits):
+    """Standalone visible digit posterior, including the unknown class.
+
+    This is not a mechanical phase decision. A tied or unknown top class
+    is not a unique visible digit and must not be presented as one.
+    """
+    digit = _softmax(digit_logits)
+    highest = max(digit)
+    winners = [index for index, probability in enumerate(digit) if probability == highest]
+    if len(winners) != 1 or winners[0] == 10:
+        return None, None
+    return winners[0], highest
+
+
 def _phase_evidence(digit_logits, phase_logits):
     digit = _softmax(digit_logits)
     phase = _softmax(phase_logits)
@@ -174,7 +197,7 @@ class WindowDiagnosticModel:
         frame, geometry = confirmed_geometry(configuration)
         digits = geometry["digits"]
         def all_rejected(reason):
-            return tuple(CalibratedWheelPhase(r["id"],r["exponent"],_unreadable(reason)) for r in digits)
+            return tuple(WindowDiagnosticObservation(r["id"],r["exponent"],_unreadable(reason)) for r in digits)
         try:
             strip, regions = _strip(image, frame, digits)
         except ValueError:
@@ -206,6 +229,7 @@ class WindowDiagnosticModel:
             span = region.right-region.left
             middle = (region.left+region.right)/2
             matching = [(center*4, i) for center,i in centers if region.left <= center*4 < region.right]
+            raw_candidate = raw_confidence = None
             if len(matching) > 1:
                 evidence = _unreadable("window_center_ambiguous")
             elif len(matching) != 1 or abs(matching[0][0]-middle) > .35*span:
@@ -213,7 +237,9 @@ class WindowDiagnosticModel:
             else:
                 i = matching[0][1]
                 evidence = _phase_evidence(outputs["digit"][:,i],outputs["phase"][:,i])
-            result.append(CalibratedWheelPhase(region.region_id,region.exponent,evidence))
+                raw_candidate,raw_confidence = _raw_digit(outputs["digit"][:,i])
+            result.append(WindowDiagnosticObservation(region.region_id,region.exponent,evidence,
+                                                       raw_candidate,raw_confidence))
         return tuple(result)
 
 

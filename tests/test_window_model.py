@@ -15,7 +15,7 @@ from reader.app import create_app
 from reader.model_package import (INPUT_SHAPES, OUTPUT_SHAPES, MANIFEST_ENV,
     WindowModelSpec, load_package)
 from reader.wheel_phase import PhaseEngineUnavailable
-from reader.window_model import WindowDiagnosticModel, configured_window_model, _phase_evidence
+from reader.window_model import WindowDiagnosticModel, configured_window_model, _phase_evidence, _raw_digit
 from test_recognition_diagnostic_api import CandidateEngine, setup_body
 
 
@@ -72,6 +72,14 @@ class SyntheticSession:
             outputs["phase"][0,phase,center]=20
         if self.extra_center:
             outputs["presence"][0,19]=20
+        if self.bad_output=="unmatched":
+            outputs["presence"][0,15]=-20
+        if self.bad_output=="low_phase":
+            outputs["phase"][0,100,15]=20
+        if self.bad_output=="unknown_digit":
+            outputs["digit"][0,10,15]=21
+        if self.bad_output=="tied_digit":
+            outputs["digit"][0,10,15]=20
         if self.bad_output=="shape":
             outputs["phase"]=outputs["phase"][:,:,:95]
         if self.bad_output=="nan":
@@ -159,6 +167,13 @@ class ModelTests(unittest.TestCase):
         phase=np.full(101,-20,dtype=np.float32);phase[70]=20;phase[100]=20
         e=_phase_evidence(digit,phase)
         self.assertIsNone(e.candidate);self.assertAlmostEqual(e.missing_mass,.5)
+        self.assertEqual(_raw_digit(digit)[0],7)
+        self.assertAlmostEqual(_raw_digit(digit)[1],1.)
+        digit[10]=19
+        self.assertAlmostEqual(_raw_digit(digit)[1],1/(1+np.exp(-1)))
+        digit[10]=20
+        self.assertEqual(_raw_digit(digit),(None,None))
+        digit[10]=-20
         phase[100]=-20;digit[8]=21
         e=_phase_evidence(digit,phase)
         self.assertIsNone(e.candidate)
@@ -180,20 +195,46 @@ class ModelTests(unittest.TestCase):
                 self.assertIs(result["diagnostic_only"],True)
                 self.assertEqual([r["candidate"] for r in result["regions"]],[7,None,2])
                 self.assertEqual(result["regions"][1]["phase"]["adjacent"],[9,0])
+                self.assertEqual([r["raw_candidate"] for r in result["regions"]],[7,9,2])
+                self.assertTrue(all(.99 <= r["raw_confidence"] <= 1 for r in result["regions"]))
                 self.assertEqual(session.calls,2) # three wheels in one inference
                 self.assertEqual(stock.calls,0)
                 self.assertEqual(client.get(path).json(),config)
                 self.assertEqual(client.get(path.removesuffix("/configuration")).json()["mode"],"demo")
+                session.bad_output="low_phase"
+                row=client.post(path+"/test-recognition",json=body).json()["regions"][0]
+                self.assertEqual(row["status"],"uncertain")
+                self.assertIsNone(row["candidate"])
+                self.assertEqual(row["raw_candidate"],7)
+                self.assertAlmostEqual(row["raw_confidence"],1.)
+                for bad in ("unknown_digit","tied_digit"):
+                    session.bad_output=bad
+                    row=client.post(path+"/test-recognition",json=body).json()["regions"][0]
+                    self.assertIsNone(row["candidate"])
+                    self.assertIsNone(row["raw_candidate"])
+                    self.assertIsNone(row["raw_confidence"])
+                self.assertEqual(client.get(path).json(),config)
+                self.assertEqual(client.get(path.removesuffix("/configuration")).json()["mode"],"demo")
+                session.bad_output="unmatched"
+                row=client.post(path+"/test-recognition",json=body).json()["regions"][0]
+                self.assertEqual(row["reason"],"window_center_unmatched")
+                self.assertIsNone(row["raw_candidate"])
+                self.assertIsNone(row["raw_confidence"])
+                session.bad_output=None
                 session.extra_center=True
                 row=client.post(path+"/test-recognition",json=body).json()["regions"][0]
                 self.assertEqual(row["reason"],"window_center_ambiguous")
                 self.assertIsNone(row["candidate"])
+                self.assertIsNone(row["raw_candidate"])
+                self.assertIsNone(row["raw_confidence"])
                 session.extra_center=False;session.bad_output="offset"
                 result=client.post(path+"/test-recognition",json=body).json()
                 self.assertTrue(all(r["candidate"] is None for r in result["regions"]))
+                self.assertTrue(all(r["raw_candidate"] is None and r["raw_confidence"] is None for r in result["regions"]))
                 session.bad_output="nan"
                 result=client.post(path+"/test-recognition",json=body).json()
                 self.assertTrue(all(r["reason"]=="phase_engine_unavailable" for r in result["regions"]))
+                self.assertTrue(all(r["raw_candidate"] is None and r["raw_confidence"] is None for r in result["regions"]))
                 self.assertEqual(stock.calls,0)
                 before=session.calls
                 result=client.post(path+"/test-recognition",json={**body,"engine":"stock"}).json()
@@ -212,6 +253,8 @@ class ModelTests(unittest.TestCase):
                       "engine":"phase"}
                 result=client.post(path+"/test-recognition",json=body).json()
                 self.assertEqual(result["regions"][0]["reason"],"window_geometry_invalid")
+                self.assertIsNone(result["regions"][0]["raw_candidate"])
+                self.assertIsNone(result["regions"][0]["raw_confidence"])
                 self.assertIsNone(result["regions"][0]["candidate"])
                 self.assertEqual(session.calls,1)
                 self.assertEqual(stock.calls,0)

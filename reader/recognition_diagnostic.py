@@ -69,7 +69,9 @@ def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
             regions.append({
                 "id":observation.region_id,"kind":"digit","status":status,
                 "reason":e.reason,"candidate":e.candidate,"confidence":e.group_mass,
-                "raw_candidate":None,"polarity":None,"phase":asdict(e),
+                "raw_candidate":observation.raw_candidate if window_model is not None else None,
+                "raw_confidence":observation.raw_confidence if window_model is not None else None,
+                "polarity":None,"phase":asdict(e),
                 "crop_jpeg_base64":_preview(crop),
             })
     elif selected_engine=="stock":
@@ -81,7 +83,8 @@ def build_recognition_diagnostic(reference: VerifiedJpeg, configuration: dict,
                 "id":observation.region_id,"kind":"digit","status":observation.status,
                 "reason":observation.reason,"candidate":observation.candidate,
                 "confidence":None if observation.confidence is None else observation.confidence/100,
-                "raw_candidate":observation.raw_candidate,"polarity":observation.polarity,
+                "raw_candidate":observation.raw_candidate,"raw_confidence":None,
+                "polarity":observation.polarity,
                 "phase":None,"crop_jpeg_base64":_preview(crop),
             })
     else:
