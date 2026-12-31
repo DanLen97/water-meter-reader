@@ -49,10 +49,15 @@ scaled to fit with neutral padding; it is **not** an independent model input.
 The whole-strip model is run only during acquisition. Unaligned frames have no
 crop. If capture/evaluation failed before usable evidence or the optional
 rendering/storage budget cannot retain it, details remain unavailable, never
-reconstructed. Optional contact-sheet rendering is deferred until after mandatory
-inference and native decision, under the existing bounded recording/image slot;
-retained aligned RGB references are capped at 8 MiB per attempt and optional
-rendering reserves a small separate timeout budget. Retention includes both metadata bytes and sheets under the
+reconstructed. Optional contact-sheet rendering and detail insertion occur only after the
+mandatory attempt, reading and any required contextual proof have committed.
+One process-wide nonwaiting optional worker reserve (no queue) has a separate
+one-second deadline; retained aligned RGB references are capped at 8 MiB per
+attempt. The worker does not use mandatory image slots or the scheduling record
+budget. A stalled worker prevents another optional worker from accumulating,
+not subsequent measurements. The late append revalidates the retained exact
+parent, identity and stored contextual proof, uses a nonwaiting database writer
+and skips on expiry, busy storage, pruned/changed data, or full shared budget. Retention includes both metadata bytes and sheets under the
 existing diagnostic count and total byte caps, cascading with the parent pair.
 
 `GET /api/v1/meters/{id}/attempts/{observation_id}/digit-evidence` returns the

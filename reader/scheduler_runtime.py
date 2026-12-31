@@ -370,6 +370,13 @@ def _clock_continuous(samples):
                for a,b in zip(samples,samples[1:]))
 
 
+# Shared process-wide reserve: at most one optional worker and no queue,
+# even across runtime replacement. It cannot consume mandatory image slots
+# or the scheduler's default executor/record timeout.
+_DIGIT_DETAIL_RESERVE=threading.Lock()
+_DIGIT_DETAIL_BUDGET_SECONDS=1.0
+
+
 class AcquisitionRuntime:
     def __init__(self,store,readings:ReadingStore,*,capture,recognize,clock:Clock|None=None,sample=system_sample,
                  image_slots:asyncio.Semaphore|None=None,vision_slots:asyncio.Semaphore|None=None,
@@ -380,6 +387,8 @@ class AcquisitionRuntime:
         self.clock=clock or MonotonicClock();self._sample,self._sample_epoch=sample,0
         self.image_slots=image_slots;self.vision_slots=vision_slots
         self.refresh_lock=asyncio.Lock()
+        self._digit_detail_idle=threading.Event();self._digit_detail_idle.set()
+        self._digit_detail_stop=threading.Event()
         self.limits=limits or SchedulerLimits()
         self.scheduler=Scheduler(prepare=self.prepare,capture=self.capture,evaluate=self.evaluate,record=self.record,
                                  clock=self.clock,limits=self.limits,grid_wall_ns=grid_wall_ns)
@@ -667,8 +676,42 @@ class AcquisitionRuntime:
             bound=_BoundProvisional(decision.provisional,commit_lease,digests)
             return Evaluation("provisional",decision.reason.value,result,bound)
         return Evaluation("rejected",decision.reason.value,result,retryable=True)
+    def stop_digit_evidence(self):
+        """Disallow pending optional appends without waiting for any renderer."""
+        self._digit_detail_stop.set()
+
+    def _schedule_digit_evidence(self,prepared,diagnostic,digit_pending,accepted_digests,completed_at_ms):
+        if self._digit_detail_stop.is_set() or not _DIGIT_DETAIL_RESERVE.acquire(blocking=False):
+            return
+        self._digit_detail_idle.clear()
+        deadline=time.monotonic()+_DIGIT_DETAIL_BUDGET_SECONDS
+        def current():
+            return not self._digit_detail_stop.is_set() and time.monotonic()<deadline
+        def work():
+            try:
+                config=prepared.config;values=[]
+                for item in digit_pending:
+                    if not current():return
+                    rendered=capture_digit_evidence(prepared.fence,config,item,deadline)
+                    if type(rendered) is not CapturedDigitEvidence:return
+                    values.append(rendered)
+                if current():
+                    self.readings.append_digit_evidence(prepared.fence,replace(diagnostic,digit_evidence=tuple(values)),
+                        accepted_digests,completed_at_ms=completed_at_ms,deadline=deadline,allowed=current)
+            except Exception:
+                pass
+            finally:
+                _DIGIT_DETAIL_RESERVE.release()
+                self._digit_detail_idle.set()
+        try:
+            # Single bounded daemon: if an optional native renderer stalls,
+            # retain only this reserve and skip future optional details.
+            threading.Thread(target=work,name="wmr-digit-details",daemon=True).start()
+        except Exception:
+            _DIGIT_DETAIL_RESERVE.release()
+            self._digit_detail_idle.set()
+
     async def record(self,outcome:AttemptOutcome,lease_check):
-        record_started=time.monotonic()
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
         evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
@@ -698,22 +741,7 @@ class AcquisitionRuntime:
         elapsed_ms=(outcome.finished_at-outcome.context.started_at)*1000
         duration_ms=round(elapsed_ms) if math.isfinite(elapsed_ms) and 0<=elapsed_ms<=MAX_ATTEMPT_DURATION_MS else None
         async with self.image_slots if diagnostic is not None and self.image_slots is not None else nullcontext():
-            # Rendering, JPEG validation and store verification all share the
-            # existing image slot. Reserve at most a tenth of the remaining
-            # record budget (hard cap 0.5s) for optional display preparation.
-            remaining=self.limits.record_timeout_seconds-(time.monotonic()-record_started)
-            if diagnostic is not None and digit_pending and remaining>=1.5:
-                deadline=time.monotonic()+min(.5,remaining*.1)
-                def render_details():
-                    try:
-                        config=prepared.config
-                        values=tuple(capture_digit_evidence(prepared.fence,config,item,deadline) for item in digit_pending)
-                        return values if all(type(v) is CapturedDigitEvidence for v in values) else ()
-                    except Exception:
-                        return ()
-                details=await _blocking(render_details)
-                diagnostic=replace(diagnostic,digit_evidence=details)
-            return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
+            recorded=await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
                                    duration_ms=duration_ms,
                                    failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic,
                                    **({"provenance":provenance} if provenance is not None else {}),
@@ -721,3 +749,9 @@ class AcquisitionRuntime:
                                    **({"physics_context":physics_context} if physics_context is not None else {}),
                                    **({"clock_session":prepared.fence.clock_session,"clock_monotonic_ms":clock_monotonic_ms} if prepared.fence.clock_session is not None
                                       and provenance is not None and decision.status==Status.ACCEPTED else {}))
+        # The mandatory attempt/reading/proof has already committed. No
+        # rendering or optional insert can change the outcome or delay next
+        # scheduling; one nonwaiting process-wide optional reserve only.
+        if recorded is True and diagnostic is not None and digit_pending:
+            self._schedule_digit_evidence(prepared,diagnostic,digit_pending,accepted_digests,completed.utc_ms)
+        return recorded

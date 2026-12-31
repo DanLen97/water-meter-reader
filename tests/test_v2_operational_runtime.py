@@ -1,5 +1,7 @@
 """Synthetic exact-V2 runtime seam, including commit revocation; no actual weights/camera."""
 import io
+import asyncio
+import threading
 from pathlib import Path
 import tempfile
 import time
@@ -19,6 +21,7 @@ from reader.model_package import OUTPUT_SHAPES,WindowModelSpec
 from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY
 from reader.reading_store import AttemptFence,ReadingStore
 from reader.scheduler_runtime import AcquisitionRuntime,WindowOperationalVision
+from reader.scheduler import SchedulerLimits
 from reader.store import Store
 from reader.window_model import WindowDiagnosticModel
 from test_alignment import frame
@@ -89,6 +92,15 @@ class ObservedStore(ReadingStore):
                 self.accepted_digests=kwargs["accepted_digests"]
             return allowed
 
+    def append_digit_evidence(self,fence,diagnostic,accepted_digests,**kwargs):
+        # Observe the separate optional seam after the simulated mandatory
+        # commit; tests below then exercise the actual writer transaction.
+        for saved,_,allowed,record in reversed(self.records):
+            if saved.observation_id==fence.observation_id and allowed:
+                record["diagnostic"]=diagnostic
+                return True
+        return False
+
 
 class CommittingStore(ObservedStore):
     """Test-only bridge to the actual durable writer; no live camera/model."""
@@ -101,6 +113,8 @@ class CommittingStore(ObservedStore):
         allowed=ReadingStore.record(self,fence,decision,lease_check=lease_check,**kwargs)
         self.records.append((fence,decision,allowed,kwargs))
         return allowed
+    def append_digit_evidence(self,fence,diagnostic,accepted_digests,**kwargs):
+        return ReadingStore.append_digit_evidence(self,fence,diagnostic,accepted_digests,**kwargs)
 
 
 class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
@@ -117,7 +131,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
         self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
 
-    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7):
+    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10):
         session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous,weak_place=weak_place)
         artifact=b'synthetic-test-no-real-weights';spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
         model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
@@ -136,13 +150,21 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                 self.readings.on_commit=invalidate_clock
             elif close_model:self.readings.on_commit=model.close
             runtime=AcquisitionRuntime(self.store,self.readings,capture=capture,recognize=vision,
-                                       clock=self.clock,sample=self.clock.sample if untrusted_clock else self.sampler,grid_wall_ns=None)
+                                       clock=self.clock,sample=self.clock.sample if untrusted_clock else self.sampler,grid_wall_ns=None,
+                                       limits=SchedulerLimits(record_timeout_seconds=record_timeout))
             try:
                 before=len(self.readings.records)
                 await runtime.refresh();runtime.scheduler.dispatch_due();await runtime.scheduler.wait_idle()
                 self.assertEqual(len(calls),self.store.get_configuration(METER)['operation']['frames_per_attempt']);self.assertEqual(len(self.readings.records),before+1)
+                if wait_optional:self.assertTrue(await asyncio.to_thread(runtime._digit_detail_idle.wait,3))
                 return self.readings.records[-1]
-            finally:await runtime.scheduler.close();model.close()
+            finally:
+                if wait_optional:runtime.stop_digit_evidence()
+                await runtime.scheduler.close();model.close()
+
+    def append(self,real,fence,record):
+        return real.append_digit_evidence(fence,record["diagnostic"],record.get("accepted_digests",()),
+                                           completed_at_ms=record["completed_at_ms"],deadline=time.monotonic()+2)
 
     async def test_context_assisted_runtime_durable_evidence_and_no_anchor_renewal(self):
         self.readings=CommittingStore(self.store)
@@ -173,10 +195,19 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         # A third fresh read may use the old independent anchor, not assisted event.
         self.images.extend([synthetic(i) for i in range(7,10)])
         self.clock.advance(10)
+        with self.store.connect() as db:
+            db.execute("""CREATE TRIGGER reject_context_detail BEFORE INSERT ON reading_digit_evidence
+                          BEGIN SELECT RAISE(ABORT,'synthetic optional detail failure'); END""")
         fence,decision,allowed,record=await self.execute(low=True,weak_place=0,frame_indexes=(7,8,9))
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED,decision)
         self.assertEqual(record["physics_context"].anchor.observation_id,anchor.observation_id)
         self.assertEqual(record["physics_context"].latest.observation_id,event.observation_id)
+        self.assertEqual(self.readings.last_accepted(METER).provenance,V2_CONTEXT_POLICY.serialized)
+        self.assertIsNone(self.readings.digit_evidence(METER,fence.observation_id))
+        self.assertTrue(self.readings.overview(METER)["latest_attempt"]["context_assisted"])
+        with self.store.connect() as db:
+            self.assertIsNotNone(db.execute("SELECT proof FROM reading_context_evidence WHERE observation_id=?",(fence.observation_id,)).fetchone())
+            db.execute("DROP TRIGGER reject_context_detail")
         # A new sampler session cannot borrow a previous session anchor.
         self.sampler=HostClockSampler(assume_synchronized=True,
             wall_ns=lambda:(self.clock.utc0+round((self.clock.monotonic-100)*1000))*1_000_000,
@@ -198,6 +229,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
         real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
         self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertTrue(self.append(real,fence,record))
         self.assertIsNone(real.last_accepted(METER))
         path=f"/api/v1/meters/{METER}/attempts/{fence.observation_id}/digit-evidence"
         with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
@@ -247,6 +279,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
             real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
             self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+            self.assertTrue(self.append(real,fence,record))
             self.assertIsNone(real.last_accepted(METER))
             record=real.digit_evidence(METER,fence.observation_id)["frames"][1]
             self.assertEqual(record["center_count"],count)
@@ -271,6 +304,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         record["diagnostic"]=replace(diagnostic,digit_evidence=(forged_detail,*details[1:]))
         real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
         self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertFalse(self.append(real,fence,record))
         self.assertIsNone(real.digit_evidence(METER,fence.observation_id))
         self.assertEqual(real.last_accepted(METER).provenance,V2_OPERATIONAL_POLICY.serialized)
         self.clock.advance(5);self.sampler()
@@ -281,6 +315,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         budget=len(pair.original.data)+len(pair.overlay.data)
         small=ReadingStore(self.store,Retention(diagnostic_total_bytes=budget),operational_identity=V2_OPERATIONAL_POLICY)
         self.assertTrue(small.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertFalse(self.append(small,fence,record))
         self.assertEqual(small.last_accepted(METER).observation_id,fence.observation_id)
         self.assertIsNotNone(small.diagnostic(METER,fence.observation_id))
         self.assertIsNone(small.digit_evidence(METER,fence.observation_id))
@@ -293,6 +328,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         first_pair=record["diagnostic"];self.assertTrue(first_pair.digit_evidence)
         real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
         self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertTrue(self.append(real,fence,record))
         first=fence.observation_id
         self.assertIsNotNone(real.digit_evidence(METER,first))
         self.clock.advance(5);self.sampler()
@@ -300,19 +336,17 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
         second_pair=record["diagnostic"];self.assertTrue(second_pair.digit_evidence)
         from reader.reading_store import Retention
-        cap=max(total(first_pair),total(second_pair))
-        # Both ordinary pairs fit together; child sheets and metadata are
-        # what make the aggregate exceed the existing shared budget.
-        # If fixture JPEG pairs are large, use a cap one byte below the
-        # combined retained size but never below either individual size.
-        ordinary=len(first_pair.original.data)+len(first_pair.overlay.data)+len(second_pair.original.data)+len(second_pair.overlay.data)
-        cap=max(cap,ordinary)
+        # Both ordinary pairs fit together; the first retained child is
+        # what makes mandatory retention prune the old parent. Late optional
+        # appends may use only leftover shared budget, never evict a parent.
+        cap=len(first_pair.original.data)+len(first_pair.overlay.data)+len(second_pair.original.data)+len(second_pair.overlay.data)
         self.assertLess(cap,total(first_pair)+total(second_pair))
         small=ReadingStore(self.store,Retention(diagnostic_total_bytes=cap),operational_identity=V2_OPERATIONAL_POLICY)
         self.assertTrue(small.record(fence,decision,lease_check=lambda:True,**record))
         self.assertIsNone(small.digit_evidence(METER,first))
         self.assertIsNone(small.diagnostic(METER,first))
-        self.assertIsNotNone(small.digit_evidence(METER,fence.observation_id))
+        self.assertEqual(self.append(small,fence,record),total(second_pair)<=cap)
+        self.assertIsNotNone(small.diagnostic(METER,fence.observation_id))
         self.assertEqual(len(small.history(METER)),2)
 
     async def test_alignment_failure_has_no_crops_and_v8_migration_never_backfills(self):
@@ -323,6 +357,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.REJECTED)
         real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
         self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertTrue(self.append(real,fence,record))
         doc=real.digit_evidence(METER,fence.observation_id)
         frame_record=doc["frames"][1]
         self.assertFalse(frame_record["aligned"])
@@ -360,6 +395,53 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(record["diagnostic"].digit_evidence,())
         real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
         self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertEqual(real.last_accepted(METER).observation_id,fence.observation_id)
+
+    async def test_slow_sheet_worker_cannot_exhaust_mandatory_record_budget(self):
+        self.readings=CommittingStore(self.store)
+        started=threading.Event();release=threading.Event();finished=threading.Event();calls=[]
+        def optional(*args,**kwargs):
+            calls.append(1);started.set();release.wait(10);finished.set()
+            return None
+        try:
+            with patch("reader.scheduler_runtime.capture_digit_evidence",side_effect=optional):
+                fence,decision,allowed,record=await self.execute(wait_optional=False,record_timeout=1.6)
+                self.assertTrue(await asyncio.to_thread(started.wait,1))
+                self.assertFalse(finished.is_set(),"scheduler must not wait for blocked optional render")
+                self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+                self.assertEqual(self.readings.last_accepted(METER).observation_id,fence.observation_id)
+                self.assertIsNone(self.readings.digit_evidence(METER,fence.observation_id))
+                # A second mandatory attempt can finish while the same
+                # optional worker is still blocked; no backlog or new worker.
+                self.clock.advance(5)
+                second,second_decision,second_allowed,_=await self.execute(wait_optional=False,record_timeout=1.6,frame_indexes=(4,5,6))
+                self.assertTrue(second_allowed);self.assertEqual(second_decision.status,Status.ACCEPTED)
+                self.assertEqual(self.readings.last_accepted(METER).observation_id,second.observation_id)
+                self.assertFalse(finished.is_set())
+                self.assertEqual(calls,[1])
+        finally:
+            release.set()
+            if started.is_set():await asyncio.to_thread(finished.wait,3)
+
+    async def test_failed_optional_insert_cannot_rollback_durable_acceptance(self):
+        fence,decision,allowed,record=await self.execute()
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        self.assertTrue(record["diagnostic"].digit_evidence)
+        real=ReadingStore(self.store,operational_identity=V2_OPERATIONAL_POLICY)
+        with self.store.connect() as db:
+            db.execute("""CREATE TRIGGER reject_optional_detail BEFORE INSERT ON reading_digit_evidence
+                          BEGIN SELECT RAISE(ABORT,'synthetic detail failure'); END""")
+        self.assertTrue(real.record(fence,decision,lease_check=lambda:True,**record))
+        self.assertEqual(real.last_accepted(METER).observation_id,fence.observation_id)
+        self.assertFalse(real.append_digit_evidence(fence,record["diagnostic"],record["accepted_digests"],
+                                                   completed_at_ms=record["completed_at_ms"],deadline=time.monotonic()+1))
+        self.assertEqual(real.last_accepted(METER).observation_id,fence.observation_id)
+        self.assertIsNone(real.digit_evidence(METER,fence.observation_id))
+        self.assertIsNotNone(real.diagnostic(METER,fence.observation_id))
+        with self.store.connect() as db:db.execute("DROP TRIGGER reject_optional_detail")
+        from reader.reading_store import Retention
+        ReadingStore(self.store,Retention(diagnostic_count=0)).apply_retention()
+        self.assertFalse(self.append(real,fence,record))
         self.assertEqual(real.last_accepted(METER).observation_id,fence.observation_id)
 
     async def test_complete_static_burst_retains_actual_last_observation_and_provenance(self):
