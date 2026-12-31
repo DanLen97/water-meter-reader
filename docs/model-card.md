@@ -18,7 +18,7 @@ The original PyTorch dense convolutional network and sequence heads were trained
 | Input | `[N, 1, 96, 384]`; darkest color channel, divided by 255 |
 | Outputs | `presence`, `digit`, `phase`, `center_offset` |
 
-The outputs describe candidate optical evidence and location, not a decimal fraction or a promise of an accurate total. A diagnostic confidence/evidence threshold is not a calibrated probability of correctness on physical meters. Missing, ambiguous, conflicting, or out-of-domain evidence must remain unresolved rather than be converted into a guessed reading. The model does not itself establish alignment, carry coherence, elapsed-time plausibility, rollover, or independent multi-frame agreement.
+The outputs describe candidate optical evidence and location, not a decimal fraction or a promise of an accurate total. The provided package manifest SHA-256 is `54c5160fc161d955096e4ae972bcd32832160bfc3a92ba0708e269f670dda970`. A diagnostic confidence/evidence threshold is not a calibrated probability of correctness on physical meters. Missing, ambiguous, conflicting, or out-of-domain evidence must remain unresolved rather than be converted into a guessed reading. The model does not itself establish alignment, carry coherence, elapsed-time plausibility, rollover, or independent multi-frame agreement.
 
 ## Training and data provenance
 
@@ -38,7 +38,7 @@ The V2 preparation included **50,716 partially rotated wheel phases**. The recor
 
 Source images were cropped, resized, converted to grayscale, augmented and/or composited for training. These changes do not replace the source attribution or source licenses. Source files are not checked into this repository.
 
-Synthetic numeral rendering used [Google Fonts](https://fonts.google.com/) families under the SIL Open Font License (OFL): Roboto, Roboto Mono, IBM Plex Mono, Atkinson Hyperlegible, Barlow and Share Tech Mono. The held-out font families were Oswald, Anton, Oxanium and Space Grotesk. Font files are not distributed here; their respective licenses remain separate.
+Synthetic numeral rendering used [Google Fonts](https://fonts.google.com/) families under the SIL Open Font License (OFL): Roboto, Roboto Mono, IBM Plex Mono, Atkinson Hyperlegible, Barlow and Share Tech Mono. The held-out font families were Oswald, Anton, Oxanium and Space Grotesk. The reproducible training assets may include exact OFL font files and separate license notices; the runtime image does not include them.
 
 The project's own training implementation is intended to be licensed under MIT; the data and fonts remain separately licensed. This provenance record is not a legal determination about all possible downstream uses or redistribution. Any future distribution must retain applicable attribution and license notices and be reviewed for the material actually included.
 
@@ -55,7 +55,7 @@ These are recorded local experiment results, using evidence threshold **0.8** fo
 
 On the broader composite holdout V2 improved correct acceptance and reduced wrong accepts. On the unseen GWF holdout it accepted more correct cases **and more wrong cases**; 280 wrong accepts exceeded the 183 correct accepts. This is a severe real-world generalization warning. Neither the composite results nor synthetic carry and half-rolled imagery establish physical-meter reliability.
 
-On two owner-confirmed images depicting the same reading, V2 returned 16/16 correct digit decisions at evidence threshold 0.6, and 15/16 correct with one reject at 0.9. These are two related images, not independent observation bursts, independent physical meters, or qualification. No meter values or source images are published here. The result is a narrow local diagnostic check, not an accuracy estimate or a release gate.
+On three owner-confirmed images depicting two different readings, including a frame with a wheel starting to transition, V2 returned 24/24 correct digit decisions at evidence threshold 0.6, and 23/24 correct with one reject at 0.9 in the standalone calibrated window inference experiment. These are related captures of one meter, not independent observation bursts, multiple physical meters, or end-to-end qualification. No meter values or source images are published here. The result is a narrow local diagnostic check, not an accuracy estimate or a release gate.
 
 Recorded local CPU inference time was approximately 1.2–2.4 ms per window. This is not a full-service measurement on the target 2 GB server; it excludes image acquisition, decoding, alignment, calibration, evaluation, concurrency, storage and MQTT overhead.
 
@@ -63,4 +63,4 @@ Recorded local CPU inference time was approximately 1.2–2.4 ms per window. Thi
 
 The candidate is diagnosis-only. Before any automatic acceptance or HA output, qualification must use independent, representative, labeled captures of the actual meter and camera configuration, including different values, genuine rolling/carry transitions, lighting, focus, occlusion and rejected or stale imagery. Evaluate wrong accepts and rejected cases explicitly, against the full alignment, complete-reading, multi-frame, plausibility and lifecycle contracts; do not lower an acceptance threshold merely to increase the number of predictions. Pointer support, end-to-end resource behavior on the target host and publication must be independently qualified.
 
-No raw training data, private user images, model weights, fonts, or release artifact are included with this documentation change.
+No raw training data, private user images, model weights, or release artifact are included with this documentation change.

@@ -23,6 +23,50 @@ stops the service without deleting this volume; `docker compose up -d`
 starts it again and preserves the meter IDs and configuration. Do not use
 `down --volumes` unless you deliberately want to erase the demo database.
 
+## Local V2 model package
+
+The selected experimental roller model is **own-window-rollover-v2**. The
+runtime supports interchangeable local packages implementing the versioned
+`wheel-window-v1` contract. The model weights are not embedded in the
+repository or image and there is no remote inference or automatic download.
+
+1. Obtain the two-file trusted V2 package (`manifest.json`, `model.onnx`)
+   separately. The [model card](model-card.md) describes the candidate,
+   exact artifact checksum, training provenance and limitations.
+2. Place the two files in a dedicated local directory that the container's
+   non-root user can read. Do not mount training images, datasets, or other
+   private files in this directory. The trusted manifest SHA-256 for V2 is
+   `54c5160fc161d955096e4ae972bcd32832160bfc3a92ba0708e269f670dda970`.
+3. Configure the absolute directory and trusted manifest hash in a local
+   `.env` file (adapt the example path to your system):
+
+   ```dotenv
+   WMR_WINDOW_MODEL_PACKAGE_DIR=/absolute/path/to/own-window-rollover-v2
+   WMR_WINDOW_MODEL_MANIFEST_SHA256=54c5160fc161d955096e4ae972bcd32832160bfc3a92ba0708e269f670dda970
+   ```
+
+4. Start the service with the additional read-only model bind mount:
+
+   ```sh
+   docker compose -f compose.yaml -f compose.window-model.yaml up --build --wait
+   ```
+
+5. Open the dashboard, complete calibration, and choose the explicit phase
+   diagnostic. Verify that it reports V2's model ID. The separate stock
+   diagnostic remains a manual comparison only. An absent, corrupt, or
+   incompatible package is unavailable; the service never silently falls
+   back to another model for phase recognition.
+
+The adapter verifies the manifest and artifact, loads the CPU model once,
+and recognizes the full calibrated roller window. It does not publish
+measurements. Changing to a new compatible model requires a separate local
+package, trusted manifest hash and a service restart. A model with a different
+tensor contract requires a new adapter, without changing the UI or domain
+logic. Any replacement must be independently qualified; see
+[release qualification](release-qualification.md). To remove the candidate,
+stop the model-enabled Compose deployment (without deleting its volume), and
+restart with just `compose.yaml`.
+
 ## Bounded local retention
 
 Set these optional values in the deployment's local `.env` file (or process
