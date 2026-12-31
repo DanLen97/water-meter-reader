@@ -11,6 +11,7 @@ from .model_package import (INPUT_SHAPES, OUTPUT_SHAPES, MANIFEST_ENV,
                             PACKAGE_DIR, WindowModelSpec, load_package)
 from .region_crop import confirmed_geometry, crop_region
 from .wheel_phase import WheelPhaseEvidence, PhaseEngineUnavailable
+from .window_worker import WindowWorker
 
 
 @dataclass(frozen=True)
@@ -74,6 +75,7 @@ def _session(raw):
     options.intra_op_num_threads = 1
     options.inter_op_num_threads = 1
     options.log_severity_level = 3
+    options.enable_cpu_mem_arena = False
     return ort.InferenceSession(raw, sess_options=options, providers=["CPUExecutionProvider"])
 
 
@@ -155,41 +157,62 @@ def _phase_evidence(digit_logits, phase_logits):
                               phase_tenth=top, **raw, **experimental)
 
 
+def _validated_outputs(raw):
+    import numpy as np
+    names = list(OUTPUT_SHAPES)
+    if not isinstance(raw, (tuple, list)) or len(raw) != len(names):
+        raise ValueError("Wrong output count")
+    outputs = {}
+    for name, value in zip(names, raw):
+        if (not isinstance(value, np.ndarray) or value.dtype != np.float32
+                or value.shape != (1,*OUTPUT_SHAPES[name][1:]) or not np.isfinite(value).all()):
+            raise ValueError("Wrong model output")
+        outputs[name] = value[0]
+    return outputs
+
+
 class WindowDiagnosticModel:
-    """A session loaded once for saved-reference and aligned live diagnostics."""
-    def __init__(self, spec: WindowModelSpec, artifact: bytes, *, session_factory: Callable = _session):
+    """One bounded worker loaded once for saved-reference and aligned live diagnostics."""
+    def __init__(self, spec: WindowModelSpec, artifact: bytes, *,
+                 session_factory: Callable | None = None):
         self.model_id = spec.model_id
+        self._worker = None
+        self.session = None
         try:
-            self.session = session_factory(artifact)
-            if self.session.get_providers() != ["CPUExecutionProvider"]:
-                raise PhaseEngineUnavailable("Window model must use CPU only")
-            _validate_nodes(self.session.get_inputs(), INPUT_SHAPES)
-            _validate_nodes(self.session.get_outputs(), OUTPUT_SHAPES, dynamic_output=True)
-            # Exporters may leave the output grid width symbolic. Prove the
-            # actual finite shapes before advertising availability, and again
-            # on every diagnostic. A synthetic image is not qualification.
-            self.infer(Image.new("RGB", (384, 96), "white"))
+            if session_factory is None:
+                self._worker = WindowWorker(artifact)
+            else:
+                # Explicit test injection remains in-process. Production never
+                # calls this seam or passes unverified model bytes to native code.
+                self.session = session_factory(artifact)
+                if self.session.get_providers() != ["CPUExecutionProvider"]:
+                    raise PhaseEngineUnavailable("Window model must use CPU only")
+                _validate_nodes(self.session.get_inputs(), INPUT_SHAPES)
+                _validate_nodes(self.session.get_outputs(), OUTPUT_SHAPES, dynamic_output=True)
+                self.infer(Image.new("RGB", (384, 96), "white"))
         except Exception:
+            self.close()
             raise PhaseEngineUnavailable("Local window model unavailable") from None
 
-    def infer(self, strip):
+    @property
+    def available(self):
+        return self._worker.available if self._worker is not None else self.session is not None
+
+    def close(self):
+        if self._worker is not None:
+            self._worker.close()
+        self.session = None
+
+    def infer(self, strip, deadline=None):
         try:
-            import numpy as np
             red, green, blue = strip.split()
             gray = ImageChops.darker(ImageChops.darker(red, green), blue)
             pixels = gray.resize((384, 96), Image.Resampling.BILINEAR)
+            if self._worker is not None:
+                return self._worker.infer(pixels.tobytes(), deadline)
+            import numpy as np
             tensor = np.asarray(pixels, dtype=np.float32)[None, None, :, :] / np.float32(255)
-            names = list(OUTPUT_SHAPES)
-            raw = self.session.run(names, {"window": tensor})
-            if not isinstance(raw, (tuple, list)) or len(raw) != len(names):
-                raise ValueError("Wrong output count")
-            outputs = {}
-            for name, value in zip(names, raw):
-                if (not isinstance(value, np.ndarray) or value.dtype != np.float32
-                        or value.shape != (1,*OUTPUT_SHAPES[name][1:]) or not np.isfinite(value).all()):
-                    raise ValueError("Wrong model output")
-                outputs[name] = value[0]
-            return outputs
+            return _validated_outputs(self.session.run(list(OUTPUT_SHAPES), {"window": tensor}))
         except Exception:
             raise PhaseEngineUnavailable("Window diagnostic inference unavailable") from None
 
@@ -206,7 +229,7 @@ class WindowDiagnosticModel:
         if time.monotonic() >= deadline:
             return all_rejected("phase_engine_unavailable")
         try:
-            outputs = self.infer(strip)
+            outputs = self.infer(strip, deadline)
         except PhaseEngineUnavailable:
             return all_rejected("phase_engine_unavailable")
         if time.monotonic() >= deadline:

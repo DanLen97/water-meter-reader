@@ -168,8 +168,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     wheel_engine = phase_engine if phase_engine is not None else UnavailableWheelPhaseEngine()
     # The optional window package is diagnostic-only, including acquisition.
     # Its raw output never qualifies contributions or enters MQTT output.
-    if window_model is None and phase_engine is None:
-        window_model = configured_window_model()
+    owns_window_model = window_model is None and phase_engine is None
 
     async def claim_image_slot(request: Request):
         if "wmr_image_release" in request.scope:
@@ -204,42 +203,51 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
 
     @asynccontextmanager
     async def lifespan(_app):
-        nonlocal runtime
+        nonlocal runtime, window_model
         await run_in_threadpool(store.initialize)
         await run_in_threadpool(readings.apply_retention)
         await run_in_threadpool(mqtt_settings.initialize)
         task=None;reconcile_task=None
-        if start_scheduler:
-            runtime=AcquisitionRuntime(store,readings,
-                capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
-                recognize=scheduled_recognize if scheduled_recognize is not None else
-                    (WindowDiagnosticVision(window_model) if window_model is not None else PhaseVision(UnavailableWheelPhaseEngine())),
-                sample=scheduled_sample,image_slots=image_slots,vision_slots=proposal_slots)
-            await refresh_runtime()
-            task=asyncio.create_task(runtime.scheduler.run())
-            reconcile_task=asyncio.create_task(reconcile_periodically())
-        # Stock physical recognition/clock are not qualified for MQTT output.
-        # This independent worker can still complete authorized prior cleanup.
-        mqtt_runtime=MqttRuntime(mqtt_settings)
-        mqtt_task=asyncio.create_task(mqtt_runtime.run())
+        mqtt_runtime=None;mqtt_task=None
         try:
+            if owns_window_model:
+                window_model = await run_in_threadpool(configured_window_model)
+            if start_scheduler:
+                runtime=AcquisitionRuntime(store,readings,
+                    capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
+                    recognize=scheduled_recognize if scheduled_recognize is not None else
+                        (WindowDiagnosticVision(window_model) if window_model is not None else PhaseVision(UnavailableWheelPhaseEngine())),
+                    sample=scheduled_sample,image_slots=image_slots,vision_slots=proposal_slots)
+                await refresh_runtime()
+                task=asyncio.create_task(runtime.scheduler.run())
+                reconcile_task=asyncio.create_task(reconcile_periodically())
+            # Stock physical recognition/clock are not qualified for MQTT output.
+            # This independent worker can still complete authorized prior cleanup.
+            mqtt_runtime=MqttRuntime(mqtt_settings)
+            mqtt_task=asyncio.create_task(mqtt_runtime.run())
             yield
         finally:
-            mqtt_runtime.stop()
+            if mqtt_runtime is not None:
+                mqtt_runtime.stop()
             try:
                 if runtime is not None:
                     current=runtime;runtime=None
                     if reconcile_task is not None:
                         reconcile_task.cancel()
                         await asyncio.gather(reconcile_task,return_exceptions=True)
-                    # The scheduler retains its lease and resources until actual
-                    # canceled native work returns; no detached camera/CPU worker.
+                    # Drain the scheduler before closing its bounded model worker.
                     if not await current.scheduler.close():
                         await current.scheduler.wait_idle()
                     if task is not None:
                         await task
             finally:
-                await mqtt_task
+                try:
+                    if mqtt_task is not None:
+                        await mqtt_task
+                finally:
+                    if owns_window_model and window_model is not None:
+                        await run_in_threadpool(window_model.close)
+                        window_model=None
 
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
     app.include_router(mqtt_settings_router(mqtt_settings,explicit_hosts=explicit_hosts))
@@ -314,8 +322,9 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
 
     @app.get("/api/v1/recognition-engine")
     def recognition_engine_status():
-        return {"phase":{"available":window_model is not None,
-                         "model_id":window_model.model_id if window_model is not None else None,
+        available=window_model is not None and window_model.available
+        return {"phase":{"available":available,
+                         "model_id":window_model.model_id if available else None,
                          "diagnostic_only":True},
                 "stock":{"available":True,"diagnostic_only":True}}
 

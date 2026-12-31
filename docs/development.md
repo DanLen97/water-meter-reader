@@ -57,15 +57,26 @@ repository or image and there is no remote inference or automatic download.
    incompatible package is unavailable; the service never silently falls
    back to another model for phase recognition.
 
-The adapter verifies the manifest and artifact, loads the CPU model once,
-and recognizes the full calibrated roller window. Explicitly enabled scheduled
-acquisition can also use this local window model for registered diagnostic
-overlays with raw digit hints. Registration failures abstain instead of
-inventing aligned evidence. No automatic acceptance or MQTT publication is
-enabled by these diagnostics. To help registration, keep the camera rigidly
-mounted and provide sharply visible static meter-face details outside the
-changing rollers and dials; poor texture, glare or movement can cause a
-rejected observation. Changing to a new compatible model requires a separate local
+The adapter verifies the manifest and artifact, then sends only the verified
+model bytes to a dedicated CPU-only subprocess. It accepts fixed-size grayscale
+windows and returns fixed-size finite tensors through bounded binary pipes.
+Startup (including a synthetic contract smoke test) is limited to 12 seconds;
+each inference is limited to 3 seconds or the remaining diagnostic deadline,
+whichever is shorter. The official Linux runtime enforces a 768 MiB worker
+virtual-address-space limit (including native libraries), with one inference
+thread. Windows development is time-bounded only; it is not the supported
+production deployment. A timeout, malformed response or failed worker closes
+the subprocess and marks phase inference unavailable until service restart,
+without retrying or falling back. Shutdown terminates the worker. This is
+resource isolation for a **trusted** local model, not an arbitrary untrusted
+code sandbox; there is no remote inference or model-path access from requests.
+Explicitly enabled scheduled acquisition can use the local model for registered
+diagnostic overlays with raw digit hints. Registration failures abstain instead
+of inventing aligned evidence. No automatic acceptance or MQTT publication is
+enabled by these diagnostics. Keep the camera rigidly mounted and provide
+sharply visible static details outside the changing rollers and dials; poor
+texture, glare or movement can cause a rejected observation.
+Changing to a new compatible model requires a separate local
 package, trusted manifest hash and a service restart. A model with a different
 tensor contract requires a new adapter, without changing the UI or domain
 logic. Any replacement must be independently qualified; see

@@ -42,3 +42,4 @@
 !reader/mqtt_runtime.py
 !reader/model_package.py
 !reader/window_model.py
+!reader/window_worker.py
