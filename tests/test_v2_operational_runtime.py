@@ -512,6 +512,9 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         dto=self.readings.overview(METER)
         self.assertTrue(dto["last_accepted"]["manual_bootstrap"])
         self.assertTrue(dto["latest_attempt"]["manual_bootstrap"])
+        timings=dto["latest_attempt"]["stage_timings_ms"]
+        self.assertEqual(sum(timings.values()),dto["latest_attempt"]["duration_ms"])
+        self.assertIn("recognition",timings)
         self.assertTrue(885890<=dto["latest_attempt"]["bootstrap_weak_score_ppm"]<=885910)
         detail=self.readings.digit_evidence(METER,event.observation_id)
         self.assertIsNotNone(detail);self.assertEqual(detail["policy_id"],V2_BOOTSTRAP_POLICY.policy_id)

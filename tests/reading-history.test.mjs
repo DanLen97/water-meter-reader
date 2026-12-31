@@ -197,10 +197,11 @@ test('duration breakdown is optional bounded and cannot disagree with total',()=
 test('manual bootstrap is exact local-only provenance, scores require matching accepted proof',()=>{
   const policy='own-window-rollover-v2-static-burst-manual-bootstrap-v1';
   const event={...accepted,operational_policy_id:policy,manual_bootstrap:true};
-  const attempt={...rejected,observation_id:observation,status:'accepted',reason:'manual_bootstrap_burst',candidate_raw_m3:null,quality_ppm:null,manual_bootstrap:true,bootstrap_weak_score_ppm:885900,bootstrap_strong_score_ppm:952100,bootstrap_capture_index:1};
+  const attempt={...rejected,observation_id:observation,status:'accepted',reason:'manual_bootstrap_burst',candidate_raw_m3:null,quality_ppm:null,manual_bootstrap:true,bootstrap_weak_score_ppm:885900,bootstrap_strong_score_ppm:952100,bootstrap_capture_index:1,duration_ms:1000,stage_timings_ms:{camera:100,recognition:300,unmeasured:600}};
   const parsed=readingSnapshot({...snapshot,last_accepted:event,latest_attempt:attempt},meter);
   assert.equal(parsed.last_accepted.manual_bootstrap,true);
   assert.equal(parsed.latest_attempt.bootstrap_weak_score_ppm,885900);
+  assert.deepEqual(parsed.latest_attempt.stage_timings_ms,attempt.stage_timings_ms);
   assert.equal(attemptEvent({...attempt,bootstrap_weak_score_ppm:849999}).manual_bootstrap,undefined);
   assert.equal(attemptEvent({...attempt,status:'rejected'}).manual_bootstrap,undefined);
   assert.equal(readingSnapshot({...snapshot,last_accepted:{...event,operational_policy_id:V2_OPERATIONAL_POLICY}},meter).last_accepted.operational_policy_id,undefined);
