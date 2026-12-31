@@ -29,7 +29,7 @@ export function attemptEvent(value){
   // Older backends omit the hint. A hint is strictly an unconfirmed optical
   // observation associated with a retained image from a rejected attempt.
   const optical_hint_m3=Object.hasOwn(value,'optical_hint_m3')?value.optical_hint_m3:null;
-  if(optical_hint_m3!==null&&(!exactM3(optical_hint_m3)||value.status!=='rejected'||!value.has_diagnostic))throw new Error('invalid optical hint');
+  if(optical_hint_m3!==null&&(!exactM3(optical_hint_m3)||value.status!=='rejected'||!value.has_diagnostic||value.candidate_raw_m3!==null||value.quality_ppm!==null||!['clock_unverified','uncertain_alignment'].includes(value.reason)))throw new Error('invalid optical hint');
   const {observation_id,status,reason,candidate_raw_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic}=value;
   return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic};
 }

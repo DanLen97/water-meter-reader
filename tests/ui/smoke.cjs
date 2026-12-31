@@ -1046,19 +1046,18 @@ test('configuration operation step explicitly tests saved recognition without ac
 });
 test('reading overview separates exact raw and cumulative accepted data from rejected candidate; history and images stay meter scoped',async()=>{
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
-  const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',optical_hint_m3:'501',quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
+  const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',optical_hint_m3:null,quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
   await withPage(320,'en-US',async({page,calls})=>{
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
     await page.getByText('Raw meter display: 0.000035 m³',{exact:true}).waitFor();
     await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
-    await page.getByText('Optical hint (not confirmed): 501 m³',{exact:true}).waitFor();
-    assert.equal(await page.locator('.readout').filter({hasText:'501 m³'}).count(),0);
+    assert.equal(await page.getByText(/Optical hint \(not confirmed\)/).count(),0);
     await page.getByText('Reason: Maximum flow exceeded',{exact:true}).waitFor();
     await page.getByText('Consecutive failures: 2',{exact:true}).waitFor();
     assert.match(await page.getByText(/Last valid reading time:/).innerText(),/Last valid reading time: /);
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.getByText('1000.000035 m³',{exact:true}).waitFor();
-    await page.getByText('Optical hint (not confirmed): 501 m³',{exact:true}).waitFor();
+    assert.equal(await page.getByText(/Optical hint \(not confirmed\)/).count(),0);
     await page.getByRole('button',{name:'Show diagnostic images'}).click();
     for(const label of ['Original image','Recognition overlay']){
       const image=page.getByRole('img',{name:label});

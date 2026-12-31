@@ -40,7 +40,7 @@ test('rejected attempts are not accepted measurements, even with numeric candida
 });
 
 test('optical hints are optional exact diagnostic values and never accepted readings',()=>{
-  const hinted={...rejected,optical_hint_m3:'12.345678',candidate_raw_m3:null,reason:'clock_unverified'};
+  const hinted={...rejected,optical_hint_m3:'12.345678',candidate_raw_m3:null,quality_ppm:null,reason:'clock_unverified'};
   const reading=readingSnapshot({...snapshot,last_accepted:null,latest_attempt:hinted},meter);
   assert.equal(reading.last_accepted,null);
   assert.equal(reading.manual_baseline_m3,'0');
@@ -53,8 +53,13 @@ test('optical hints are optional exact diagnostic values and never accepted read
   assert.equal(readingSnapshot({...snapshot,latest_attempt:{...rejected,optical_hint_m3:null}},meter).latest_attempt.optical_hint_m3,null);
   for(const status of ['accepted','provisional','failed'])assert.throws(()=>readingSnapshot({...snapshot,latest_attempt:{...hinted,status}},meter));
   assert.throws(()=>readingSnapshot({...snapshot,latest_attempt:{...hinted,has_diagnostic:false}},meter));
+  assert.equal(readingSnapshot({...snapshot,latest_attempt:{...hinted,reason:'uncertain_alignment'}},meter).latest_attempt.optical_hint_m3,'12.345678');
+  for(const conflict of [{candidate_raw_m3:'500'},{quality_ppm:0},{reason:'max_flow_exceeded'},{reason:'replayed_capture'}]){
+    assert.throws(()=>readingSnapshot({...snapshot,latest_attempt:{...hinted,...conflict}},meter));
+    assert.throws(()=>historySnapshot({meter_id:meter,readings:[],attempts:[{...hinted,...conflict}]},meter));
+  }
   for(const optical_hint_m3 of ['01','1.200','1e3','1.0000001','-1','9223372036854.775808',12.34,true,{},'https://example.test/secret']){
-    assert.throws(()=>readingSnapshot({...snapshot,latest_attempt:{...rejected,optical_hint_m3}},meter));
-    assert.throws(()=>historySnapshot({meter_id:meter,readings:[],attempts:[{...rejected,optical_hint_m3}]},meter));
+    assert.throws(()=>readingSnapshot({...snapshot,latest_attempt:{...hinted,optical_hint_m3}},meter));
+    assert.throws(()=>historySnapshot({meter_id:meter,readings:[],attempts:[{...hinted,optical_hint_m3}]},meter));
   }
 });
