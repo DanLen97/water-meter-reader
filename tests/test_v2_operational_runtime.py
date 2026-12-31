@@ -928,6 +928,41 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.append(real,fence,record))
         self.assertEqual(real.last_accepted(METER).observation_id,fence.observation_id)
 
+
+    async def test_real_v2_stage_spans_aggregate_actual_alignment_and_recognition(self):
+        from reader import scheduler_runtime
+        self.readings=CommittingStore(self.store)
+        align=scheduler_runtime.align_window_observation
+        recognize=WindowDiagnosticModel.recognize_reference
+        def timed_alignment(*args,**kwargs):
+            self.clock.advance(.25)
+            return align(*args,**kwargs)
+        def timed_recognition(model,*args,**kwargs):
+            self.clock.advance(.5)
+            return recognize(model,*args,**kwargs)
+        with patch("reader.scheduler_runtime.align_window_observation",side_effect=timed_alignment), \
+             patch.object(WindowDiagnosticModel,"recognize_reference",timed_recognition):
+            _,decision,allowed,_=await self.execute(on_capture=lambda _:self.clock.advance(.125))
+        self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
+        event=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(event["duration_ms"],4665)
+        self.assertEqual(event["stage_timings_ms"],{"camera":375,"preparation":750,"recognition":1500,"unmeasured":2040})
+
+    async def test_recognition_timeout_retains_elapsed_stage_without_acceptance(self):
+        from reader.scheduler import AttemptFailure
+        self.readings=CommittingStore(self.store)
+        def interrupted(*args,**kwargs):
+            self.clock.advance(.5)
+            raise AttemptFailure("evaluation_timeout")
+        with patch.object(WindowDiagnosticModel,"recognize_reference",interrupted):
+            _,decision,allowed,_=await self.execute(on_capture=lambda _:self.clock.advance(.125))
+        self.assertTrue(allowed);self.assertIsNone(decision)
+        event=self.readings.history_snapshot(METER)["attempts"][0]
+        self.assertEqual(event["reason"],"evaluation_timeout")
+        self.assertEqual(event["duration_ms"],2915)
+        self.assertEqual(event["stage_timings_ms"],{"camera":375,"preparation":0,"recognition":500,"unmeasured":2040})
+        self.assertIsNone(self.readings.last_accepted(METER))
+
     async def test_complete_static_burst_retains_actual_last_observation_and_provenance(self):
         fence,decision,allowed,record=await self.execute()
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)

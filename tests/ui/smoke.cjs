@@ -1479,6 +1479,45 @@ test('failed source list keeps the text draft but does not restore focus into an
   },{ingress:true});
 });
 
+
+test('expanded history alone shows compact stage timings, partial remainder and historical duration in both languages',async()=>{
+  const acceptedId='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+  const rejectedId='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+  const legacyId='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+  const accepted={observation_id:acceptedId,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
+  const common={candidate_raw_m3:null,quality_ppm:null,consecutive_failures:0,has_diagnostic:false};
+  const successful={...common,observation_id:acceptedId,status:'accepted',reason:'coherent_complete_burst',completed_at_ms:1798636801000,duration_ms:3000,
+    stage_timings_ms:{camera:300,preparation:500,recognition:1000,unmeasured:1200}};
+  const rejected={...common,observation_id:rejectedId,status:'failed',reason:'capture_timeout',completed_at_ms:1798636803000,duration_ms:500,
+    consecutive_failures:1,stage_timings_ms:{camera:400,unmeasured:100}};
+  const legacy={...common,observation_id:legacyId,status:'rejected',reason:'unresolved_region',completed_at_ms:1798636799000,duration_ms:1200,stage_timings_ms:null};
+  for(const [language,width,ingress] of [['de-DE',320,true],['en-US',1200,false]]){
+    const de=language.startsWith('de');
+    await withPage(width,language,async({page,calls})=>{
+      const stage=de?'Laufzeiten:':'Stage times:';
+      await page.getByText(de?'1000,000035 m³':'1000.000035 m³',{exact:true}).waitFor();
+      assert.equal(await page.getByText(stage,{exact:false}).count(),0);
+      await page.getByRole('tab',{name:de?'Verlauf':'History',exact:true}).click();
+      const row=id=>page.locator('.history-row[data-observation-id="'+id+'"]');
+      const detail=row(acceptedId).getByText(de?'Laufzeiten: Kamera 300 ms · Vorbereitung/Ausrichtung 500 ms · Erkennung 1000 ms · Übriges / ungemessen 1200 ms':'Stage times: Camera 300 ms · Preparation/alignment 500 ms · Recognition 1000 ms · Other / unmeasured 1200 ms',{exact:true});
+      await detail.waitFor({state:'attached'});
+      assert.equal(await detail.isVisible(),false);
+      for(const id of [acceptedId,rejectedId,legacyId])assert.equal(await row(id).locator('summary').getByText(stage,{exact:false}).count(),0);
+      await row(acceptedId).locator('summary').click();
+      await detail.waitFor();
+      await row(acceptedId).getByText((de?'Dauer: ':'Duration: ')+'3000 ms',{exact:true}).waitFor();
+      await row(acceptedId).getByText(de?'Datenbankspeicherung und spätere Diagnosen sind nicht in der Gesamtdauer enthalten.':'Database recording and later diagnostics are excluded from the total.',{exact:false}).waitFor();
+      await row(rejectedId).locator('summary').click();
+      await row(rejectedId).getByText(de?'Laufzeiten: Kamera 400 ms · Übriges / ungemessen 100 ms':'Stage times: Camera 400 ms · Other / unmeasured 100 ms',{exact:true}).waitFor();
+      assert.equal(await row(rejectedId).getByText(de?'Erkennung ':'Recognition ',{exact:false}).count(),0);
+      await row(legacyId).locator('summary').click();
+      await row(legacyId).getByText((de?'Dauer: ':'Duration: ')+'1200 ms',{exact:true}).waitFor();
+      assert.equal(await row(legacyId).getByText(stage,{exact:false}).count(),0);
+      assert.equal(calls.length,0);
+    },{ingress,readingData:{accepted,attempt:rejected},historyAttempts:[successful,rejected,legacy]});
+  }
+});
+
 test('guided setup combines image and rotation, maps digit places automatically and validates manual reading',async()=>{
   await withPage(700,'en-US',async({page,calls})=>{
     await page.getByRole('button',{name:'New meter',exact:true}).click();

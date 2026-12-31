@@ -33,6 +33,7 @@ PUBLIC_BUILD_FILES = {
     "reader/mqtt_runtime.py",
     "reader/scheduler.py",
     "reader/scheduler_runtime.py",
+    "reader/attempt_timing.py",
     "reader/volume.py",
     "web/index.html",
     "web/reading-history.mjs",

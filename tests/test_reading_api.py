@@ -33,7 +33,7 @@ class ReadingApiTests(unittest.TestCase):
             self.assertEqual(client.get(path+"/history?limit=101").status_code,422)
             self.assertEqual(client.get(path+"/history?limit=1&limit=2").status_code,422)
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],14)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],15)
             # Simulate the real v4 layout with new tables absent.
             for table in ("reading_diagnostics","reading_attempts","accepted_history","last_accepted",
                           "reading_resumes","reading_state"):
@@ -69,8 +69,37 @@ class ReadingApiTests(unittest.TestCase):
             self.assertEqual(client.get(diagnostic).content,JPEG.data)
             self.assertEqual(client.get(diagnostic.replace("original","overlay")).content,JPEG.data)
         with fixture.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],14)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],15)
             self.assertIsNone(db.execute("SELECT optical_hint_ml FROM reading_diagnostics").fetchone()[0])
+
+
+    def test_v14_stage_metadata_migration_preserves_history_and_api(self):
+        fixture=test_reading_store.ReadingStoreTests("test_invalid_optional_duration_abstains_without_changing_acceptance")
+        fixture.setUp();self.addCleanup(fixture.doCleanups)
+        fence=fixture.prepare();decision,done=fixture.evaluate(fence,[2_400_000]*3)
+        from test_reading_store import JPEG,METER
+        self.assertTrue(fixture.commit(fence,decision,done,duration_ms=900,diagnostic=DiagnosticPair(JPEG,JPEG)))
+        old=fixture.readings.history_snapshot(METER)
+        self.assertNotIn("stage_timings_ms",old["attempts"][0])
+        with fixture.store.connect() as db:
+            for field in ("camera_duration_ms","preparation_duration_ms","recognition_duration_ms"):
+                db.execute("ALTER TABLE reading_attempts DROP COLUMN "+field)
+            db.execute("PRAGMA user_version=14")
+        with TestClient(create_app(fixture.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            path="/api/v1/meters/"+METER
+            self.assertEqual(client.get(path+"/history").json(),old)
+            self.assertEqual(client.get(path+f"/attempts/{fence.observation_id}/diagnostic/original").content,JPEG.data)
+            second=fixture.prepare();decision,done=fixture.evaluate(second,[2_400_000]*3,reject=True)
+            self.assertTrue(fixture.commit(second,decision,done,duration_ms=1000,
+                                          stage_timings_ms={"camera":100,"preparation":250}))
+            new=client.get(path+"/history").json()
+            self.assertEqual(new["attempts"][0]["stage_timings_ms"],{"camera":100,"preparation":250,"unmeasured":650})
+            self.assertEqual(new["attempts"][1],old["attempts"][0])
+            self.assertEqual(client.get(path+"/reading").json()["latest_attempt"],new["attempts"][0])
+            self.assertEqual(new["readings"],old["readings"])
+        with fixture.store.connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],15)
+            self.assertEqual(tuple(db.execute("SELECT camera_duration_ms,preparation_duration_ms,recognition_duration_ms FROM reading_attempts WHERE observation_id=?",(fence.observation_id,)).fetchone()),(None,None,None))
 
     def test_enable_and_rollover_require_explicit_valid_persisted_configuration(self):
         with TestClient(create_app(self.db,start_scheduler=False),base_url="http://localhost") as client:

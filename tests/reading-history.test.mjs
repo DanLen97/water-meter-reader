@@ -182,3 +182,14 @@ test('roller marker and true raw scores require exact accepted provenance, sourc
   assert.equal(attemptEvent({...attempt,status:'rejected'}).roller_corroboration,undefined);
   assert.equal(readingSnapshot({...snapshot,last_accepted:{...event,operational_policy_id:V2_PARTIAL_POLICY}},meter).last_accepted.roller_corroboration,undefined);
 });
+
+test('duration breakdown is optional bounded and cannot disagree with total',()=>{
+  const partial={...rejected,duration_ms:1000,stage_timings_ms:{camera:100,preparation:200,unmeasured:700}};
+  assert.deepEqual(attemptEvent(partial).stage_timings_ms,partial.stage_timings_ms);
+  assert.equal(attemptEvent(rejected).stage_timings_ms,null);
+  assert.equal(attemptEvent({...partial,stage_timings_ms:null}).stage_timings_ms,null);
+  for(const invalid of [{camera:null,unmeasured:1000},{camera:true,unmeasured:999},{camera:-1,unmeasured:1001},{camera:999,recognition:2,unmeasured:0},{camera:100,unmeasured:800},{unmeasured:1000},{camera:100,unmeasured:900,other:0}]){
+    assert.equal(attemptEvent({...partial,stage_timings_ms:invalid}).stage_timings_ms,null);
+  }
+  assert.equal(attemptEvent({...partial,duration_ms:null}).stage_timings_ms,null);
+});

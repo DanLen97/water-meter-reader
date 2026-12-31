@@ -37,6 +37,20 @@ export function acceptedEvent(value){
   const operational_policy_id=value.operational_policy_id===V2_OPERATIONAL_POLICY&&value.context_assisted!==true&&value.partial_corroboration!==true&&value.roller_corroboration!==true?V2_OPERATIONAL_POLICY:contextual?V2_CONTEXT_POLICY:partial?V2_PARTIAL_POLICY:roller?V2_ROLLER_POLICY:null;
   return {observation_id,raw_m3,total_m3,observed_at_ms,calibration_revision,acquisition_revision,...(operational_policy_id?{operational_policy_id}:{}),...(contextual?{context_assisted:true}:{}),...(partial?{partial_corroboration:true}:{}),...(roller?{roller_corroboration:true}:{})};
 }
+function attemptStages(value,duration){
+  if(!object(value)||!integer(duration))return null;
+  const names=['camera','preparation','recognition'];
+  const keys=Object.keys(value);
+  if(keys.length<2||keys.length>4||!Object.hasOwn(value,'unmeasured')||keys.some(k=>k!=='unmeasured'&&!names.includes(k)))return null;
+  const result={};let remaining=duration;
+  for(const name of names)if(Object.hasOwn(value,name)){
+    if(!integer(value[name],remaining))return null;
+    result[name]=value[name];remaining-=value[name];
+  }
+  if(value.unmeasured!==remaining)return null;
+  return {...result,unmeasured:remaining};
+}
+
 export function attemptEvent(value){
   if(!identity(value)||!epoch(value.completed_at_ms)||!['accepted','rejected','provisional','failed'].includes(value.status)||typeof value.reason!=='string'||! /^[a-z0-9_]{1,64}$/.test(value.reason)||
      !(value.candidate_raw_m3===null||exactM3(value.candidate_raw_m3))||!(value.quality_ppm===null||integer(value.quality_ppm,1000000))||!integer(value.consecutive_failures)||typeof value.has_diagnostic!=='boolean')throw new Error('invalid reading attempt');
@@ -47,6 +61,7 @@ export function attemptEvent(value){
   const {observation_id,status,reason,candidate_raw_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic}=value;
   // These additive presentation fields are optional, not acceptance gates.
   const duration_ms=integer(value.duration_ms)?value.duration_ms:null;
+  const stage_timings_ms=attemptStages(value.stage_timings_ms,duration_ms);
   const context_assisted=status==='accepted'&&reason==='coherent_complete_burst'&&value.context_assisted===true&&value.partial_corroboration!==true&&value.roller_corroboration!==true;
   const partial_corroboration=status==='accepted'&&reason==='coherent_complete_burst'&&value.partial_corroboration===true&&value.context_assisted!==true&&value.roller_corroboration!==true;
   // All three values are one optional proof summary. Never substitute a full
@@ -67,7 +82,7 @@ export function attemptEvent(value){
     (sources[7]===3||value.roller_last_score_ppm>=950000);
   const rollerProof=validRollerProof?{roller_raw_score_ppm:value.roller_raw_score_ppm,roller_last_score_ppm:value.roller_last_score_ppm,roller_observation_index:value.roller_observation_index,roller_sources:sources.slice()}:null;
   const model_score_ppm=value.roller_corroboration!==true&&value.partial_corroboration!==true&&!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
-  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(roller_corroboration?{roller_corroboration:true,...(rollerProof??{})}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
+  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,stage_timings_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(roller_corroboration?{roller_corroboration:true,...(rollerProof??{})}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
 }
 function envelope(value,meter){if(!object(value)||typeof meter!=='string'||!idPattern.test(meter)||value.meter_id!==meter)throw new Error('mismatched meter history');}
 const futureScheduleStates=new Set(['scheduled','retry_wait','corroboration_wait']);
@@ -265,6 +280,14 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   function attemptDetails(a){
     const detail=node('div',undefined,'history-detail');
     detail.append(line(t('Grund','Reason'),reasonText(a.reason,language)),line(t('Fehler in Folge','Consecutive failures'),a.consecutive_failures));
+    if(a.duration_ms!==null)detail.append(line(t('Dauer','Duration'),a.duration_ms+' ms'));
+    if(a.stage_timings_ms){
+      const labels={camera:t('Kamera','Camera'),preparation:t('Vorbereitung/Ausrichtung','Preparation/alignment'),
+        recognition:t('Erkennung','Recognition'),unmeasured:t('Übriges / ungemessen','Other / unmeasured')};
+      detail.append(line(t('Laufzeiten','Stage times'),Object.entries(a.stage_timings_ms).map(([stage,ms])=>labels[stage]+' '+ms+' ms').join(' · ')));
+      detail.append(node('p',t('Übriges enthält z. B. Bildabstände, Wartezeiten und nicht separat gemessene Verarbeitung. Datenbankspeicherung und spätere Diagnosen sind nicht in der Gesamtdauer enthalten.','Other includes e.g. frame spacing, waits and processing not timed separately. Database recording and later diagnostics are excluded from the total.'),'muted small'));
+    }
+
     if(a.quality_ppm!==null)detail.append(line(t('Qualität (Score, keine Wahrscheinlichkeit)','Quality (score, not a probability)'),new Intl.NumberFormat(locale,{maximumFractionDigits:2}).format(a.quality_ppm/10000)+' / 100'));
     if(a.reason==='clock_unverified')detail.append(node('p',t('Die Zeitprüfung schützt die Messungen. Prüfe die Zeitsynchronisation des Hosts; diese Meldung allein beweist keine falsche Uhrzeit.','Clock continuity protects readings. Check host time synchronization; this message alone does not prove that the clock is wrong.'),'muted small'));
     return detail;

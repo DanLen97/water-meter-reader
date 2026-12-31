@@ -215,8 +215,12 @@ class Store:
                 from .learning_store import migrate_learning_display
                 migrate_learning_display(db)
                 version = 14
-                db.execute("PRAGMA user_version = 14")
-            elif version != 14:
+            if version == 14:
+                from .reading_store import migrate_attempt_stage_timings
+                migrate_attempt_stage_timings(db)
+                version = 15
+                db.execute("PRAGMA user_version = 15")
+            elif version != 15:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):
