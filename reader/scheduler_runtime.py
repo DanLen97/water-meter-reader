@@ -25,7 +25,7 @@ from .consensus import Attempt, Decision, Frame, Policy, Provisional, Reason, Re
 from .dial_calibration import recognize_calibrated_dials
 from .digit_calibration import recognize_calibrated_digits
 from .images import ImageError, VerifiedJpeg, verify_jpeg
-from .reading_store import AttemptFence, DiagnosticPair, OpticalDiagnosticHint, ReadingConflict, ReadingStore
+from .reading_store import AttemptFence, DiagnosticPair, OpticalDiagnosticHint, ReadingConflict, ReadingStore, MAX_ATTEMPT_DURATION_MS
 from .roller import EngineUnavailable, RollerPolicy
 from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, GuardedLease, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
 from .vision import align_observation
@@ -637,8 +637,13 @@ class AcquisitionRuntime:
         # A backwards wall clock cannot be stored as a new verified timestamp.
         prior=prepared.fence.snapshot
         if completed.utc_ms<max(prior.confirmed.observed_at_ms,prior.watermark.observed_at_ms):return False
+        # Both endpoints are from the scheduler's monotonic clock, never
+        # derived from UTC samples or an estimate based on frame count.
+        elapsed_ms=(outcome.finished_at-outcome.context.started_at)*1000
+        duration_ms=round(elapsed_ms) if math.isfinite(elapsed_ms) and 0<=elapsed_ms<=MAX_ATTEMPT_DURATION_MS else None
         async with self.image_slots if diagnostic is not None and self.image_slots is not None else nullcontext():
             return await _blocking(self.readings.record,prepared.fence,decision,completed_at_ms=completed.utc_ms,
+                                   duration_ms=duration_ms,
                                    failed_reason=failed,lease_check=effective_lease,diagnostic=diagnostic,
                                    **({"provenance":provenance} if provenance is not None else {}),
                                    **({"accepted_digests":accepted_digests} if accepted_digests else {}))

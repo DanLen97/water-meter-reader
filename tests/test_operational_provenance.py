@@ -88,12 +88,12 @@ class OperationalStoreTests(unittest.TestCase):
         return tuple(images)
 
     def commit(self,fence,decision,done,*,provenance=IDENTITY,readings=None,lease=lambda:True,
-               images=None,accepted_digests=None):
+               images=None,accepted_digests=None,**metadata):
         images=images or self.burst(fence)
         if accepted_digests is None:
             accepted_digests=tuple(i.digest for i in images) if provenance is not None and decision.status==Status.ACCEPTED else ()
         return (readings or self.readings).record(fence,decision,completed_at_ms=done,lease_check=lease,
-                 provenance=provenance,diagnostic=DiagnosticPair(images[-1],JPEG),accepted_digests=accepted_digests)
+                 provenance=provenance,diagnostic=DiagnosticPair(images[-1],JPEG),accepted_digests=accepted_digests,**metadata)
 
     def accepted(self,**kwargs):
         fence,decision,done=self.decision(**kwargs);self.assertEqual(decision.status,Status.ACCEPTED,decision)
@@ -107,6 +107,55 @@ class OperationalStoreTests(unittest.TestCase):
         return self.store.patch_configuration(METER,cfg["revision"],"operation",{"operation":{**fields,"ha_included":True},"confirm_baseline":False})
 
     def enable_global(self):self.settings.patch(self.settings.public()["revision"],{"url":"mqtt://192.168.10.2","enabled":True})
+
+    def test_complete_native_burst_model_score_is_minimum_across_frames_only(self):
+        fence,decision,done=self.decision()
+        self.assertEqual(decision.status,Status.ACCEPTED)
+        candidate=replace(decision.candidates[-1],minimum_raw_score_ppm=942_123)
+        decision=replace(decision,candidates=(*decision.candidates[:-1],candidate))
+        self.assertTrue(self.commit(fence,decision,done,duration_ms=3150))
+        event=self.readings.last_accepted(METER)
+        self.assertEqual(event.provenance,IDENTITY.serialized)
+        path="/api/v1/meters/"+METER
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            reading=client.get(path+"/reading").json()
+            history=client.get(path+"/history").json()
+        attempt=reading["latest_attempt"]
+        self.assertEqual(attempt["duration_ms"],3150)
+        self.assertEqual(attempt["model_score_ppm"],942_123)
+        self.assertIsNone(attempt["quality_ppm"])
+        self.assertEqual(reading["latest_diagnostic"],attempt)
+        self.assertEqual(history["attempts"][0],attempt)
+        self.assertNotIn("model_score_ppm",reading["last_accepted"])
+        # A rejected incomplete/clock-gated attempt may have elapsed time
+        # but cannot masquerade as an accepted model score.
+        fence,rejected,done=self.decision(verified=False)
+        self.assertTrue(self.commit(fence,rejected,done,duration_ms=2700))
+        latest=self.readings.overview(METER)["latest_attempt"]
+        self.assertEqual(latest["duration_ms"],2700)
+        self.assertIsNone(latest["model_score_ppm"])
+        self.assertEqual(self.readings.last_accepted(METER),event)
+
+    def test_v7_upgrade_never_backfills_model_score_or_duration(self):
+        fence,decision,done=self.decision()
+        self.assertTrue(self.commit(fence,decision,done,duration_ms=3150))
+        event=self.readings.last_accepted(METER);old=self.readings.overview(METER)
+        self.assertEqual(old["latest_attempt"]["model_score_ppm"],990_000)
+        self.assertEqual(old["latest_attempt"]["duration_ms"],3150)
+        with self.store.connect() as db:
+            db.execute("ALTER TABLE reading_attempts DROP COLUMN duration_ms")
+            db.execute("ALTER TABLE reading_attempts DROP COLUMN model_score_ppm")
+            db.execute("PRAGMA user_version=7")
+        self.store.initialize()
+        upgraded=self.readings.overview(METER)
+        self.assertEqual(upgraded["last_accepted"],old["last_accepted"])
+        self.assertEqual(upgraded["latest_attempt"],{**old["latest_attempt"],"duration_ms":None,"model_score_ppm":None})
+        self.assertEqual(upgraded["latest_diagnostic"],upgraded["latest_attempt"])
+        self.assertEqual(self.readings.last_accepted(METER),event)
+        self.assertEqual(self.readings.history(METER),[event])
+        with self.store.connect() as db:
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],8)
+            self.assertEqual(tuple(db.execute("SELECT duration_ms,model_score_ppm FROM reading_attempts").fetchone()),(None,None))
 
     def test_exact_registry_and_confirmed_physical_scope(self):
         self.assertEqual(approved_operational_identity(V2_OPERATIONAL_SPEC),IDENTITY)
@@ -132,7 +181,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],7)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],8)
             self.assertEqual(tuple(db.execute("SELECT provenance,accepted_digests FROM last_accepted").fetchone()),(None,None))
 
     def test_provenance_required_raw_gates_static_burst_and_accepted_pair(self):
@@ -169,6 +218,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(decision.status,Status.ACCEPTED)
         self.assertTrue(self.commit(fence,decision,done))
         self.assertEqual(self.readings.last_accepted(METER).provenance,IDENTITY.serialized)
+        self.assertEqual(self.readings.attempts(METER)[0].model_score_ppm,990_000)
 
     def test_clock_or_missing_evidence_cannot_create_provenance(self):
         for kwargs in ({"verified":False},{"miss":True}):

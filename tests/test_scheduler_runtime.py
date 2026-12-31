@@ -72,6 +72,27 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.readings.history(METER)),1)
         await runtime.scheduler.close()
 
+    async def test_persisted_elapsed_attempt_uses_scheduler_monotonic_and_not_utc(self):
+        self.enable();runtime=self.runtime();original=runtime.capture_adapter
+        async def slower(source):
+            self.clock.advance(.25)
+            return await original(source)
+        runtime.capture_adapter=slower
+        await self.once(runtime)
+        attempt=self.readings.attempts(METER)[0]
+        self.assertEqual(attempt.status,"accepted")
+        self.assertEqual(attempt.duration_ms,2790)  # .25 * 3 captures + 1.02 * 2 spacing
+        self.assertIsNone(attempt.model_score_ppm) # generic test policy, no V2 raw score
+        self.clock.advance(300);self.clock.utc0+=60_000
+        self.fail=True
+        await self.once(runtime)
+        failed=self.readings.attempts(METER)[0]
+        self.assertEqual(failed.status,"failed")
+        self.assertEqual(failed.duration_ms,250)
+        self.assertIsNone(failed.model_score_ppm)
+        self.assertEqual(self.readings.history_snapshot(METER)["attempts"][0]["duration_ms"],250)
+        await runtime.scheduler.close()
+
     async def test_early_timer_wake_does_not_shorten_physical_burst_spacing(self):
         self.enable();runtime=self.runtime();original=self.clock.sleep
         calls=[]
