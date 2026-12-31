@@ -1,4 +1,5 @@
 import {V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY} from "./recognition-diagnostic.mjs";
+import {readingChart} from "./reading-chart.mjs";
 // Read-only presentation: never promote candidate values or manual baselines to accepted history.
 const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const exactM3=value=>{
@@ -111,6 +112,8 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   let pending=false,timer=null,manualPending=false,manualButton=null,lastSnapshot=null,historyFilter='all';
   let disposed=false,lastSuccessMs=null,refreshFailed=false,lastHistory=null,historyList=null,historySelect=null,viewController=null;
   const historyRows=new Map(),historyGroups=new Map(),digitEvidenceClosers=new WeakMap();
+  const chart=history?readingChart({meterId,language,request,isCurrent:current}):null;
+  if(chart)panel.insertBefore(chart.element,content);
   // Only a live scheduled state can accept an ordinary request-now. A
   // legacy backend that does not advertise scheduling may fall back to the
   // selected meter configuration, but malformed/unavailable status cannot.
@@ -457,10 +460,13 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   async function load(){
     if(!current()||pending||manualPending)return;
     clearTimeout(timer);timer=null;
+    // The History graph has its own read-only request and failure state.
+    // It never delays or changes the main history/reading refresh result.
+    chart?.refresh();
     try{await fetchView();}catch{/* stale status already displayed; retry on timer */}
     finally{scheduleRefresh();}
   }
-  panel.disposeRefresh=()=>{disposed=true;clearTimeout(timer);timer=null;viewController?.abort();for(const entry of historyRows.values())digitEvidenceClosers.get(entry.row)?.();};
+  panel.disposeRefresh=()=>{disposed=true;clearTimeout(timer);timer=null;viewController?.abort();chart?.dispose();for(const entry of historyRows.values())digitEvidenceClosers.get(entry.row)?.();};
   if(registerRefresh)registerRefresh(load);
   queueMicrotask(()=>{if(current()&&!document.hidden)load();else{reportRefresh();scheduleRefresh();}});return panel;
 

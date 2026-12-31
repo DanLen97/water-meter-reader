@@ -31,7 +31,7 @@ async function withHeader({ingress=false,width=1200,locale='en-US',clock=false,l
     if(route===`/api/v1/meters/${id}/reading`&&config){const schedule=live?{state:live,next_attempt_at_ms:live==='scheduled'?1798636900000:null,next_attempt_in_ms:live==='scheduled'?90000:null}:undefined;return reply(200,{meter_id:id,last_accepted:null,latest_attempt:null,manual_baseline_m3:null,manual_baseline_confirmed:false,manual_event_id:null,resume_required:false,...(schedule?{schedule}:{})});}
     if(route==='/api/v1/sources')return reply(200,{sources:[]});
     const asset=route==='/'?'index.html':route.slice(1);
-    if(['index.html','app.js','styles.css','calibration-geometry.mjs','reading-history.mjs','recognition-diagnostic.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
+    if(['index.html','app.js','styles.css','calibration-geometry.mjs','reading-history.mjs','reading-chart.mjs','recognition-diagnostic.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
     return reply(404,{error:'not found'});
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));

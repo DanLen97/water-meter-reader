@@ -15,7 +15,7 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
   const base='/api/v1/meters/'+meter+'/attempts/'+observation+'/digit-evidence';
   const requests=[],external=[];let newest=false;
   const files={};
-  for(const name of ['reading-history.mjs','recognition-diagnostic.mjs','calibration-geometry.mjs','attempt-evidence.mjs','styles.css'])files['/'+name]=await fs.readFile(path.join(__dirname,'../../web',name));
+  for(const name of ['reading-history.mjs','reading-chart.mjs','recognition-diagnostic.mjs','calibration-geometry.mjs','attempt-evidence.mjs','styles.css'])files['/'+name]=await fs.readFile(path.join(__dirname,'../../web',name));
   const event=contextual?{...accepted,operational_policy_id:contextPolicy,context_assisted:true}:accepted;
   const historyAttempt=contextual?{...attempt,status:'accepted',reason:'coherent_complete_burst',context_assisted:true,context_raw_score_ppm:731058,model_score_ppm:null}:acceptedReading?{...attempt,status:'accepted',reason:'coherent_complete_burst'}:{...attempt,reason:mode==='incomplete'?'unresolved_region':attempt.reason};
   const server=http.createServer((req,res)=>{
@@ -24,6 +24,7 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
     const local=url.pathname.slice(prefix.length);
     if(files[local]){res.writeHead(200,{'Content-Type':local.endsWith('.css')?'text/css':'text/javascript'});return res.end(files[local]);}
     if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="./styles.css"><button id="refresh-history">Refresh fixture history</button><main></main><script type="module">import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:${historyView},resourceUrl,registerRefresh:load=>document.querySelector('#refresh-history').onclick=load,request:async(p,method='GET')=>{const r=await fetch(resourceUrl(p),{method});if(!r.ok)throw Error('fixture');return r.json()}}));</script>`);}
+    if(local.endsWith('/reading-series')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,points:[]}));}
     if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:acceptedReading||contextual?[event]:[],attempts:newest?[{...legacy,observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',completed_at_ms:1798636900000},historyAttempt,legacy]:[historyAttempt,legacy]}));}
     if(local.endsWith('/reading')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,last_accepted:event,latest_attempt:latestFailed?legacy:historyAttempt,manual_baseline_m3:'0',manual_baseline_confirmed:true,manual_event_id:1,resume_required:false}));}
     if(local===base&&req.method==='GET'){
