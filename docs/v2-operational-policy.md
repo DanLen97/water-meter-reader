@@ -214,3 +214,37 @@ Synthetic tests prove the chosen narrow conditions and adversarial abstention,
 not real-world meter accuracy. A wrong independent anchor, correlated model
 errors, unmodeled meter transition or violated monotonic/flow assumptions
 remain limitations.
+
+## Manual first-reading bootstrap (#71)
+
+Separate local-only policy own-window-rollover-v2-static-burst-manual-bootstrap-v1.
+A confirmed manual baseline is not optical evidence or a published reading.
+The writer requires absolutely no retained accepted history or last event, a
+current confirmed manual baseline and exactly matching meter/geometry/source/
+configuration/manual-event identity under the same reservation and lease.
+The first actual optical burst still requires two fresh independent registered
+captures of the pinned eight-roller model, all eight valid distinct matched
+centers at >=75%, seven leading visible raw classes >=90% in both frames,
+and identical actual classes. Only the last wheel may have one raw score
+85% to below 90%, with the other >=95%. Any missing/unknown/tied/invalid or
+conflicting evidence is rejected. Ordinary fully qualified V1 takes priority.
+
+The manually recorded UTC timestamp must predate both captures and lie within
+the existing acceptable elapsed window. No historical monotonic-clock
+continuity is asserted: increases are restricted further by the elapsed time
+actually witnessed from the ready-clock reservation to the first capture.
+A larger increase cannot borrow unseen elapsed time, so if the existing
+manual baseline differs materially, review and explicitly reconfirm a current
+manual baseline, or wait for an ordinary fully qualified burst. No rollover,
+reachable wrap, backward movement, or overflow. Both original digests and
+watermark are consumed; accepted timestamp is the actual strong-tail capture.
+No fictitious complete candidate or score is produced.
+
+A bounded one-per-meter canonical proof persists independently of optional
+diagnostics with actual observed classes, scores, geometry, clock and source
+binding. It is rederived under the writer reservation and CAS. This initial
+policy deliberately does NOT authorize MQTT publication, even with HA opted
+in. A new fully qualified ordinary V1 reading is required before publication
+or other context/partial corroboration. Optional diagnostics retain the actual
+weak frame as below ordinary threshold, and the history explicitly labels
+local-only optical bootstrap. No existing measurement is requalified.

@@ -22,7 +22,7 @@ from .calibration import confirmed_display_bounds_ml, format_m3, orientation_fra
 from .images import MAX_IMAGE_BYTES, verify_jpeg
 from .learning_store import (MAX_METER_COUNT, MAX_TOTAL_BYTES, MAX_GEOMETRY_BYTES,
                              MAX_REVISION, MAX_TIMESTAMP, LEARNING_REASONS, parse_geometry)
-from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY, V2_ROLLER_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY, V2_ROLLER_POLICY, V2_BOOTSTRAP_POLICY
 from .store import Store
 from .volume import MAX_VOLUME_ML, parse_m3
 
@@ -36,7 +36,7 @@ _CHUNK_BYTES = 64 * 1024
 _EXPORT_SLOT = threading.Lock()
 _UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\Z")
 _SHA = re.compile(r"[0-9a-f]{64}\Z")
-_POLICIES = frozenset(p.policy_id for p in (V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY, V2_ROLLER_POLICY))
+_POLICIES = frozenset(p.policy_id for p in (V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY, V2_ROLLER_POLICY, V2_BOOTSTRAP_POLICY))
 _ATTEMPT_STATUSES = frozenset(("accepted", "rejected", "provisional", "failed"))
 
 

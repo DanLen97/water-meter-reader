@@ -28,6 +28,7 @@ PUBLIC_BUILD_FILES = {
     "reader/physics_context.py",
     "reader/last_center.py",
     "reader/roller_corroboration.py",
+    "reader/manual_bootstrap.py",
     "reader/mqtt_output.py",
     "reader/mqtt_transport.py",
     "reader/mqtt_settings.py",

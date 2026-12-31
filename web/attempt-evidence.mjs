@@ -1,6 +1,6 @@
 /* Read-only retained V2 observations; never a model invocation or measurement. */
 import {jpegHeaderDimensions} from './calibration-geometry.mjs';
-import {V2_OPERATIONAL_POLICY as POLICY,V2_CONTEXT_POLICY as CONTEXT_POLICY,V2_PARTIAL_POLICY as PARTIAL_POLICY,V2_ROLLER_POLICY as ROLLER_POLICY} from './recognition-diagnostic.mjs';
+import {V2_OPERATIONAL_POLICY as POLICY,V2_CONTEXT_POLICY as CONTEXT_POLICY,V2_PARTIAL_POLICY as PARTIAL_POLICY,V2_ROLLER_POLICY as ROLLER_POLICY,V2_BOOTSTRAP_POLICY as BOOTSTRAP_POLICY} from './recognition-diagnostic.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HASH=/^[0-9a-f]{64}$/;
@@ -66,7 +66,7 @@ function invalid(){throw new Error('Invalid retained digit evidence');}
 export function parseAttemptEvidence(value,{meterId,observationId,calibrationRevision=null,acquisitionRevision=null,expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null}){
   if(!object(value)||!UUID.test(meterId??'')||!UUID.test(observationId??'')||
      value.meter_id!==meterId||value.observation_id!==observationId||
-     value.model_id!==MODEL||![POLICY,CONTEXT_POLICY,PARTIAL_POLICY,ROLLER_POLICY].includes(value.policy_id)||
+     value.model_id!==MODEL||![POLICY,CONTEXT_POLICY,PARTIAL_POLICY,ROLLER_POLICY,BOOTSTRAP_POLICY].includes(value.policy_id)||
      (expectedPolicy!==null&&value.policy_id!==expectedPolicy)||(value.policy_id!==POLICY&&expectedPolicy!==value.policy_id)||value.model_sha256!==MODEL_SHA||value.manifest_sha256!==MANIFEST_SHA||
      !hash(value.calibration_revision)||!hash(value.acquisition_revision)||
      (calibrationRevision!==null&&value.calibration_revision!==calibrationRevision)||
@@ -146,6 +146,15 @@ export function parseAttemptEvidence(value,{meterId,observationId,calibrationRev
        rollerProof.roller_last_score_ppm!==frames[index].digits[7].raw_score_ppm||rollerProof.roller_observation_index!==index||
        JSON.stringify(rollerProof.roller_sources)!==JSON.stringify(sources)))invalid();
   }
+  if(value.policy_id===BOOTSTRAP_POLICY){
+    if(frames.length!==2||frames[0].capture_digest===frames[1].capture_digest||frames.some(f=>!f.aligned||f.center_count!==8||new Set(f.digits.map(d=>d.center_index)).size!==8||!f.digits.slice(0,7).every(rawPass)))invalid();
+    const [a,b]=frames;
+    if(a.digits.some((d,i)=>d.candidate!==b.digits[i].candidate))invalid();
+    const tails=frames.map(f=>f.digits[7]);
+    if(tails.some(d=>d.candidate===null||d.center_presence_ppm<PRESENCE_GATE||d.center_index===null)||
+       tails.filter(d=>d.reason==='low_raw_score'&&integer(d.raw_score_ppm,850000,899999)).length!==1||
+       tails.filter(d=>rawPass(d)&&d.raw_score_ppm>=950000).length!==1)invalid();
+  }
   return {meter_id:meterId,observation_id:observationId,model_id:MODEL,policy_id:value.policy_id,model_sha256:MODEL_SHA,manifest_sha256:MANIFEST_SHA,
           calibration_revision:value.calibration_revision,acquisition_revision:value.acquisition_revision,frames};
 }
@@ -198,7 +207,7 @@ export function validatedSheet(bytes){
 export async function showAttemptEvidence({target,meterId,observationId,calibrationRevision=null,acquisitionRevision=null,
   resourceUrl,language='en',expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null,attemptReason='',attemptReasonLabel='',isCurrent=()=>true,signal}){
   const de=language==='de',t=(a,b)=>de?a:b,translated=(map,key)=>Object.hasOwn(map,key)?map[key][de?0:1]:key;
-  const num=new Intl.NumberFormat(de?'de-AT':'en-GB',{maximumFractionDigits:[CONTEXT_POLICY,PARTIAL_POLICY,ROLLER_POLICY].includes(expectedPolicy)?4:2});
+  const num=new Intl.NumberFormat(de?'de-AT':'en-GB',{maximumFractionDigits:[CONTEXT_POLICY,PARTIAL_POLICY,ROLLER_POLICY,BOOTSTRAP_POLICY].includes(expectedPolicy)?4:2});
   const score=value=>value===null?'—':num.format(value/10000)+' / 100';
   const unavailable=t('Keine gespeicherten Zifferndetails verfügbar.','No retained digit evidence available.');
   const cropUnavailable=t('Ausschnitt nicht verfügbar.','Crop unavailable.');
@@ -228,8 +237,8 @@ export async function showAttemptEvidence({target,meterId,observationId,calibrat
     for(const frame of value.frames){
       const section=node('section',undefined,'digit-evidence-frame');
       section.append(node('h3',t('Aufnahme ','Capture ')+(frame.frame_index+1)+' · '+t('Sequenz ','Sequence ')+frame.capture_sequence));
-      const complete=frame.frame_reason==='complete',assisted=frame.digits.some(contextPass),partialPolicy=value.policy_id===PARTIAL_POLICY,rollerPolicy=value.policy_id===ROLLER_POLICY;
-      section.append(rollerPolicy&&!complete?node('p',t('Teilaufnahme · einzelne Walzen bestätigt','Partial capture · individual rollers corroborated'),'partial-corroboration-marker'):partialPolicy?node('p',complete?t('Vollständige Aufnahme · alle acht Walzen erkannt','Complete capture · all eight rollers observed'):t('Teilaufnahme zur Bestätigung · letzte Walzenmitte fehlt','Partial corroborating capture · last wheel center absent'),complete?'digit-evidence-complete':'partial-corroboration-marker'):assisted?node('p',t('Aufnahme mit Kontextunterstützung vollständig','Frame completed with contextual support'),'context-assisted-marker'):node('p',(complete?'✓ ':'! ')+translated(framesReasons,frame.frame_reason),complete?'digit-evidence-complete':'digit-evidence-failed'));
+      const complete=frame.frame_reason==='complete',assisted=frame.digits.some(contextPass),partialPolicy=value.policy_id===PARTIAL_POLICY,rollerPolicy=value.policy_id===ROLLER_POLICY,bootstrapPolicy=value.policy_id===BOOTSTRAP_POLICY;
+      section.append(bootstrapPolicy&&!complete?node('p',t('Erstmessung: letzte Walze unter Normalschwelle','Initial bootstrap: last wheel below ordinary gate'),'partial-corroboration-marker'):rollerPolicy&&!complete?node('p',t('Teilaufnahme · einzelne Walzen bestätigt','Partial capture · individual rollers corroborated'),'partial-corroboration-marker'):partialPolicy?node('p',complete?t('Vollständige Aufnahme · alle acht Walzen erkannt','Complete capture · all eight rollers observed'):t('Teilaufnahme zur Bestätigung · letzte Walzenmitte fehlt','Partial corroborating capture · last wheel center absent'),complete?'digit-evidence-complete':'partial-corroboration-marker'):assisted?node('p',t('Aufnahme mit Kontextunterstützung vollständig','Frame completed with contextual support'),'context-assisted-marker'):node('p',(complete?'✓ ':'! ')+translated(framesReasons,frame.frame_reason),complete?'digit-evidence-complete':'digit-evidence-failed'));
       section.append(node('p',t('Ausrichtung: ','Registration: ')+translated(alignmentReasons,frame.alignment_reason),'small'));
       if(frame.digits.some(d=>d.reason==='center_offset_invalid')){
         const matched=new Set(frame.digits.filter(d=>d.center_index!==null&&d.center_presence_ppm>=PRESENCE_GATE).map(d=>d.center_index)).size;

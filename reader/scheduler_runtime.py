@@ -37,8 +37,9 @@ from .digit_evidence import (CapturedDigitEvidence, PendingDigitEvidence,
 from .window_operational import operational_model_supported, operational_regions,observed_digits,last_center_observations,LastCenterObservation,roller_observations,RollerObservation,roller_bounds
 from .physics_context import Context as PhysicsContext,Capture as ContextCapture,Digit as ContextDigit,operational_limits,native_attempt,context_proof
 from .last_center import LastCenterContext,Capture as LastCenterCapture,last_center_proof,native_attempt as last_center_attempt
+from .manual_bootstrap import BootstrapContext,bootstrap_proof
 from .roller_corroboration import RollerContext,Capture as RollerCapture,roller_proof,native_attempt as roller_attempt
-from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY, operational_layout_supported
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY, operational_layout_supported
 from .host_clock import HostClockSampler, HOST_CLOCK_POLICY_ID
 from .wheel_phase import WheelPhaseEvidence
 from .store import MAX_ENABLED_METERS
@@ -145,6 +146,7 @@ class _Evaluated:
     clock_monotonic_ms: int | None = None
     last_center_context: LastCenterContext | None = None
     roller_context: RollerContext | None = None
+    bootstrap_context: BootstrapContext | None = None
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -499,7 +501,7 @@ class AcquisitionRuntime:
             try:
                 fence=self.readings.prepare(context.plan.meter_id,context.plan.generation,context.plan.frames_per_attempt,
                                             capacity_ml=None if capacity is None else parse_m3(capacity),
-                                            **({"clock_session":clock_session} if clock_session is not None else {}))
+                                            **({"clock_session":clock_session,"bootstrap_start":(started.utc_ms,math.floor(started.monotonic*1000))} if clock_session is not None else {}))
             except ReadingConflict:
                 raise AttemptFailure("configuration_review_required",retryable=False) from None
             if (fence.reference_digest!=config["reference"]["digest"] or fence.geometry_revision!=config["geometry_revision"]
@@ -617,7 +619,7 @@ class AcquisitionRuntime:
             async with self.image_slots if self.image_slots is not None else nullcontext():
                 converted,diagnostic,digit_pending,context_digits,last_center_evidence,roller_evidence=await _blocking(profiled_process)
         completed=self.sample()
-        commit_lease=None;provenance=None;physics_context=None;last_center_context=None;roller_context=None
+        commit_lease=None;provenance=None;physics_context=None;last_center_context=None;roller_context=None;bootstrap_context=None
         digests=tuple(o.image.digest for o in observations)
         previous=provisional if isinstance(provisional,_BoundProvisional) else None
         prior=previous.evidence if previous is not None and previous.lease() else None
@@ -717,11 +719,29 @@ class AcquisitionRuntime:
                                 replace(policy,adapter_policy_id=V2_ROLLER_POLICY.policy_id),roller_context=candidate)
                             if proposed.status==Status.ACCEPTED:
                                 decision=proposed;roller_context=candidate
-                    if decision.candidates or roller_context is not None:
+                    if (decision.status==Status.REJECTED and decision.reason==Reason.REGION_UNRESOLVED
+                            and previous is None and window_identity_valid and clock_ok and fence.bootstrap_identity is not None
+                            and prepared.policy.frame_count==2 and len(roller_evidence)==2 and all(d is not None for d in roller_evidence)):
+                        identity=fence.bootstrap_identity
+                        baseline=fence.snapshot.confirmed
+                        candidate=BootstrapContext(identity,baseline.raw_ml,baseline.observed_at_ms,
+                            fence.snapshot.watermark.sequence,fence.snapshot.watermark.observed_at_ms,
+                            operational_limits(fence.layout,prepared.policy.frame_count,prepared.policy.max_ml_per_hour),
+                            clock_ok,prepared.started.utc_ms,math.floor(prepared.started.monotonic*1000),completed.utc_ms,
+                            tuple(RollerCapture(identity,fence.capture_id(o.sequence),o.sequence,o.sample.utc_ms,o.image.digest,
+                                actual.registration_gate,d.wheels,math.floor(o.sample.monotonic*1000),d.center_count)
+                                for o,actual,d in zip(observations,converted,roller_evidence)),fence.clock_session,roller_bounds(prepared.config))
+                        if bootstrap_proof(candidate) is not None:
+                            proposed=evaluate_burst(fence.snapshot,fence.layout,roller_attempt(candidate,fence.layout),
+                                replace(policy,adapter_policy_id=V2_BOOTSTRAP_POLICY.policy_id),bootstrap_context=candidate)
+                            if proposed.status==Status.ACCEPTED:
+                                decision=proposed;bootstrap_context=candidate
+                    if decision.candidates or roller_context is not None or bootstrap_context is not None:
                         # Complete raw candidates are understood only under
                         # this provenance, including rejected/provisional
                         # prefixes; durable accepted provenance is store-owned.
-                        provenance=(V2_ROLLER_POLICY if roller_context is not None else
+                        provenance=(V2_BOOTSTRAP_POLICY if bootstrap_context is not None else
+                                    V2_ROLLER_POLICY if roller_context is not None else
                                     V2_LAST_CENTER_POLICY if last_center_context is not None else
                                     V2_CONTEXT_POLICY if physics_context is not None else V2_OPERATIONAL_POLICY)
                         commit_lease=_CompositeLease(runtime_lease,operational_lease,prepared.clock_lease,
@@ -750,7 +770,7 @@ class AcquisitionRuntime:
         accepted_digests=digests if decision.status==Status.ACCEPTED and provenance is not None else ()
         result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests,digit_pending,
                           physics_context,math.floor(observations[decision.accepted.capture_sequence-fence.first_sequence].sample.monotonic*1000)
-                          if observations and accepted_digests else None,last_center_context,roller_context)
+                          if observations and accepted_digests else None,last_center_context,roller_context,bootstrap_context)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
@@ -835,13 +855,14 @@ class AcquisitionRuntime:
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
         evaluation=outcome.evaluation.decision if outcome.evaluation is not None else None
-        effective_lease=lease_check;provenance=None;accepted_digests=();digit_pending=();physics_context=None;clock_monotonic_ms=None;last_center_context=None;roller_context=None
+        effective_lease=lease_check;provenance=None;accepted_digests=();digit_pending=();physics_context=None;clock_monotonic_ms=None;last_center_context=None;roller_context=None;bootstrap_context=None
         if isinstance(evaluation,_Evaluated):
             completed=evaluation.completed;decision=evaluation.decision;diagnostic=evaluation.diagnostic;failed=None;provenance=evaluation.provenance
             accepted_digests=evaluation.accepted_digests;digit_pending=evaluation.digit_pending
             physics_context=evaluation.physics_context;clock_monotonic_ms=evaluation.clock_monotonic_ms
             last_center_context=evaluation.last_center_context
             roller_context=evaluation.roller_context
+            bootstrap_context=evaluation.bootstrap_context
             if evaluation.adapter_lease is not None:
                 # Lock order is scheduler lifetime -> runtime adapter -> phase
                 # qualification. ReadingStore holds these only for final SQLite
@@ -874,6 +895,7 @@ class AcquisitionRuntime:
                                    **({"physics_context":physics_context} if physics_context is not None else {}),
                                    **({"last_center_context":last_center_context} if last_center_context is not None else {}),
                                    **({"roller_context":roller_context} if roller_context is not None else {}),
+                                   **({"bootstrap_context":bootstrap_context} if bootstrap_context is not None else {}),
                                    **({"clock_session":prepared.fence.clock_session,"clock_monotonic_ms":clock_monotonic_ms} if prepared.fence.clock_session is not None
                                       and provenance is not None and decision.status==Status.ACCEPTED else {}))
         # The mandatory attempt/reading/proof has already committed. No
