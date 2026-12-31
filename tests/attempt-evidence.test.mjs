@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {parseAttemptEvidence,validatedSheet} from '../web/attempt-evidence.mjs';
 import fixture from './attempt-evidence-fixture.cjs';
-const {meter,observation,other,calibration,acquisition,evidence,sheet}=fixture;
+const {meter,observation,other,calibration,acquisition,evidence,sheet,contextPolicy}=fixture;
 const context={meterId:meter,observationId:observation,calibrationRevision:calibration,acquisitionRevision:acquisition};
 
 test('exact retained V2 identity, ordered frames and eight distinct regions',()=>{
@@ -47,4 +47,22 @@ test('only bounded actual 640x96 JPEG contact sheets become visual data URLs',()
   const wrong=new Uint8Array(sheet);let offset=2;
   while(offset<wrong.length){const marker=wrong[offset+1];if(marker===0xc0){wrong[offset+6]=1;wrong[offset+7]=0;break;}offset+=2+wrong[offset+2]*256+wrong[offset+3];}
   assert.throws(()=>validatedSheet(wrong));
+});
+
+test('contextual retained evidence must match the accepted policy and actual raw score',()=>{
+  const ctx={...context,expectedPolicy:contextPolicy,contextRawScore:731058};
+  const data=evidence('context');
+  assert.equal(parseAttemptEvidence(data,ctx).frames[1].digits[2].reason,'context_supported');
+  assert.throws(()=>parseAttemptEvidence(data,context));
+  assert.throws(()=>parseAttemptEvidence(data,{...ctx,contextRawScore:731059}));
+  assert.throws(()=>parseAttemptEvidence({...data,policy_id:fixture.policy},ctx));
+  for(const mutation of [
+    d=>d.frames[1].digits[2].raw_score_ppm=500000,
+    d=>d.frames[1].digits[2].raw_score_ppm=900000,
+    d=>d.frames[1].digits[2].center_presence_ppm=749999,
+    d=>d.frames[1].digits[2].candidate=null,
+    d=>d.frames[1].digits[2].center_index=null,
+    d=>d.frames[1].digits[2].reason='low_raw_score',
+    d=>d.frames[1].frame_reason='incomplete'
+  ]){const copy=evidence('context');mutation(copy);assert.throws(()=>parseAttemptEvidence(copy,{...ctx,contextRawScore:null}));}
 });
