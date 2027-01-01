@@ -183,6 +183,29 @@ class CorroboratedIdentityTests(unittest.TestCase):
         self.assertFalse(_corroborated_identity(prepared,pixels,(0,0,0),.9998,.951))
 
 
+class NativeIdentityPatchTests(unittest.TestCase):
+    def test_reflection_still_needs_geometry_and_cannot_hide_motion(self):
+        from reader.alignment import _prepare_alignment_reference,_patch_corrob_identity
+        ref=frame(7141)
+        reflected=ref.copy()
+        ImageDraw.Draw(reflected).ellipse((475,356,499,380),fill=(191,191,191))
+        prepared=_prepare_alignment_reference(ref,(VARIABLE,))
+        def corroborates(im):
+            reduced=np.asarray(im.resize((prepared.w,prepared.h),Image.Resampling.BILINEAR)
+                .convert("L").filter(ImageFilter.GaussianBlur(.35))).reshape(-1)
+            return _patch_corrob_identity(prepared,im,reduced,(0,0,0),.999,.951)
+        self.assertTrue(corroborates(ref))
+        self.assertTrue(corroborates(reflected))
+        for dx,dy in ((3,0),(0,-3)):
+            shifted=moved(reflected,dx=dx,dy=dy)
+            self.assertFalse(corroborates(shifted))
+            result=align_reference(ref,shifted,variable_rects=(VARIABLE,))
+            self.assertTrue(result.accepted,result)
+            self.assertEqual((result.dx,result.dy),(dx,dy))
+        too_bright=Image.fromarray(np.clip(np.asarray(ref,dtype=np.int16)+22,0,255).astype(np.uint8))
+        self.assertFalse(corroborates(too_bright))
+
+
 class AlignmentTests(unittest.TestCase):
     def test_small_translation_recovers_reference_transform(self):
         ref=frame()
