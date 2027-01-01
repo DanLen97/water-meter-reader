@@ -50,20 +50,23 @@ def _bilinear_samples(b: np.ndarray, w: int, h: int, coordinates: np.ndarray,
     return ((1-fy)*((1-fx)*b[j]+fx*b[j+1])+fy*((1-fx)*b[j+w]+fx*b[j+w+1])).tolist()
 
 
-def align_reference(reference: Image.Image, observation: Image.Image, *,
-                    variable_rects: tuple[tuple[int,int,int,int],...],
-                    source_contains=None) -> AlignmentResult:
-    """Bounded Euclidean matching against known static areas.
+@dataclass(frozen=True)
+class _PreparedAlignmentReference:
+    """Immutable bounded static samples, never the source JPEG or upright pixels."""
+    size: tuple[int,int]
+    variable_rects: tuple[tuple[int,int,int,int],...]
+    w: int
+    h: int
+    sx: float
+    sy: float
+    span: int
+    max_rot: int
+    samples: tuple
+    values: tuple[float,...]
+    energy: float
 
-    Reference/observation have same upright canvas. Variable rects are exact
-    normalized millionths in reference frame, including every roller/dial and
-    other known changing areas. No affine/scale correction. Rejects no-mask
-    input; caller must use confirmed geometry, not proposed geometry.
-    """
-    if any(not isinstance(im,Image.Image) or im.mode!="RGB" for im in (reference,observation)):
-        return _reject("unsupported_image")
-    if reference.size!=observation.size or min(reference.size)<100 or max(reference.size)>5800 or reference.width*reference.height>8_000_000:
-        return _reject("unsupported_canvas")
+
+def _validate_mask(variable_rects):
     if not variable_rects or len(variable_rects)>32:
         return _reject("static_mask_required")
     for box in variable_rects:
@@ -72,6 +75,22 @@ def align_reference(reference: Image.Image, observation: Image.Image, *,
         x,y,w,h=box
         if not (0<=x<x+w<=_NORMAL and 0<=y<y+h<=_NORMAL):
             return _reject("invalid_mask")
+    return None
+
+
+def _valid_size(size):
+    return min(size)>=100 and max(size)<=5800 and size[0]*size[1]<=8_000_000
+
+
+def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_contains=None):
+    """Prepare static evidence only, after validating reference and mask."""
+    if not isinstance(reference,Image.Image) or reference.mode!="RGB":
+        return _reject("unsupported_image")
+    if not _valid_size(reference.size):
+        return _reject("unsupported_canvas")
+    rejected=_validate_mask(variable_rects)
+    if rejected is not None:
+        return rejected
     w0,h0=reference.size
     ratio=min(1.,320/max(w0,h0))
     w,h=round(w0*ratio),round(h0*ratio)
@@ -79,8 +98,7 @@ def align_reference(reference: Image.Image, observation: Image.Image, *,
         return _reject("unsupported_canvas")
     sx,sy=w0/w,h0/h
     ref=reference.resize((w,h),Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.GaussianBlur(.35))
-    obs=observation.resize((w,h),Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.GaussianBlur(.35))
-    a=ref.tobytes();b=np.frombuffer(obs.tobytes(),dtype=np.uint8)
+    a=ref.tobytes()
     # Broad sentinel search has greater bounds than the actual accepted motion.
     # Margin excludes variable patches even for every search candidate.
     span=max(4,math.ceil(min(w,h)*.04/2)*2)
@@ -121,6 +139,49 @@ def align_reference(reference: Image.Image, observation: Image.Image, *,
     energy=sum(v*v for v in values)
     if energy/n<64:
         return _reject("insufficient_static_texture",n)
+    return _PreparedAlignmentReference(reference.size,tuple(tuple(box) for box in variable_rects),
+                                       w,h,sx,sy,span,max_rot,tuple(samples),tuple(values),energy)
+
+
+def align_reference(reference: Image.Image | _PreparedAlignmentReference, observation: Image.Image, *,
+                    variable_rects: tuple[tuple[int,int,int,int],...],
+                    source_contains=None) -> AlignmentResult:
+    """Bounded Euclidean matching against known static areas.
+
+    Reference/observation have same upright canvas. Variable rects are exact
+    normalized millionths in reference frame, including every roller/dial and
+    other known changing areas. No affine/scale correction. Rejects no-mask
+    input; caller must use confirmed geometry, not proposed geometry.
+
+    The private prepared-reference type is for the verified configuration
+    adapter only. It must bind the same immutable pixel and footprint identity;
+    no HTTP input can supply prepared evidence.
+    """
+    if not isinstance(observation,Image.Image) or observation.mode!="RGB":
+        return _reject("unsupported_image")
+    if type(reference) is not _PreparedAlignmentReference and (
+            not isinstance(reference,Image.Image) or reference.mode!="RGB"):
+        return _reject("unsupported_image")
+    if reference.size!=observation.size or not _valid_size(reference.size):
+        return _reject("unsupported_canvas")
+    rejected=_validate_mask(variable_rects)
+    if rejected is not None:
+        return rejected
+    if type(reference) is _PreparedAlignmentReference:
+        if reference.variable_rects!=tuple(tuple(box) for box in variable_rects):
+            return _reject("invalid_mask")
+        prepared=reference
+    else:
+        prepared=_prepare_alignment_reference(reference,variable_rects,source_contains)
+    if isinstance(prepared,AlignmentResult):
+        return prepared
+    w0,h0=prepared.size
+    w,h,sx,sy=prepared.w,prepared.h,prepared.sx,prepared.sy
+    span,max_rot=prepared.span,prepared.max_rot
+    samples,values,energy=prepared.samples,prepared.values,prepared.energy
+    n=len(samples)
+    obs=observation.resize((w,h),Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.GaussianBlur(.35))
+    b=np.frombuffer(obs.tobytes(),dtype=np.uint8)
     # Pixel-edge center, equivalent pixel-center index coordinates.
     cx,cy=(w-1)/2,(h-1)/2
     cache={}
