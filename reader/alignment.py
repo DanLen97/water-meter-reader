@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 import math
+from statistics import median
 from PIL import Image,ImageFilter
 import numpy as np
 
@@ -157,14 +158,10 @@ def _corroborated_identity(prepared,b,best,ncc,second):
         return False
     pairs=[[] for _ in range(4)]
     for x,y,v,q in prepared.samples:
-        observed=int(b[y*prepared.w+x])
         # These are actual reference samples, not interpolated/padded pixels.
-        if abs(observed-v)>10:return False
-        pairs[q].append((float(v),float(observed)))
+        pairs[q].append((float(v),float(b[y*prepared.w+x])))
     supported=0
     for group in pairs:
-        if not group:continue
-        if sum(abs(v-r) for v,r in group)>6*len(group):return False
         if len(group)<24:continue
         # Independently corroborate the nearly identical static structure
         # throughout all adequately sampled quadrants; never use digit pixels.
@@ -176,7 +173,43 @@ def _corroborated_identity(prepared,b,best,ncc,second):
         cross=sum((v-mean_v)*(r-mean_r) for v,r in group)
         if cross/math.sqrt(energy_v*energy_r)<.995:return False
         supported+=1
-    return supported>=3
+    if supported<3:return False
+
+    differences=[[r-v for v,r in group] for group in pairs if group]
+    def residuals_ok(offset,max_error,mean_error):
+        return all(max(abs(d-offset) for d in group)<=max_error
+                   and sum(abs(d-offset) for d in group)<=mean_error*len(group)
+                   for group in differences)
+
+    # Preserve the original absolute-pixel corroboration path. A common
+    # exposure/LED drift can offset the same stationary scene by a handful
+    # of gray levels; do not make a per-area fit that could erase a defect.
+    if residuals_ok(0,10,6):return True
+    offset=median(d for group in differences for d in group)
+    # One bounded additive term, used ONLY for verification, never applied
+    # to the observation, model input, or registration search. Tighter
+    # residual tolerances and all local structural gates remain mandatory.
+    if abs(offset)>12:return False
+    medians=[median(group) for group in differences if len(group)>=24]
+    if max(medians)-min(medians)>3:return False
+    # Reject nearby strong residuals even across quadrant boundaries. A
+    # compact cluster is more likely a local obstruction than codec noise.
+    tail=[]
+    for x,y,v,_ in prepared.samples:
+        if abs(float(b[y*prepared.w+x])-v-offset)>6:
+            if any((x-xx)**2+(y-yy)**2<=36 for xx,yy in tail):return False
+            tail.append((x,y))
+    for group in differences:
+        residuals=[abs(d-offset) for d in group]
+        # JPEG/quantization noise can perturb isolated static samples. Keep
+        # their absolute magnitude bounded and bound the sparse tail per
+        # quadrant, not just a global mean which could conceal a local defect.
+        if (max(abs(d) for d in group)>18 or max(residuals)>16
+                or sum(residuals)>3*len(group)):
+            return False
+        tail_limit=max(1,len(group)//50) if len(group)>=24 else 0
+        if sum(r>6 for r in residuals)>tail_limit:return False
+    return True
 
 
 def align_reference(reference: Image.Image | _PreparedAlignmentReference, observation: Image.Image, *,

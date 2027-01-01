@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.2 (experimental)
+
+- Allow bounded common brightness drift only within corroborated identity alignment.
+
 ## 0.7.1 (experimental)
 
 - Corroborate exact near-identical static alignment without changing the general ambiguity and motion gates.

@@ -90,6 +90,60 @@ class CorroboratedIdentityTests(unittest.TestCase):
             res=align_reference(ref,image,variable_rects=(VARIABLE,))
             self.assertTrue(res.accepted,res);self.assertEqual((res.dx,res.dy,res.clockwise_degrees),(0,0,0))
 
+    def test_bounded_common_brightness_drift_only_at_identity(self):
+        ref=identity_texture()
+        for change in (-9,9):
+            obs=Image.fromarray(np.clip(np.asarray(ref,dtype=np.int16)+change,0,255).astype(np.uint8))
+            res=align_reference(ref,obs,variable_rects=(VARIABLE,))
+            self.assertTrue(res.accepted,res)
+            self.assertEqual((res.dx,res.dy,res.clockwise_degrees),(0,0,0))
+            with patch("reader.alignment._corroborated_identity",return_value=False):
+                self.assertEqual(align_reference(ref,obs,variable_rects=(VARIABLE,)).reason,
+                                 "ambiguous_static_match")
+        for change in (-20,20):
+            obs=Image.fromarray(np.clip(np.asarray(ref,dtype=np.int16)+change,0,255).astype(np.uint8))
+            self.assertFalse(align_reference(ref,obs,variable_rects=(VARIABLE,)).accepted)
+
+    def test_normalization_is_one_global_offset_and_cannot_mask_local_damage(self):
+        from reader.alignment import _corroborated_identity,_prepare_alignment_reference
+        ref=identity_texture();prepared=_prepare_alignment_reference(ref,(VARIABLE,))
+        original=np.asarray(ref.resize((prepared.w,prepared.h),Image.Resampling.BILINEAR)
+            .convert('L').filter(ImageFilter.GaussianBlur(.35))).reshape(-1).copy()
+        def delta(assign):
+            pixels=original.copy()
+            for x,y,v,q in prepared.samples:pixels[y*prepared.w+x]=min(255,max(0,v+assign(q)))
+            return pixels
+        def verify(pixels):return _corroborated_identity(prepared,pixels,(0,0,0),.9998,.951)
+        self.assertTrue(verify(delta(lambda _:11)))
+        self.assertFalse(verify(delta(lambda _:16)))
+        self.assertFalse(verify(delta(lambda q:11 if q%2 else -11)))
+        self.assertFalse(verify(delta(lambda q:11 if q<3 else 0)))
+        self.assertFalse(verify(delta(lambda q:11 if q<3 else -8)))
+        # A weak regional ramp otherwise satisfies global residual limits.
+        self.assertFalse(verify(delta(lambda q:7 if q<2 else 11)))
+        self.assertTrue(verify(delta(lambda q:8 if q<2 else 10)))
+        pixels=delta(lambda _:9)
+        # Sparse bounded codec/local sensor residual is allowed, but a
+        # cluster in one quadrant or an extreme raw residual is not.
+        samples=[(x,y,v,q) for x,y,v,q in prepared.samples if q==0 and 30<=v<=220]
+        x,y,v,_=samples[0];pixels[y*prepared.w+x]=v-3
+        self.assertTrue(verify(pixels))
+        for x,y,v,_ in samples[:4]:pixels[y*prepared.w+x]=v-3
+        self.assertFalse(verify(pixels))
+        # Two allowed-by-count residuals in one quadrant are acceptable only
+        # when spatially separated, not a local cluster.
+        pair=next((a,b) for i,a in enumerate(samples) for b in samples[i+1:]
+                  if (a[0]-b[0])**2+(a[1]-b[1])**2<=36)
+        separated=next((a,b) for i,a in enumerate(samples) for b in samples[i+1:]
+                       if (a[0]-b[0])**2+(a[1]-b[1])**2>100)
+        for points,expected in ((pair,False),(separated,True)):
+            pixels=delta(lambda _:9)
+            for x,y,v,_ in points:pixels[y*prepared.w+x]=v-3
+            self.assertEqual(verify(pixels),expected)
+        pixels=delta(lambda _:9)
+        x,y,v,_=prepared.samples[0];pixels[y*prepared.w+x]=0 if v>128 else 255
+        self.assertFalse(verify(pixels))
+
     def test_no_exception_for_large_absolute_residual_or_local_occlusion(self):
         ref=identity_texture()
         bright=Image.fromarray(np.clip(np.asarray(ref,dtype=np.int16)+20,0,255).astype(np.uint8))
