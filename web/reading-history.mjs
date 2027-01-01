@@ -124,6 +124,37 @@ export function shadowEvidence(v,meter,observation){
   }
   return v;
 }
+// Independent optical summary for one burst, never an accepted reading.
+export function r3BurstDiagnostic(v,meter,observation){
+  shadowEvidence(v,meter,observation);
+  if(v.schema!=='wmr-v3-target-r3-shadow-v1')return null;
+  const frames=v.frames,thresholds=shadowThresholds(v);
+  const base={policy:'local-r3-burst-optical-v1',local_only:true,frame_count:frames.length};
+  let result;
+  if(new Set(frames.map(f=>f.capture_digest)).size!==frames.length)result={...base,status:'repeated_capture'};
+  else if(frames.length<2||frames.some(f=>f.wheels.length!==8||f.wheels.some(w=>!integer(w.raw_class,9))))
+    result={...base,status:'insufficient_evidence'};
+  else{
+    const digits=frames.map(f=>f.wheels.map(w=>w.raw_class).join(''));
+    if(new Set(digits).size!==1)result={...base,status:'disagreement'};
+    else{
+      const lowScore=thresholds.flatMap((threshold,i)=>frames.some(f=>f.wheels[i].score_ppm<threshold)?[i+1]:[]);
+      const lowQuality=thresholds.flatMap((_,i)=>frames.some(f=>f.wheels[i].quality_known_ppm<970000)?[i+1]:[]);
+      result={...base,status:lowScore.length||lowQuality.length?'raw_agreement_only':'profile_agreement',
+        raw_digits:digits[0],min_score_ppm:Math.min(...frames.flatMap(f=>f.wheels.map(w=>w.score_ppm))),
+        min_quality_ppm:Math.min(...frames.flatMap(f=>f.wheels.map(w=>w.quality_known_ppm))),
+        below_score_wheels:lowScore,below_quality_wheels:lowQuality};
+    }
+  }
+  // Old backend responses have no derived field. If present, verify the
+  // server summary against the validated per-frame evidence, never trust it.
+  const supplied=v.r3_burst_diagnostic;
+  if(supplied!==undefined&&(!object(supplied)||Object.keys(supplied).length!==Object.keys(result).length||
+      Object.entries(result).some(([k,value])=>!Object.hasOwn(supplied,k)||JSON.stringify(supplied[k])!==JSON.stringify(value))))
+    throw new Error('inconsistent R3 burst diagnostic');
+  return result;
+}
+
 // Local pilot data is separate from all confirmed reading DTOs.
 const PILOT_REASONS={
   first_burst:['Erste vollständige Bildserie','First complete burst'],
@@ -579,6 +610,27 @@ export function readingPanel({meterId,language='en',history=false,request,resour
         const r3=v.schema==='wmr-v3-target-r3-shadow-v1',profile=v.threshold_profile==='target-6-7-70',thresholds=shadowThresholds(v);
         const note=node('p',t('Nur optischer Vergleich desselben Bildes. V2 entscheidet weiterhin über Messwert und Home Assistant. V3 hat keinen Mittenscore; optische Schwelle ','Optical comparison of the same image only. V2 still determines readings and Home Assistant output. V3 has no centre score; optical threshold ')+shadowThreshold(v)/10000+'/100.'+(profile?t(' Walzen 6 und 7: 70/100.',' Rollers 6 and 7: 70/100.') : ''),'muted small');
         const nodes=[note];
+        if(r3){
+          try{
+            const diagnostic=r3BurstDiagnostic(v,meterId,attempt.observation_id);
+            const summary=node('section',undefined,'history-detail r3-burst-diagnostic');
+            summary.append(node('h4',t('R3 Bildserie – unabhängig von V2','R3 burst – independent of V2')),
+              node('p',t('Nur optische Diagnose, kein bestätigter Messwert und keine Weitergabe an Home Assistant.','Optical diagnostic only, not a confirmed reading and no Home Assistant output.'),'muted small'));
+            const labels={profile_agreement:t('Rohziffern stimmen überein; optische Prüfungen bestanden','Raw digits agree; optical checks passed'),
+              raw_agreement_only:t('Rohziffern stimmen überein; optische Prüfungen nicht vollständig bestanden','Raw digits agree; some optical checks failed'),
+              disagreement:t('Rohziffern der Aufnahmen unterscheiden sich','Raw digits disagree between captures'),
+              repeated_capture:t('Wiederholte Aufnahme; keine Übereinstimmung gewertet','Repeated capture; agreement not evaluated'),
+              insufficient_evidence:t('Zu wenige vollständige Rohziffernfolgen','Insufficient complete raw digit sequences')};
+            summary.append(node('p',labels[diagnostic.status]+' · '+diagnostic.frame_count+t(' Aufnahmen',' captures')));
+            if(diagnostic.raw_digits!==undefined){
+              summary.append(node('p',t('Übereinstimmende Rohziffern (nicht bestätigt): ','Matching raw digits (unconfirmed): ')+shadowDigitText(v.frames[0].wheels,'raw_class',language)),
+                node('p',t('Min. Rohscore: ','Min. raw score: ')+formattedRawScore(diagnostic.min_score_ppm)+' · '+t('Min. Qualität: ','Min. quality: ')+formattedRawScore(diagnostic.min_quality_ppm),'small'));
+              if(diagnostic.below_score_wheels.length)summary.append(node('p',t('Unter Rohscore-Schwelle, Walzen: ','Below raw-score threshold, rollers: ')+diagnostic.below_score_wheels.join(', '),'muted small'));
+              if(diagnostic.below_quality_wheels.length)summary.append(node('p',t('Unter Qualitätsschwelle, Walzen: ','Below quality threshold, rollers: ')+diagnostic.below_quality_wheels.join(', '),'muted small'));
+            }
+            nodes.push(summary);
+          }catch{nodes.push(node('p',t('R3-Bildserien-Diagnose nicht verfügbar.','R3 burst diagnostic unavailable.'),'muted small'));}
+        }
         if(v.fallback_pilot!==undefined){
           try{
             const p=fallbackPilot(v),panel=node('section',undefined,'history-detail');

@@ -146,6 +146,56 @@ class PilotTests(unittest.TestCase):
         for candidate,reason in cases:
             with self.subTest(reason=reason):self.assertEqual(self.inspect(candidate),(reason,None))
 
+    def test_independent_r3_summary_with_missing_v2_centre_no_reading_or_publication(self):
+        from reader.v3_shadow_r3 import burst_diagnostic
+        from fastapi.testclient import TestClient
+        from reader.app import create_app
+        data=self.build(r3_seven=800000,r3_eight=900000)
+        p,e,obs,shadow,images=data
+        pending=tuple(replace(item,observed=tuple(replace(d,center_count=7) for d in item.observed))
+                      for item in e.digit_pending)
+        e=replace(e,digit_pending=pending);p.config=self.config
+        self.assertEqual(self.inspect((p,e,obs,shadow,images)),('v2_missing_regions',None))
+        self.assertEqual(e.decision.status,Status.REJECTED)
+        before=publication_snapshot(self.f.settings,qualified=lambda _:True,operational_identity=V2)[1]
+        self.assertTrue(self.f.commit(p.fence,e.decision,e.completed.utc_ms,provenance=None,images=images))
+        # R3 actually runs on aligned calibrated crops despite the V2 centre
+        # rejection. Only model inference is substituted, not storage/API.
+        from reader.scheduler_runtime import AcquisitionRuntime
+        runtime=AcquisitionRuntime(self.f.store,self.f.readings,capture=None,recognize=None,
+            v3_shadow_digest=self.spec.manifest_sha256,v3_shadow_threshold_env='850000',
+            v3_shadow_model_env='r3',v3_shadow_profile_env=TARGET_6_7_PROFILE,r3_fallback_pilot_env='1')
+        runtime._v3_shadow_r3_spec=self.spec
+        self.addCleanup(runtime.stop_v3_shadow)
+        class Worker:
+            calls=0
+            def infer(worker,pixels,deadline):
+                self.assertEqual(len(pixels),8*96*48*3)
+                i=worker.calls;worker.calls+=1
+                return [{k:v for k,v in w.items() if k!='exponent'} for w in shadow[i]['wheels']]
+            def close(worker):pass
+        worker=Worker();runtime._v3_shadow_worker=worker
+        runtime._schedule_v3_shadow(p,e.diagnostic,pending,e.completed.utc_ms,pilot=(e,obs))
+        self.assertTrue(runtime._v3_shadow_idle.wait(5))
+        self.assertEqual(worker.calls,2)
+        evidence=self.f.readings.v3_shadow(fixture.METER,p.fence.observation_id)
+        self.assertEqual(evidence['fallback_pilot']['reason'],'v2_missing_regions')
+        diag=evidence['r3_burst_diagnostic']
+        self.assertEqual(diag['status'],'profile_agreement')
+        self.assertEqual(diag['frame_count'],2);self.assertTrue(diag['local_only'])
+        self.assertEqual(diag['below_score_wheels'],[]);self.assertEqual(diag['below_quality_wheels'],[])
+        self.assertEqual(diag['min_score_ppm'],800000)
+        with TestClient(create_app(self.f.store.path,start_scheduler=False),base_url='http://localhost') as client:
+            response=client.get(f'/api/v1/meters/{fixture.METER}/attempts/{p.fence.observation_id}/v3-shadow')
+            self.assertEqual(response.status_code,200);self.assertEqual(response.json()['r3_burst_diagnostic'],diag)
+        self.assertEqual(self.f.readings.last_accepted(fixture.METER),self.anchor)
+        self.assertEqual(before.meters[0].latest_accepted,publication_snapshot(self.f.settings,qualified=lambda _:True,operational_identity=V2)[1].meters[0].latest_accepted)
+        with self.f.store.connect() as db:
+            persisted=json.loads(db.execute('SELECT metadata FROM reading_v3_shadow WHERE observation_id=?',
+                                            (p.fence.observation_id,)).fetchone()[0])
+        self.assertNotIn('r3_burst_diagnostic',persisted)
+        self.assertEqual(burst_diagnostic(persisted),diag)
+
     def test_pair_requires_new_captures_identity_and_timing(self):
         a=self.build();first=self.commit(a)[0]
         b=self.build(delay=180000);reason,second=self.inspect(b);self.assertEqual(reason,"eligible")

@@ -3,7 +3,7 @@ import pilotFixture from './fallback-pilot-fixture.cjs';
 const {pilotShadow}=pilotFixture;
 import assert from 'node:assert/strict';
 import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
-import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold,shadowThresholds,fallbackPilot,pilotReasonText} from '../web/reading-history.mjs';
+import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold,shadowThresholds,fallbackPilot,pilotReasonText,r3BurstDiagnostic} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const accepted={observation_id:observation,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
@@ -291,4 +291,23 @@ test('fallback pilot is separate local-only evidence, cross-bound and never an a
  assert.equal(event.has_fallback_pilot,true);assert.equal(event.status,'rejected');
  assert.equal(attemptEvent({...event,has_v3_shadow:false}).has_fallback_pilot,undefined);
  assert.equal(pilotReasonText('model_conflict','de'),'Modelle widersprechen sich');
+});
+
+test('R3 burst summary independently reports raw agreement, profile, and failures',()=>{
+ const make=()=>pilotShadow(meter,observation,rejected.observation_id,'rejected');
+ const run=v=>r3BurstDiagnostic(v,meter,observation);
+ const v=make();v.fallback_pilot.reason='v2_missing_regions';
+ const low=run(v);assert.equal(low.status,'raw_agreement_only');assert.deepEqual(low.below_score_wheels,[7,8]);
+ assert.equal(low.raw_digits,'00001234');assert.equal(low.local_only,true);assert.equal(low.min_score_ppm,600000);
+ const high=make();for(const f of high.frames){f.reason='complete';for(const w of f.wheels)Object.assign(w,{score_ppm:950000,candidate:w.raw_class,reason:'visible_digit'});}
+ assert.equal(run(high).status,'profile_agreement');
+ high.r3_burst_diagnostic=run(high);assert.equal(run(high).status,'profile_agreement');
+ high.r3_burst_diagnostic.raw_digits='99999999';assert.throws(()=>run(high));
+ const mismatch=make();mismatch.frames[1].wheels[0].raw_class=1;mismatch.frames[1].wheels[0].candidate=1;assert.equal(run(mismatch).status,'disagreement');
+ const dup=make();dup.frames[1].capture_digest=dup.frames[0].capture_digest;assert.equal(run(dup).status,'repeated_capture');
+ const short=make();short.frames.pop();assert.equal(run(short).status,'insufficient_evidence');
+ const absent=make();absent.frames[1].reason='alignment_failed';absent.frames[1].wheels=[];assert.equal(run(absent).status,'insufficient_evidence');
+ const unknown=make();Object.assign(unknown.frames[1].wheels[7],{raw_class:10,reason:'unknown_class'});assert.equal(run(unknown).status,'insufficient_evidence');
+ const poor=make();poor.frames[0].wheels[7].quality_known_ppm=960000;assert.deepEqual(run(poor).below_quality_wheels,[8]);
+ const invalid=make();delete invalid.frames[0].wheels[7].quality_known_ppm;assert.throws(()=>run(invalid));
 });
