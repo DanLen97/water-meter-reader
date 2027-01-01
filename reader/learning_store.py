@@ -427,12 +427,17 @@ class LearningStore:
             db.execute("DELETE FROM learning_examples WHERE meter_id=? AND id=?",(meter,eid))
             return True
 
-    def delete_confirmed(self,meter,examples):
+    @staticmethod
+    def _deletion_revisions(examples):
         if (type(examples) is not list or not 1<=len(examples)<=MAX_METER_COUNT
                 or any(type(e) is not dict or set(e)!={"id","expected_revision"} or type(e["id"]) is not str
                        or not UUID.fullmatch(e["id"]) or not revision(e["expected_revision"]) for e in examples)
                 or len({e["id"] for e in examples})!=len(examples)):
             raise ValueError("Explicit unique example IDs and revisions required")
+        return {e["id"]:e["expected_revision"] for e in examples}
+
+    def delete_confirmed(self,meter,examples):
+        self._deletion_revisions(examples)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM meters WHERE id=?",(meter,)).fetchone() is None:return None
@@ -443,6 +448,22 @@ class LearningStore:
                     raise LearningConflict("Confirmed examples changed; reload before deleting")
             db.executemany("DELETE FROM learning_examples WHERE meter_id=? AND id=?",
                            [(meter,e["id"]) for e in examples])
+            return self._snapshot(db,meter,False)
+
+    def delete_all(self,meter,examples):
+        """Remove only the full, exact meter snapshot expressly confirmed by the user."""
+        expected=self._deletion_revisions(examples)
+        with self.store.connect() as db:
+            # Exclude collection and labeling writers from the check-and-delete transaction.
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT 1 FROM meters WHERE id=?",(meter,)).fetchone() is None:return None
+            rows=db.execute("SELECT id,revision FROM learning_examples WHERE meter_id=? LIMIT ?",
+                            (meter,MAX_METER_COUNT+1)).fetchall()
+            current={row["id"]:row["revision"] for row in rows}
+            if current!=expected:
+                raise LearningConflict("Training examples changed; reload before deleting")
+            db.executemany("DELETE FROM learning_examples WHERE meter_id=? AND id=?",
+                           [(meter,eid) for eid in expected])
             return self._snapshot(db,meter,False)
 
     def image(self,meter,eid):

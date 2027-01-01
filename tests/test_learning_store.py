@@ -246,6 +246,69 @@ class LearningStoreTests(unittest.TestCase):
             self.assertEqual(response.status_code,200);self.assertEqual(response.json()["usage"]["meter_count"],0)
             self.assertEqual(client.get(self.path+"/status").json()["pending_count"],0)
 
+    def test_bulk_delete_all_exact_snapshot_across_statuses_and_meter_scope(self):
+        from test_calibration_api import reference
+        token=self.learning.configure(METER,0,True)["revision"]
+        captures=[JPEG,verify_jpeg(reference(240,181)),verify_jpeg(reference(240,182)),
+                  verify_jpeg(reference(240,183))]
+        for image in captures[:3]:
+            self.assertTrue(self.append(self.record(jpeg=image),token,jpeg=image))
+        initial=self.learning.snapshot(METER)["examples"]
+        self.learning.label(METER,initial[0]["id"],0,"confirmed","2.4")
+        self.learning.label(METER,initial[1]["id"],0,"uncertain",None)
+        def selection():
+            return [{"id":e["id"],"expected_revision":e["revision"]} for e in self.learning.snapshot(METER)["examples"]]
+
+        # A separate synthetic meter also retains an example.
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            other=next(e["id"] for e in client.get("/api/v1/meters").json()["meters"] if e["id"]!=METER)
+            self.learning.configure(other,0,True)
+            foreign=str(uuid4())
+            with self.store.connect() as db:
+                row=dict(db.execute("SELECT * FROM learning_examples WHERE id=?",(initial[2]["id"],)).fetchone())
+                row.update(id=foreign,meter_id=other)
+                db.execute("INSERT INTO learning_examples("+",".join(row)+") VALUES ("+",".join("?" for _ in row)+")",tuple(row.values()))
+            other_before=self.learning.snapshot(other)["examples"]
+            other_settings=self.learning.snapshot(other,False)
+            config=self.store.get_configuration(METER)
+            path=self.path+"/delete-all"
+            expected=selection()
+            self.assertEqual({e["status"] for e in self.learning.snapshot(METER)["examples"]},{"confirmed","uncertain","pending"})
+            for body in ({"confirm_delete":False,"examples":expected},{"confirm_delete":True,"examples":[]},
+                         {"confirm_delete":True,"examples":expected+[expected[0]]},
+                         {"confirm_delete":True,"examples":[{"id":initial[0]["id"],"expected_revision":True}]}):
+                self.assertEqual(client.post(path,json=body).status_code,422)
+            self.assertEqual(client.post(path,json={"confirm_delete":True,"examples":expected[1:]}).status_code,409)
+            self.assertEqual(client.post(path,json={"confirm_delete":True,"examples":[*expected[1:],{"id":foreign,"expected_revision":0}]}).status_code,409)
+            self.assertEqual(selection(),expected)
+
+            # A label change after the confirmed snapshot must invalidate every deletion.
+            self.learning.label(METER,initial[2]["id"],0,"uncertain",None)
+            self.assertEqual(client.post(path,json={"confirm_delete":True,"examples":expected}).status_code,409)
+            self.assertEqual(len(selection()),3)
+            expected=selection()
+            # A capture after the confirmed snapshot is equally stale.
+            self.assertTrue(self.append(self.record(jpeg=captures[3]),token,jpeg=captures[3]))
+            self.assertEqual(client.post(path,json={"confirm_delete":True,"examples":expected}).status_code,409)
+            expected=selection()
+            self.assertEqual(len(expected),4)
+            before=self.fixture.readings.history_snapshot(METER)
+            overview=self.fixture.readings.overview(METER)
+            result=client.post(path,json={"confirm_delete":True,"examples":list(reversed(expected))})
+            self.assertEqual(result.status_code,200,result.text)
+            self.assertEqual(result.json()["usage"]["meter_count"],0)
+            self.assertEqual(result.json()["pending_count"],0)
+            self.assertTrue(result.json()["enabled"])
+            self.assertEqual(result.json()["revision"],token)
+            self.assertEqual(client.get(self.path).json()["examples"],[])
+            self.assertEqual(client.post(path,json={"confirm_delete":True,"examples":expected}).status_code,409)
+            self.assertEqual(self.learning.snapshot(other)["examples"],other_before)
+            self.assertEqual(self.learning.snapshot(other,False)["revision"],other_settings["revision"])
+            self.assertEqual(self.learning.image(other,foreign),captures[0])
+            self.assertEqual(self.store.get_configuration(METER),config)
+            self.assertEqual(self.fixture.readings.history_snapshot(METER),before)
+            self.assertEqual(self.fixture.readings.overview(METER),overview)
+
     def test_meter_delete_cascades_separate_examples_and_setting(self):
         token=self.learning.configure(METER,0,True)["revision"]
         self.assertTrue(self.append(self.record(),token))
@@ -275,6 +338,9 @@ class LearningStoreTests(unittest.TestCase):
             self.assertEqual(c.patch(self.path,json=data,headers=HEADERS).status_code,403)
             self.assertEqual(c.get(self.path,headers={**HEADERS,"sec-fetch-site":"cross-site"}).status_code,403)
             self.assertEqual(c.patch(self.path,json=data,headers=MUTATION).status_code,200)
+            body={"confirm_delete":True,"examples":[]}
+            self.assertEqual(c.post(self.path+"/delete-all",json=body,headers=HEADERS).status_code,403)
+            self.assertEqual(c.post(self.path+"/delete-all",json=body,headers=MUTATION).status_code,422)
         with TestClient(app,base_url="http://localhost",client=("192.168.10.5",12345)) as c:
             self.assertEqual(c.get(self.path+"/status",headers=HEADERS).status_code,403)
 

@@ -698,6 +698,16 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if result is None:raise HTTPException(404,"Meter not found")
         return result
 
+    @app.post("/api/v1/meters/{meter_id}/learning/delete-all")
+    async def delete_all_learning(meter_id:str,request:Request):
+        check_meter_id(meter_id)
+        body=await json_body(request,maximum_bytes=32768)
+        if type(body) is not dict or set(body)!={"confirm_delete","examples"} or body["confirm_delete"] is not True:
+            raise HTTPException(422,"Explicit all-example deletion snapshot required")
+        result=await learning_call(learning.delete_all,meter_id,body["examples"])
+        if result is None:raise HTTPException(404,"Meter not found")
+        return result
+
     @app.get("/api/v1/meters/{meter_id}/learning/examples/{example_id}/image")
     async def get_learning_image(meter_id:str,example_id:str,request:Request):
         check_meter_id(meter_id);learning_example_id(example_id)
