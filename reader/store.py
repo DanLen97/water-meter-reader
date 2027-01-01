@@ -233,8 +233,12 @@ class Store:
                 from .learning_store import migrate_learning_visual_signature
                 migrate_learning_visual_signature(db)
                 version = 18
-                db.execute("PRAGMA user_version = 18")
-            elif version != 18:
+            if version == 18:
+                from .learning_store import migrate_learning_bursts
+                migrate_learning_bursts(db)
+                version = 19
+                db.execute("PRAGMA user_version = 19")
+            elif version != 19:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):

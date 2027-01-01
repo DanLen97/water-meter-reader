@@ -4,7 +4,7 @@ import {reasonText,timestampText} from './reading-history.mjs';
 
 const UUID=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const HASH=/^[a-f0-9]{64}$/;
-const MAX_ROWS=200,MAX_BYTES=64*1024*1024,MAX_JPEG=5*1024*1024,MAX_PREVIEW=1024*1024,MAX_JSON=512*1024,MAX_ZIP=70*1024*1024;
+const MAX_ROWS=200,MAX_BYTES=64*1024*1024,MAX_JPEG=5*1024*1024,MAX_PREVIEW=1024*1024,MAX_JSON=512*1024,MAX_ZIP=70*1024*1024,MAX_BURST_ZIP=76*1024*1024+128*1024;
 const MAX_ML=9223372036854775807n;
 const POLL=10000;
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
@@ -14,6 +14,27 @@ const invalid=()=>{throw new Error('Invalid learning response');};
 const isCode=v=>typeof v==='string'&&/^[a-z0-9_]{1,64}$/.test(v);
 const statuses=['pending','confirmed','uncertain'];
 const attempts=['accepted','rejected','provisional','failed'];
+const burstFields=['observation_id','capture_sequence','burst_index','burst_actual_count','burst_expected_count'];
+const captureSequence=v=>typeof v==='string'&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=MAX_ML;
+function parseBurst(v){
+  const present=burstFields.some(k=>Object.hasOwn(v,k));
+  if(!present)return {};
+  if(!burstFields.every(k=>Object.hasOwn(v,k))||!id(v.observation_id)||!captureSequence(v.capture_sequence)||
+     !integer(v.burst_expected_count,10)||v.burst_expected_count<2||!integer(v.burst_actual_count,v.burst_expected_count)||v.burst_actual_count<1||
+     !integer(v.burst_index,v.burst_actual_count-1)||BigInt(v.capture_sequence)<=BigInt(v.burst_index)||
+     (v.burst_actual_count<v.burst_expected_count&&v.attempt_status!=='failed'))invalid();
+  return Object.fromEntries(burstFields.map(k=>[k,v[k]]));
+}
+function validateBursts(examples){
+  const groups=new Map();
+  for(const item of examples){
+    if(!Object.hasOwn(item,'burst_index'))continue;
+    const group=groups.get(item.observation_id),index=item.burst_index,sequence=item.capture_sequence,first=BigInt(sequence)-BigInt(index);
+    if(!group){groups.set(item.observation_id,{actual:item.burst_actual_count,expected:item.burst_expected_count,first,status:item.attempt_status,reason:item.attempt_reason,completed:item.attempt_completed_at_ms,indexes:new Set([index]),sequences:new Set([sequence])});continue;}
+    if(group.actual!==item.burst_actual_count||group.expected!==item.burst_expected_count||group.first!==first||group.status!==item.attempt_status||group.reason!==item.attempt_reason||group.completed!==item.attempt_completed_at_ms||group.indexes.has(index)||group.sequences.has(sequence))invalid();
+    group.indexes.add(index);group.sequences.add(sequence);
+  }
+}
 function ml(v){if(typeof v!=='string'||! /^(0|[1-9][0-9]{0,12})(\.[0-9]{0,5}[1-9])?$/.test(v))return null;
   const [whole,fraction='']=v.split('.'),n=BigInt(whole)*1000000n+BigInt(fraction.padEnd(6,'0'));return n<=MAX_ML?n:null;}
 export function canonicalLearningValue(value,resolution){
@@ -66,7 +87,7 @@ export function parseLearningExample(v){
          integer(v.previous_reading_at_ms,v.attempt_completed_at_ms))))invalid();
   const {id:exampleId,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,sha256,width,height,suggested_raw_m3,label_m3,resolution_m3}=v;
   return {id:exampleId,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,sha256,width,height,suggested_raw_m3,label_m3,resolution_m3,...(Object.hasOwn(v,'suggested_display')?{suggested_display:v.suggested_display}:{}),
-    ...(Object.hasOwn(v,'previous_raw_m3')?{previous_raw_m3:v.previous_raw_m3,previous_reading_at_ms:v.previous_reading_at_ms}:{})};
+    ...(Object.hasOwn(v,'previous_raw_m3')?{previous_raw_m3:v.previous_raw_m3,previous_reading_at_ms:v.previous_reading_at_ms}:{}),...parseBurst(v)};
 }
 export function parseLearningStatus(v,meterId,{examples=false}={}){
   if(!id(meterId)||!object(v)||v.meter_id!==meterId||typeof v.enabled!=='boolean'||!integer(v.revision)||!integer(v.pending_count,MAX_ROWS)||!object(v.usage))invalid();
@@ -76,7 +97,7 @@ export function parseLearningStatus(v,meterId,{examples=false}={}){
     usage:{meter_count:u.meter_count,max_meter_count:u.max_meter_count,total_image_bytes:u.total_image_bytes,max_total_image_bytes:u.max_total_image_bytes,full:u.full}};
   if(examples){
     if(!Array.isArray(v.examples)||v.examples.length!==u.meter_count||v.examples.length>MAX_ROWS)invalid();
-    result.examples=v.examples.map(parseLearningExample);
+    result.examples=v.examples.map(parseLearningExample);validateBursts(result.examples);
     if(new Set(result.examples.map(x=>x.id)).size!==result.examples.length||result.examples.filter(x=>x.status==='pending').length!==v.pending_count)invalid();
   }
   return result;
@@ -213,13 +234,13 @@ function dataImage(bytes){
   let binary='';for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
   return 'data:image/jpeg;base64,'+btoa(binary);
 }
-function downloadZip(bytes){
+function downloadZip(bytes,filename='water-meter-learning.zip'){
   if(bytes.length<22||bytes[0]!==80||bytes[1]!==75||bytes[2]!==3||bytes[3]!==4)invalid();
   // Require a bounded ZIP end-of-central-directory record (including comment).
   let end=-1;for(let i=bytes.length-22;i>=Math.max(0,bytes.length-65557);i--)if(bytes[i]===80&&bytes[i+1]===75&&bytes[i+2]===5&&bytes[i+3]===6&&i+22+bytes[i+20]+bytes[i+21]*256===bytes.length){end=i;break;}
   if(end<0)invalid();
   const url=URL.createObjectURL(new Blob([bytes],{type:'application/zip'})),link=el('a');
-  link.href=url;link.download='water-meter-learning.zip';link.hidden=true;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
+  link.href=url;link.download=filename;link.hidden=true;document.body.append(link);link.click();link.remove();setTimeout(()=>URL.revokeObjectURL(url),1000);
 }
 export function learningSettings({meters,language,resourceUrl,isCurrent,onOpenMeter}){
   const t=(a,b)=>text(language,a,b),root=el('div',undefined,'detail learning-settings');
@@ -268,22 +289,32 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   for(const [key,label] of filters){const o=el('option',label);o.value=key;select.append(o);}select.value=filter;
   const exportButton=btn(t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'),exportConfirmed,'primary');
   exportButton.setAttribute('aria-label',t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'));
+  const burstExportButton=btn(t('Komplette Aufnahmegruppen exportieren','Export complete capture groups'),exportBursts);
+  const burstExportNote=el('p',t('Aufnahmegruppen-ZIP: alle erhaltenen Bilder dieser Gruppen, auch offene und unsichere, mit individuellem Status und vorhandener bestätigter Beschriftung. Fehlende Bilder werden nicht ergänzt.','Capture groups ZIP: all retained images from these groups, including pending and uncertain images, with individual status and any confirmed label. Missing images are not reconstructed.'),'muted small');
+  burstExportButton.hidden=true;burstExportNote.hidden=true;
   const bulkButton=btn(t('Alle Fotos löschen','Delete all photos'),()=>bulkDelete(),'danger-button');
-  controls.append(select,exportButton);const list=el('div',undefined,'learning-example-list'),detail=el('div',undefined,'learning-editor'),examplesArea=el('div',undefined,'learning-examples-area');examplesArea.append(list,detail);
+  controls.append(select,exportButton,burstExportButton);const list=el('div',undefined,'learning-example-list'),detail=el('div',undefined,'learning-editor'),examplesArea=el('div',undefined,'learning-examples-area');examplesArea.append(list,detail);
   const lower=el('div',undefined,'learning-storage-actions');lower.append(bulkButton);
-  root.append(heading,el('p',t('Manuelle Bildbeschriftung · nur lokal gespeichert, kein Training auf diesem Server und keine Änderung von Messwerten.','Manual image labeling · stored locally only, no training on this server and no change to readings.'),'muted small'),info,cap,stateLine,actionStatus,controls,examplesArea,lower);
+  root.append(heading,el('p',t('Manuelle Bildbeschriftung · nur lokal gespeichert, kein Training auf diesem Server und keine Änderung von Messwerten.','Manual image labeling · stored locally only, no training on this server and no change to readings.'),'muted small'),info,cap,stateLine,actionStatus,controls,burstExportNote,examplesArea,lower);
   function closeEditor(){imageController?.abort();imageController=null;editor=null;selected=null;examplesArea.classList.remove('has-selection');detail.replaceChildren();}
   function showState(){
     refresh.disabled=loading||busy;
-    if(!status){info.textContent='';controls.hidden=true;lower.hidden=true;cap.hidden=true;exportButton.disabled=true;bulkButton.disabled=true;select.disabled=true;return;}
+    if(!status){info.textContent='';controls.hidden=true;lower.hidden=true;cap.hidden=true;exportButton.disabled=true;burstExportButton.hidden=true;burstExportButton.disabled=true;burstExportNote.hidden=true;bulkButton.disabled=true;select.disabled=true;return;}
     controls.hidden=false;lower.hidden=false;info.replaceChildren(el('span',usageLabel(language,status)));
     if(status.enabled)info.append(el('span',t(' · Trainingsdatenerfassung aktiv',' · Training data collection enabled')));
     if(!status.enabled){info.append(el('span',t(' · Trainingsdatenerfassung deaktiviert. Gespeicherte Bilder bleiben verfügbar. ',' · Training data collection disabled. Saved images remain available. ')));
       info.append(btn(t('In Einstellungen aktivieren','Enable in Settings'),onSettings,'quiet learning-settings-link'));}
     cap.hidden=!status.usage.full;cap.textContent=status.usage.full?fullText(language):'';
     const confirmed=status.examples.filter(x=>x.status==='confirmed').length;
+    const grouped=status.examples.some(x=>Object.hasOwn(x,'burst_index'));
+    burstExportButton.hidden=!grouped;burstExportNote.hidden=!grouped;burstExportButton.disabled=busy||!grouped||blocked;
     exportButton.disabled=busy||!confirmed||blocked;bulkButton.disabled=busy||!status.examples.length||blocked;select.disabled=busy;
     refresh.disabled=loading||busy;
+  }
+  function burstText(example){
+    if(!Object.hasOwn(example,'burst_index'))return null;
+    const label=t('Aufnahme ','Capture ')+(example.burst_index+1)+'/'+example.burst_actual_count;
+    return example.burst_actual_count<example.burst_expected_count?label+' · '+example.burst_actual_count+'/'+example.burst_expected_count+t(' aufgenommen (unvollständig)',' captured (incomplete)'):label;
   }
   function paintList(){
     if(!status){list.replaceChildren();return;}
@@ -294,7 +325,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
       const time=el('time',timestampText(example.attempt_completed_at_ms,language));
       const suggestion=example.suggested_raw_m3??example.suggested_display??null;
       const value=example.status==='confirmed'?formatVolume(language,example.label_m3):suggestion===null?'—':t('Vorschlag: ','Suggestion: ')+formatVolume(language,suggestion);
-      row.append(label,time,el('span',value,'learning-example-value'));return row;
+      row.append(label,time);const burst=burstText(example);if(burst!==null)row.append(el('span',burst,'learning-example-burst muted small'));row.append(el('span',value,'learning-example-value'));return row;
     });
     list.replaceChildren(...(rows.length?rows:[el('p',status.examples.length?t('Keine Bilder in diesem Filter.','No images in this filter.'):status.enabled?t('Noch keine Trainingsbilder gespeichert. Neue Bilder erscheinen nach einem Messversuch.','No training images yet. New images appear after measurement attempts.'):t('Noch keine Trainingsbilder. Aktiviere die Trainingsdaten in den Einstellungen, um neue Bilder zu sammeln.','No training images yet. Enable Training data in Settings to collect new images.'),'muted small')]));
   }
@@ -343,7 +374,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     const remove=btn(t('Bild löschen','Delete image'),()=>confirmAction(root,language,t('Trainingsbild löschen?','Delete training image?'),t('Dieses Bild und seine Beschriftung werden endgültig gelöscht. Messwertverlauf und Einstellungen bleiben unverändert.','This image and label will be permanently deleted. Reading history and settings are unchanged.'),()=>deleteExample(example)),'danger-button');
     const valueEntry=el('div',undefined,'learning-value-entry');valueEntry.append(input,confirm);
     buttons.append(uncertain,remove);form.append(label,valueEntry,resolution,unknownWarning,notice,buttons);
-    detail.append(title,meta,reason,form,imageHead,imageNote,imageBox);
+    detail.append(title,meta,reason);const burst=burstText(example);if(burst!==null)detail.append(el('p',burst,'learning-detail-burst muted small'));detail.append(form,imageHead,imageNote,imageBox);
     editor={example,input,notice,confirm,uncertain,remove,unknownWarning,partialMask,preview,original,stale:false,dirty:false,imageReady:false};
     input.addEventListener('input',()=>{if(editor?.example.id===example.id){editor.dirty=true;resetEditorMessage();setEditorBusy();}});
     async function loadImage(kind,fallback=false){
@@ -436,12 +467,20 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     const confirmed=status.examples.filter(x=>x.status==='confirmed').length,pending=status.pending_count,uncertain=examples.length-confirmed-pending;
     confirmAction(root,language,t('Alle Trainingsfotos löschen?','Delete all training photos?'),
       t('Alle '+examples.length+' Trainingsfotos dieses Zählers werden endgültig gelöscht ('+confirmed+' bestätigt, '+pending+' offen, '+uncertain+' unsicher). Der ZIP-Download enthält nur bestätigte Fotos. Speichere ihn zuerst, wenn du bestätigte Fotos behalten möchtest. Offene und unsichere Fotos gehen verloren. Messwertverlauf, Einstellungen und Fotos anderer Zähler bleiben unverändert.',
-        'All '+examples.length+' training photos for this meter will be permanently deleted ('+confirmed+' confirmed, '+pending+' pending, '+uncertain+' uncertain). The ZIP download contains only confirmed photos. Save it first if you want to keep confirmed photos. Pending and uncertain photos will be lost. Reading history, settings, and other meters’ photos are unchanged.'),
+        'All '+examples.length+' training photos for this meter will be permanently deleted ('+confirmed+' confirmed, '+pending+' pending, '+uncertain+' uncertain). The ZIP download contains only confirmed photos. Save it first if you want to keep confirmed photos. Pending and uncertain photos will be lost. Reading history, settings, and other meters’ photos are unchanged.')+(status.examples.some(x=>Object.hasOwn(x,'burst_index'))?t(' Das separate Aufnahmegruppen-ZIP sichert auch offene und unsichere Gruppenbilder, falls du es vorher herunterlädst.',' The separate capture groups ZIP also preserves pending and uncertain group images if downloaded first.'):'') ,
       ()=>mutate(async()=>{
         const result=parseLearningStatus(await bounded(meterPath(meterId)+'/delete-all',{resourceUrl,method:'POST',data:{confirm_delete:true,examples},signal:controller.signal}),meterId);
         if(result.usage.meter_count!==0)invalid();
         if(active()&&examples.some(e=>e.id===selected))closeEditor();
       }));
+  }
+  async function exportBursts(){
+    if(!active()||busy||blocked||!status?.examples.some(x=>Object.hasOwn(x,'burst_index')))return;
+    busy=true;clearTimeout(timer);showState();setEditorBusy();paintList();actionStatus.textContent=t('Aufnahmegruppen-ZIP wird vorbereitet…','Preparing capture groups ZIP…');
+    try{const bytes=await bounded(meterPath(meterId)+'/export-bursts',{resourceUrl,signal:controller.signal,type:'application/zip',limit:MAX_BURST_ZIP,timeout:60000});
+      if(active()){downloadZip(bytes,'water-meter-learning-bursts.zip');actionStatus.textContent=t('Aufnahmegruppen-ZIP-Download gestartet. Alle Trainingsbilder bleiben gespeichert.','Capture groups ZIP download started. All training images remain stored.');}}
+    catch{if(active())actionStatus.textContent=t('Aufnahmegruppen-ZIP konnte nicht heruntergeladen werden. Es wurde nichts gelöscht.','Capture groups ZIP could not be downloaded. Nothing was deleted.');}
+    finally{busy=false;if(active()){showState();setEditorBusy();paintList();schedule();}}
   }
   async function exportConfirmed(){
     if(!active()||busy||blocked||!status?.examples.some(x=>x.status==='confirmed'))return;

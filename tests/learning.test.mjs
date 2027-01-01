@@ -76,3 +76,20 @@ test('previous raw fallback is separate from optical evidence and preserves know
   assert.throws(()=>parseLearningExample({...base,previous_raw_m3:'288.8351'}));
   assert.throws(()=>parseLearningExample({...base,previous_reading_at_ms:base.attempt_completed_at_ms+1}));
 });
+
+test('complete capture group fields are additive, bounded and exact decimal sequences',()=>{
+  const metadata={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',capture_sequence:'9223372036854775806',burst_index:0,burst_actual_count:2,burst_expected_count:3};
+  const first={...example,...metadata,attempt_status:'failed',attempt_reason:'capture_timeout'};
+  assert.deepEqual(parseLearningExample(first),first);
+  assert.equal(parseLearningExample(example).burst_index,undefined);
+  for(const invalid of [{...first,observation_id:'bad'},{...first,capture_sequence:1},{...first,capture_sequence:'0'},{...first,capture_sequence:'01'},{...first,capture_sequence:'9223372036854775808'},{...first,capture_sequence:'1e2'},{...first,burst_index:-1},{...first,burst_index:2},{...first,burst_actual_count:0},{...first,burst_actual_count:4},{...first,burst_expected_count:11},{...first,burst_expected_count:0},{...first,burst_expected_count:1},{...first,attempt_status:'accepted'}])assert.throws(()=>parseLearningExample(invalid));
+  const {burst_actual_count,...partial}=first;
+  assert.throws(()=>parseLearningExample(partial));
+  const second={...first,id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',capture_sequence:'9223372036854775807',burst_index:1};
+  const group={...snapshot,pending_count:2,usage:{...snapshot.usage,meter_count:2},examples:[first,second]};
+  // Identical JPEG bytes are legitimate distinct captures in the same burst.
+  assert.deepEqual(parseLearningStatus(group,meter,{examples:true}),group);
+  for(const bad of [{...second,burst_index:0},{...second,capture_sequence:first.capture_sequence},{...second,capture_sequence:'9223372036854775805'},{...second,burst_expected_count:4},{...second,attempt_completed_at_ms:first.attempt_completed_at_ms+1}])assert.throws(()=>parseLearningStatus({...group,examples:[first,bad]},meter,{examples:true}));
+  // Deletion need not retain the first position of a historical group.
+  const retained={...snapshot,examples:[second]};assert.deepEqual(parseLearningStatus(retained,meter,{examples:true}),retained);
+});

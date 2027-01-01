@@ -246,3 +246,185 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(client.get(path).status_code,200)
         with self.store.connect() as db:
             self.assertEqual(db.execute("SELECT count(*) FROM learning_examples").fetchone()[0],2)
+
+    def burst_store(self):
+        temp=tempfile.TemporaryDirectory();self.addCleanup(temp.cleanup)
+        self.store=Store(Path(temp.name)/"burst-app.sqlite3");self.store.initialize()
+        self.store.create(METER,"Synthetic meter",None)
+        self.store.create(OTHER,"Synthetic unrelated",None)
+
+    def insert_burst(self, *, meter=METER, status="accepted", expected=3, retained=3, shadow=False, raw=False):
+        from reader.v3_shadow_r3 import EVIDENCE_SCHEMA,MODEL_ID,RECIPE_ID
+        from reader.learning_burst import parse_burst
+        obs=str(uuid4());image=jpeg("red");ids=[]
+        # Eight synthetically calibrated wheels, all within the actual image.
+        geom={"reference":self.geometry["reference"],"orientation":self.geometry["orientation"],
+            "digits":[{"id":f"w{i}","exponent":4-i,"rect":{"x":10000+i*120000,"y":100000,"width":100000,"height":600000}} for i in range(8)],
+            "dials":[],"resolution_m3":"0.001","weights_ml":[{"id":f"w{i}","weight_ml":str(10**(10-i))} for i in range(8)]}
+        clock=lambda i:{"utc_ms":1730350000000+1000*i,"monotonic_ms":1000+1000*i,"verified":True}
+        reason="coherent_complete_burst" if status=="accepted" else "capture_timeout"
+        policy_id=V2_OPERATIONAL_POLICY.policy_id if status=="accepted" else None
+        parent={"schema_version":2,"meter_id":meter,"observation_id":obs,"expected_count":expected,"actual_count":retained,
+            "calibration_revision":"a"*64,"acquisition_revision":"b"*64,"reference_digest":self.ref.digest,
+            "geometry_revision":3,"config_revision":4,"source_revision":1,"started":clock(0),"completed":clock(retained+1),
+            "clock_qualified":True if status=="accepted" else None,"clock_session":None,"attempt_status":status,"attempt_reason":reason,
+            "operational_policy_id":policy_id,"policy":{"max_ml_per_hour":"1000000","frame_count":expected,"min_confidence_ppm":900000,
+            "min_alignment_ppm":900000,"min_spacing_ms":500,"max_burst_span_ms":10000,"max_capture_age_ms":10000,"long_gap_ms":60000,
+            "substantial_jump_ml":"1000","corroboration_window_ms":1000,"wrap_window_ml":"1000","adapter_policy_id":policy_id},
+            "prior":{"confirmed":{"raw_ml":"1000","total_ml":"1000","observed_at_ms":1730349990000},
+            "watermark":{"sequence":"6","observed_at_ms":1730349990000},"accepted_digests":[]},"layout_capacity_ml":None,
+            "context_proofs_retained":False,"replay_complete":False,"frames":[{"index":i,"capture_sequence":str(7+i),
+            "capture_digest":image.digest,"clock":clock(i)} for i in range(retained)]}
+        self.assertIsNotNone(parse_burst(canonical(parent)))
+        shadow_doc={"schema":EVIDENCE_SCHEMA,"model_id":MODEL_ID,"recipe_id":RECIPE_ID,"model_sha256":"c"*64,
+            "quality_model_sha256":"d"*64,"manifest_sha256":"e"*64,"quality_threshold_ppm":970000,"threshold_ppm":850000,
+            **{k:parent[k] for k in ("meter_id","observation_id","calibration_revision","acquisition_revision","reference_digest","geometry_revision")},
+            "frames":[{"sequence":7+i,"capture_digest":image.digest,"reason":"complete","wheels":[{"candidate":7,"raw_class":7,
+            "score_ppm":870000,"quality_known_ppm":990000,"reason":"visible_digit","exponent":4-j} for j in range(8)]} for i in range(retained)]}
+        with self.store.connect() as db:
+            db.execute("INSERT INTO learning_bursts(meter_id,observation_id,metadata,shadow_metadata) VALUES(?,?,?,?)",
+                       (meter,obs,canonical(parent),canonical(shadow_doc) if shadow else None))
+            for i in range(retained):
+                example=str(uuid4());ids.append(example);state=("confirmed","pending","uncertain")[i];raw_doc=None
+                if raw and i==0:
+                    raw_doc=canonical({**{k:parent[k] for k in ("meter_id","observation_id","calibration_revision","acquisition_revision")},
+                        "policy_id":V2_OPERATIONAL_POLICY.policy_id,"model_id":V2_OPERATIONAL_POLICY.model_id,
+                        "model_sha256":V2_OPERATIONAL_POLICY.model_sha256,"manifest_sha256":V2_OPERATIONAL_POLICY.manifest_sha256,
+                        "frame":{"frame_index":i,"capture_sequence":str(7+i),"capture_digest":image.digest,"aligned":True,"alignment_reason":"aligned",
+                        "center_count":8,"frame_reason":"complete","has_sheet":False,"digits":[{"position":j,"region_id":f"w{j}","exponent":4-j,
+                        "candidate":7,"raw_score_ppm":990000,"center_presence_ppm":990000,"center_index":j,"reason":"raw_digit"} for j in range(8)]}})
+                db.execute("""INSERT INTO learning_examples(id,meter_id,revision,status,label_ml,resolution_ml,observation_id,
+                    attempt_status,attempt_reason,attempt_completed_at_ms,capture_sequence,capture_observed_at_ms,capture_clock_verified,
+                    sha256,width,height,image,image_bytes,calibration_revision,acquisition_revision,geometry,provenance,
+                    burst_index,burst_expected_count,burst_actual_count,raw_metadata) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    (example,meter,2,state,2400000 if state=="confirmed" else None,1000,obs,status,reason,parent['completed']['utc_ms'],
+                     7+i,clock(i)['utc_ms'],1,image.digest,image.width,image.height,image.data,len(image.data),"a"*64,"b"*64,
+                     canonical(geom),policy_id,i,expected,retained,raw_doc))
+        return ids,parent,shadow_doc,image,geom
+
+    def export_bursts(self,meter=METER):
+        response=exporting.export_learning_bursts(self.store,meter);self.responses.append(response);return response
+
+    async def test_complete_burst_archive_explicit_status_exact_duplicates_raw_and_shadow(self):
+        self.burst_store()
+        ids,parent,shadow,image,geom=self.insert_burst(shadow=True,raw=True)
+        legacy,_,_=self.insert(color="green")
+        foreign,_,_,_,_=self.insert_burst(meter=OTHER)
+        response=self.export_bursts()
+        self.assertEqual(response.headers['cache-control'],'no-store')
+        self.assertEqual(response.headers['content-disposition'],'attachment; filename="water-meter-learning-bursts.zip"')
+        with self.assertRaises(HTTPException) as busy:self.export()
+        self.assertEqual(busy.exception.status_code,409)
+        with zipfile.ZipFile(io.BytesIO(await self.body(response))) as archive:
+            self.assertEqual(set(archive.namelist()),{"manifest.jsonl",*(f"images/{i}.jpg" for i in ids)})
+            item=json.loads(archive.read("manifest.jsonl"));self.assertEqual(item['schema_version'],2)
+            self.assertEqual(item['burst'],parent);self.assertEqual(item['geometry'],geom);self.assertEqual(item['shadow'],shadow)
+            self.assertEqual(item['retained_count'],3);self.assertEqual(item['missing_indices'],[])
+            self.assertEqual([f['status'] for f in item['frames']],["confirmed","pending","uncertain"])
+            self.assertEqual([f['label_m3'] for f in item['frames']],["2.4",None,None])
+            self.assertEqual([f['capture_sequence'] for f in item['frames']],["7","8","9"])
+            self.assertEqual([f['sha256'] for f in item['frames']],[image.digest]*3)
+            self.assertEqual(item['frames'][0]['raw']['frame']['capture_digest'],image.digest)
+            self.assertIsNone(item['frames'][1]['raw']);self.assertIsNone(item['frames'][2]['raw'])
+            for i in ids:self.assertEqual(archive.read(f"images/{i}.jpg"),image.data)
+            for i in [legacy,*foreign]:self.assertNotIn(i.encode(),archive.read('manifest.jsonl'))
+        with zipfile.ZipFile(io.BytesIO(await self.body(self.export()))) as archive:
+            self.assertEqual(set(archive.namelist()),{"manifest.jsonl",f"images/{ids[0]}.jpg",f"images/{legacy}.jpg"})
+            self.assertTrue(all(json.loads(line)['schema_version']==1 for line in archive.read('manifest.jsonl').splitlines()))
+
+    async def test_failed_partial_capture_and_explicit_deleted_gap(self):
+        self.burst_store();ids,parent,_,_,_=self.insert_burst(status="failed",expected=3,retained=2)
+        with self.store.connect() as db:db.execute("DELETE FROM learning_examples WHERE id=?",(ids[0],))
+        with zipfile.ZipFile(io.BytesIO(await self.body(self.export_bursts()))) as archive:
+            item=json.loads(archive.read('manifest.jsonl'))
+            self.assertEqual(item['burst']['expected_count'],3);self.assertEqual(item['burst']['actual_count'],2)
+            self.assertEqual(item['retained_count'],1);self.assertEqual(item['missing_indices'],[0])
+            self.assertEqual([f['frame_index'] for f in item['frames']],[1]);self.assertIsNone(item['shadow'])
+            self.assertEqual(set(archive.namelist()),{'manifest.jsonl',f'images/{ids[1]}.jpg'})
+
+    async def test_burst_snapshot_races_and_corruption_fail_without_partial_archive(self):
+        self.burst_store();ids,parent,shadow,image,_=self.insert_burst()
+        original=exporting._read_burst_example;changed=False
+        def update_shadow(store,meter,identity):
+            nonlocal changed
+            if not changed:
+                with store.connect() as db:db.execute('UPDATE learning_bursts SET shadow_metadata=? WHERE meter_id=? AND observation_id=?',
+                    (canonical(shadow),METER,parent['observation_id']))
+                changed=True
+            return original(store,meter,identity)
+        with patch.object(exporting,'_read_burst_example',side_effect=update_shadow):
+            with self.assertRaises(HTTPException) as failure:self.export_bursts()
+            self.assertEqual(failure.exception.status_code,503)
+        with self.store.connect() as db:db.execute('UPDATE learning_bursts SET metadata=? WHERE meter_id=? AND observation_id=?',
+                    (canonical({**parent,'injected':'http://secret.invalid'}),METER,parent['observation_id']))
+        with self.assertRaises(HTTPException) as failure:self.export_bursts()
+        self.assertEqual(failure.exception.status_code,503);self.assertNotIn('secret',str(failure.exception.detail))
+        with self.store.connect() as db:
+            db.execute('UPDATE learning_bursts SET metadata=? WHERE meter_id=? AND observation_id=?',(canonical(parent),METER,parent['observation_id']))
+            db.execute('UPDATE learning_examples SET sha256=? WHERE id=?',('f'*64,ids[0]))
+        with self.assertRaises(HTTPException) as failure:self.export_bursts()
+        self.assertEqual(failure.exception.status_code,503)
+        with self.store.connect() as db:db.execute('UPDATE learning_examples SET sha256=? WHERE id=?',(image.digest,ids[0]))
+        self.assertTrue(await self.body(self.export_bursts()))
+
+    async def test_burst_public_endpoint_is_scoped_and_explicit(self):
+        self.burst_store();ids,_,_,_,_=self.insert_burst()
+        path=f"/api/v1/meters/{METER}/learning/export-bursts"
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url="http://localhost") as client:
+            response=client.get(path);self.assertEqual(response.status_code,200,response.text[:100] if response.status_code!=200 else '')
+            self.assertEqual(response.headers['cache-control'],'no-store')
+            self.assertEqual(response.headers['content-disposition'],'attachment; filename="water-meter-learning-bursts.zip"')
+            with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
+                self.assertEqual(set(archive.namelist()),{'manifest.jsonl',*(f'images/{i}.jpg' for i in ids)})
+            self.assertEqual(client.get(path.replace(METER,UNKNOWN)).status_code,404)
+            self.assertEqual(client.get(path,headers={'Host':'evil.invalid'}).status_code,400)
+            self.assertEqual(client.get(path).status_code,200)
+
+    async def test_empty_burst_archive_caps_and_mismatched_individual_evidence(self):
+        self.burst_store()
+        with zipfile.ZipFile(io.BytesIO(await self.body(self.export_bursts()))) as empty:
+            self.assertEqual(empty.namelist(),['manifest.jsonl']);self.assertEqual(empty.read('manifest.jsonl'),b'')
+        with self.assertRaises(HTTPException) as unknown:self.export_bursts(UNKNOWN)
+        self.assertEqual(unknown.exception.status_code,404)
+        ids,parent,shadow,image,_=self.insert_burst(raw=True,shadow=True)
+        for field,value in (("_MAX_ROWS",2),("_MAX_IMAGE_TOTAL",len(image.data)-1),("_MAX_BURST_LINE_BYTES",32),
+                            ("_MAX_BURST_METADATA_BYTES",16),("_MAX_SHADOW_METADATA_BYTES",16),("_MAX_RAW_METADATA_BYTES",16)):
+            with patch.object(exporting,field,value):
+                with self.assertRaises(HTTPException) as failure:self.export_bursts()
+                self.assertEqual(failure.exception.status_code,503)
+        with self.store.connect() as db:
+            raw=db.execute('SELECT raw_metadata FROM learning_examples WHERE id=?',(ids[0],)).fetchone()[0]
+            wrong=json.loads(raw);wrong['frame']['capture_sequence']='8'
+            db.execute('UPDATE learning_examples SET raw_metadata=? WHERE id=?',(canonical(wrong),ids[0]))
+        with self.assertRaises(HTTPException) as failure:self.export_bursts()
+        self.assertEqual(failure.exception.status_code,503)
+        with self.store.connect() as db:
+            db.execute('UPDATE learning_examples SET raw_metadata=? WHERE id=?',(raw,ids[0]))
+            shadow['frames'][0]['wheels'][0]['quality_known_ppm']=960000
+            db.execute('UPDATE learning_bursts SET shadow_metadata=? WHERE meter_id=? AND observation_id=?',(canonical(shadow),METER,parent['observation_id']))
+        with self.assertRaises(HTTPException) as failure:self.export_bursts()
+        self.assertEqual(failure.exception.status_code,503)
+        with self.store.connect() as db:db.execute('UPDATE learning_bursts SET shadow_metadata=NULL WHERE meter_id=? AND observation_id=?',(METER,parent['observation_id']))
+        response=self.export_bursts()
+        with self.assertRaises(Exception):await self.body(response,disconnect=True)
+        self.assertTrue(await self.body(self.export_bursts()))
+
+    async def test_burst_label_race_and_no_sqlite_reader_held_during_original_validation(self):
+        self.burst_store();ids,_,_,_,_=self.insert_burst()
+        original=exporting._burst_frame;changed=False
+        def update_label(row,meter,parent):
+            nonlocal changed
+            if not changed:
+                # Must be able to acquire a writer while original verification is underway.
+                with self.store.connect(timeout=0) as db:
+                    db.execute('BEGIN IMMEDIATE')
+                    db.execute('UPDATE learning_examples SET revision=revision+1,label_ml=2500000 WHERE id=?',(ids[0],))
+                changed=True
+            return original(row,meter,parent)
+        with patch.object(exporting,'_burst_frame',side_effect=update_label):
+            with self.assertRaises(HTTPException) as failure:self.export_bursts()
+            self.assertEqual(failure.exception.status_code,503)
+        self.assertTrue(changed)
+        with zipfile.ZipFile(io.BytesIO(await self.body(self.export_bursts()))) as archive:
+            item=json.loads(archive.read('manifest.jsonl'))
+            self.assertEqual(item['frames'][0]['label_m3'],'2.5');self.assertEqual(item['frames'][0]['revision'],3)

@@ -146,7 +146,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
                                      monotonic_ns=lambda:round(self.clock.monotonic*1_000_000_000))
         self.sampler();self.clock.advance(1);self.sampler();self.clock.advance(1);self.assertTrue(self.sampler().verified)
 
-    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10,missing_call=3,missing_place=7,disagree_place=7,roller_faults=(),on_capture=None,wait_digit_only=False):
+    async def execute(self,*,duplicate=False,untrusted_clock=False,disagree=False,transition=False,low=False,unknown=False,missing=False,ambiguous=False,revoke=False,close_model=False,frame_indexes=(1,2,3),weak_place=7,wait_optional=True,record_timeout=10,missing_call=3,missing_place=7,disagree_place=7,roller_faults=(),on_capture=None,wait_digit_only=False,failure_on=None):
         session=EightDigitSession(disagree=disagree,transition=transition,low=low,unknown=unknown,missing=missing,ambiguous=ambiguous,weak_place=weak_place,missing_call=missing_call,missing_place=missing_place,disagree_place=disagree_place,roller_faults=roller_faults)
         artifact=b'synthetic-test-no-real-weights';spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
         model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
@@ -155,6 +155,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         async def capture(source):
             self.assertEqual(source['id'],SOURCE);calls.append(source['id'])
             if on_capture is not None:on_capture(len(calls))
+            if failure_on==len(calls):raise RuntimeError('synthetic capture failure')
             return self.images[1 if duplicate else frame_indexes[len(calls)-1]]
         # Only the test temporarily substitutes the verified model identity
         # capability. Production never enables the injected model/session.
@@ -172,7 +173,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             try:
                 before=len(self.readings.records)
                 await runtime.refresh();runtime.scheduler.dispatch_due();await runtime.scheduler.wait_idle()
-                self.assertEqual(len(calls),self.store.get_configuration(METER)['operation']['frames_per_attempt']);self.assertEqual(len(self.readings.records),before+1)
+                self.assertEqual(len(calls),failure_on if failure_on is not None else self.store.get_configuration(METER)['operation']['frames_per_attempt']);self.assertEqual(len(self.readings.records),before+1)
                 if wait_optional or wait_digit_only:
                     self.assertTrue(await asyncio.to_thread(runtime._digit_detail_idle.wait,3))
                 if wait_optional:
@@ -212,7 +213,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             fence,decision,allowed,_=await self.execute()
         self.assertTrue(learning_inside.is_set() and details_attempting.is_set())
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
-        self.assertEqual(len(learning.snapshot(METER)["examples"]),1)
+        self.assertEqual(len(learning.snapshot(METER)["examples"]),3)
         history=self.readings.history_snapshot(METER,10)
         attempt=next(a for a in history["attempts"] if a["observation_id"]==fence.observation_id)
         self.assertTrue(attempt["has_diagnostic"])
@@ -228,9 +229,20 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         learning.configure(METER,0,True)
         fence,decision,allowed,_=await self.execute()
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
-        example=learning.snapshot(METER)["examples"][0]
-        self.assertEqual(example["sha256"],self.images[3].digest)
+        examples=learning.snapshot(METER)["examples"];self.assertEqual(len(examples),3);example=examples[0]
+        self.assertEqual([x['sha256'] for x in examples],[self.images[i].digest for i in (3,2,1)])
+        self.assertEqual([x['burst_index'] for x in examples],[2,1,0])
+        self.assertTrue(all(x['burst_expected_count']==3 and x['burst_actual_count']==3 for x in examples))
+        self.assertEqual([x['capture_sequence'] for x in examples],[str(fence.first_sequence+i) for i in (2,1,0)])
         self.assertEqual(learning.image(METER,example["id"]),self.images[3])
+        from reader.learning_burst import parse_burst
+        with self.store.connect() as db:
+            parent=parse_burst(db.execute('SELECT metadata FROM learning_bursts WHERE observation_id=?',(fence.observation_id,)).fetchone()[0]);self.assertIsNotNone(parent)
+            self.assertTrue(parent['clock_qualified']);self.assertIsNotNone(parent['clock_session'])
+            self.assertFalse(parent['replay_complete']);self.assertEqual(parent['prior']['confirmed']['raw_ml'],'0')
+            self.assertEqual([x['capture_digest'] for x in parent['frames']],[self.images[i].digest for i in (1,2,3)])
+            self.assertEqual(db.execute('SELECT count(*) FROM learning_examples WHERE raw_metadata IS NOT NULL').fetchone()[0],3)
+            self.assertEqual(db.execute('SELECT count(*) FROM learning_examples WHERE normal_total_ml IS NOT NULL').fetchone()[0],1)
         self.assertEqual(example["status"],"pending");self.assertIsNone(example["label_m3"])
         self.assertEqual(example["suggested_raw_m3"],"0.001")
         self.assertEqual(example["suggested_display"],"00000.001")
@@ -239,8 +251,63 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
         # Identical confirmed cumulative total, distinct JPEGs: no repeated
         # normal sample; neither mandatory acceptance nor prior sample changed.
-        self.assertEqual(learning.snapshot(METER)["examples"],[example])
+        self.assertEqual(learning.snapshot(METER)["examples"],examples)
         self.assertEqual(self.readings.last_accepted(METER).observation_id,fence.observation_id)
+
+    async def test_learning_replay_keeps_duplicate_capture_sequences_without_qualification(self):
+        from reader.learning_store import LearningStore
+        from reader.learning_burst import parse_burst
+        self.readings=CommittingStore(self.store);learning=LearningStore(self.store);learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute(duplicate=True)
+        self.assertTrue(allowed);self.assertEqual(decision.reason,Reason.REPLAY)
+        self.assertIsNone(self.readings.last_accepted(METER))
+        examples=learning.snapshot(METER)['examples'];self.assertEqual(len(examples),3)
+        self.assertEqual(len({x['sha256'] for x in examples}),1);self.assertEqual(len({x['id'] for x in examples}),3)
+        self.assertEqual([x['capture_sequence'] for x in examples],[str(fence.first_sequence+i) for i in (2,1,0)])
+        with self.store.connect() as db:
+            parent=parse_burst(db.execute('SELECT metadata FROM learning_bursts WHERE observation_id=?',(fence.observation_id,)).fetchone()[0])
+            self.assertIsNone(parent['clock_qualified']);self.assertEqual(parent['actual_count'],3)
+            self.assertEqual(len({x['capture_digest'] for x in parent['frames']}),1)
+        learning.label(METER,examples[0]['id'],0,'confirmed','0.001')
+        self.assertEqual(learning.snapshot(METER)['pending_count'],2)
+        ids=[{'id':e['id'],'expected_revision':e['revision']} for e in learning.snapshot(METER)['examples']]
+        self.assertEqual(learning.delete_all(METER,ids)['pending_count'],0)
+        with self.store.connect() as db:self.assertEqual(db.execute('SELECT count(*) FROM learning_bursts').fetchone()[0],0)
+
+    async def test_learning_failed_capture_records_only_actual_prefix(self):
+        from reader.learning_store import LearningStore
+        from reader.learning_burst import parse_burst
+        self.readings=CommittingStore(self.store);learning=LearningStore(self.store);learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute(failure_on=3)
+        self.assertTrue(allowed);self.assertIsNone(decision)
+        examples=learning.snapshot(METER)['examples'];self.assertEqual(len(examples),2)
+        self.assertEqual([x['burst_index'] for x in examples],[1,0])
+        self.assertTrue(all(x['burst_actual_count']==2 and x['burst_expected_count']==3 and x['attempt_status']=='failed' for x in examples))
+        with self.store.connect() as db:
+            parent=parse_burst(db.execute('SELECT metadata FROM learning_bursts WHERE observation_id=?',(fence.observation_id,)).fetchone()[0])
+            self.assertEqual((parent['expected_count'],parent['actual_count']),(3,2));self.assertIsNone(parent['clock_qualified'])
+            self.assertEqual([x['capture_sequence'] for x in parent['frames']],[str(fence.first_sequence+i) for i in (0,1)])
+            self.assertEqual(db.execute('SELECT count(*) FROM learning_examples WHERE raw_metadata IS NOT NULL').fetchone()[0],0)
+        self.assertIsNone(self.readings.last_accepted(METER))
+
+    async def test_learning_distinguishes_clock_gate_and_conflicting_observations(self):
+        from reader.learning_store import LearningStore
+        from reader.learning_burst import parse_burst
+        self.readings=CommittingStore(self.store);learning=LearningStore(self.store);learning.configure(METER,0,True)
+        fence,decision,allowed,_=await self.execute(untrusted_clock=True)
+        self.assertTrue(allowed);self.assertEqual(decision.reason,Reason.CLOCK_UNVERIFIED)
+        with self.store.connect() as db:
+            parent=parse_burst(db.execute('SELECT metadata FROM learning_bursts WHERE observation_id=?',(fence.observation_id,)).fetchone()[0])
+            self.assertFalse(parent['clock_qualified']);self.assertIsNone(parent['clock_session'])
+        self.clock.advance(5);self.sampler()
+        fence,decision,allowed,_=await self.execute(frame_indexes=(4,5,6),disagree=True)
+        self.assertTrue(allowed);self.assertEqual(decision.reason,Reason.BURST_DISAGREEMENT)
+        with self.store.connect() as db:
+            parent=parse_burst(db.execute('SELECT metadata FROM learning_bursts WHERE observation_id=?',(fence.observation_id,)).fetchone()[0])
+            self.assertTrue(parent['clock_qualified']);self.assertEqual(parent['attempt_reason'],Reason.BURST_DISAGREEMENT.value)
+        examples=[x for x in learning.snapshot(METER)['examples'] if x.get('observation_id')==fence.observation_id]
+        self.assertEqual(len(examples),3);self.assertEqual([x['suggested_display'] for x in examples],['00000.001','00000.002','00000.001'])
+        self.assertTrue(all(x['label_m3'] is None for x in examples));self.assertIsNone(self.readings.last_accepted(METER))
 
     async def test_learning_partial_display_is_exact_last_frame_and_survives_pruning(self):
         from reader.learning_store import LearningStore
@@ -399,7 +466,7 @@ class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
             try:release.wait(5);raise RuntimeError("synthetic learning failure")
             finally:finished.set()
         try:
-            with patch("reader.scheduler_runtime.LearningStore.collect",side_effect=slow):
+            with patch("reader.scheduler_runtime.LearningStore.collect_burst",side_effect=slow):
                 fence,decision,allowed,_=await self.execute(wait_optional=False,wait_digit_only=True,record_timeout=1)
                 self.assertTrue(allowed);self.assertEqual(decision.status,Status.ACCEPTED)
                 self.assertTrue(await asyncio.to_thread(entered.wait,2))
