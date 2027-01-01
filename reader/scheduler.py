@@ -155,8 +155,12 @@ class Evaluation:
     decision: Any = None
     provisional: Any = None
     retryable: bool = False
+    corroboration_delay_seconds: float | None = None
 
     def __post_init__(self) -> None:
+        if self.corroboration_delay_seconds is not None:
+            _seconds(self.corroboration_delay_seconds, 120, 300, "corroboration delay")
+            if self.status!="provisional":raise ValueError("Only provisional outcomes may request confirmation")
         if self.status not in ("accepted", "rejected", "provisional"):
             raise ValueError("invalid evaluation status")
         if not isinstance(self.reason, str) or not _REASON.fullmatch(self.reason):
@@ -715,7 +719,7 @@ class Scheduler:
         else:
             slot.retry_index = 0
             if slot.provisional is not None:
-                self._schedule_override(slot,now+slot.plan.interval_seconds,"corroboration")
+                self._schedule_override(slot,now+(evaluation.corroboration_delay_seconds or slot.plan.interval_seconds),"corroboration")
             else:
                 self._finish_periodic(slot,now)
 

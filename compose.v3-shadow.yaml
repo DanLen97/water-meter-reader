@@ -1,4 +1,4 @@
-# Explicit local opt-in, together with the existing qualified V2 model.
+# Explicit R3 shadow opt-in; primary mode may run without the V2 overlay.
 services:
   reader:
     environment:
@@ -7,6 +7,7 @@ services:
       WMR_V3_SHADOW_THRESHOLD_PPM: "${WMR_V3_SHADOW_THRESHOLD_PPM-900000}"
       WMR_V3_SHADOW_PROFILE: "${WMR_V3_SHADOW_PROFILE-uniform}"
       WMR_R3_FALLBACK_PILOT: "${WMR_R3_FALLBACK_PILOT-0}"
+      WMR_R3_PRIMARY: "${WMR_R3_PRIMARY-0}"
     volumes:
       - type: bind
         source: "${WMR_V3_SHADOW_PACKAGE_DIR:?Set the absolute trusted local V3 shadow package path}"

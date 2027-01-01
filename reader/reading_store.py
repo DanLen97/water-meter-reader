@@ -27,7 +27,7 @@ from .consensus import (
 from .images import VerifiedJpeg, verify_jpeg
 from .digit_evidence import (CapturedDigitEvidence, MAX_FRAMES, MAX_SHEET_BYTES,
                              prepare_retained_frames, evidence_envelope, verified_sheet)
-from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY, operational_layout_supported
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY, operational_layout_supported, approved_r3_identity, is_r3_primary_identity, parse_r3_identity
 from .digit_evidence import contextualize_retained_frames,label_last_center_frames,label_roller_frames,label_bootstrap_frames
 from .physics_context import (Identity as ContextIdentity,Prior as ContextPrior,Context as PhysicsContext,
     operational_limits,context_proof,native_attempt,serialize_context,deserialize_context)
@@ -283,6 +283,52 @@ def create_reading_tables(db):
     create_digit_evidence_table(db)
     create_context_evidence_table(db)
     create_last_center_evidence_table(db)
+    create_r3_primary_table(db)
+
+
+def create_r3_primary_table(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS reading_r3_primary(
+        observation_id TEXT PRIMARY KEY, meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+        proof TEXT NOT NULL CHECK(length(proof) BETWEEN 1 AND 32768),
+        proof_sha256 TEXT NOT NULL CHECK(length(proof_sha256)=64))""")
+    db.execute("CREATE INDEX IF NOT EXISTS r3_primary_by_meter ON reading_r3_primary(meter_id)")
+
+
+def _r3_saved(db,meter_id,observation_id):
+    from .r3_primary import read_proof
+    row=db.execute("SELECT proof,proof_sha256 FROM reading_r3_primary WHERE meter_id=? AND observation_id=?",
+                   (meter_id,observation_id)).fetchone()
+    if row is None or hashlib.sha256(row["proof"].encode()).hexdigest()!=row["proof_sha256"]:return None
+    doc=read_proof(row["proof"])
+    return doc if doc is not None and set(doc)=={"current","previous"} else None
+
+
+def r3_event_valid(db,event,context,identity):
+    """Publication re-derives an exact accepted R3 pair from durable metadata."""
+    from .r3_primary import pair_decision,policy_for,digests_of,snapshot_of
+    from .v3_shadow_r3 import geometry_fingerprint
+    try:
+        if event is None or not is_r3_primary_identity(identity) or event.provenance!=identity.serialized:return False
+        doc=_r3_saved(db,context.meter_id,event.observation_id)
+        if doc is None or doc["previous"] is None:return False
+        current=doc["current"];snapshot=snapshot_of(current)
+        meter=db.execute("SELECT * FROM meters WHERE id=?",(context.meter_id,)).fetchone()
+        cfg=configuration_record(db,meter,load_state(db,context.meter_id),reference_meta(db,context.meter_id))
+        if (current["observation_id"]!=event.observation_id or current["identity"]!=identity.serialized
+                or current["geometry_fingerprint"]!=geometry_fingerprint(cfg)
+                or current["reference_digest"]!=context.reference_digest
+                or (current["generation"],current["source_revision"],current["geometry_revision"],current["manual_event_id"])!=
+                   (context.generation,context.source_revision,context.geometry_revision,context.manual_event_id)
+                or (snapshot.meter_id,snapshot.calibration_revision,snapshot.acquisition_revision)!=
+                   (context.meter_id,context.layout.calibration_revision,context.acquisition_revision)
+                or digests_of(current)!=event.accepted_digests):return False
+        decision,used=pair_decision(current,doc["previous"],context.layout,
+                                   policy_for(context.layout,context.max_ml_per_hour,context.frame_count),identity)
+        if not used or decision is None or decision.status!=Status.ACCEPTED:return False
+        accepted=decision.accepted
+        return (accepted.raw_ml,accepted.total_ml,accepted.observed_at_ms,accepted.capture_sequence)==(
+                event.raw_ml,event.total_ml,event.observed_at_ms,event.capture_sequence)
+    except (ValueError,TypeError,KeyError,AttributeError,OverflowError):return False
 
 
 def create_last_center_evidence_table(db):
@@ -853,7 +899,7 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason,proven
         registered=getattr(candidate,"registration_gate",False)
         if operational:
             if (candidate.minimum_confidence_ppm is not None or candidate.alignment_ppm is not None
-                    or not _integer(raw_score,500_001 if provenance==V2_CONTEXT_POLICY else 900_000,1_000_000) or registered is not True):
+                    or not _integer(raw_score,500_001 if provenance==V2_CONTEXT_POLICY else 700_000 if is_r3_primary_identity(provenance) else 900_000,1_000_000) or registered is not True):
                 raise ValueError("Operational candidate lacks exact raw optical and registration gates")
         elif (not _integer(candidate.minimum_confidence_ppm,0,1_000_000)
                 or not _integer(candidate.alignment_ppm,0,1_000_000) or raw_score is not None or registered is not False):
@@ -897,7 +943,7 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason,proven
         raise ValueError("Accepted measurement does not match final coherent capture")
     prior=fence.snapshot.confirmed
     if operational and (len({c.raw_ml for c in decision.candidates})!=1 or last.raw_ml<prior.raw_ml):
-        raise ValueError("Operational V2 requires a static whole-reading burst without rollover")
+        raise ValueError("Operational policy requires a static whole-reading burst without rollover")
     total,raw,observed=prior.total_ml,prior.raw_ml,prior.observed_at_ms
     wraps=0
     for index,candidate in enumerate(decision.candidates):
@@ -923,9 +969,12 @@ def _decision_fields(fence,context,decision,completed_at_ms,failed_reason,proven
 class ReadingStore:
     """SQLite-only persistence boundary; no automatic capture or publication."""
 
-    def __init__(self,store: Store,retention: Retention|None=None,*,operational_identity:OperationalIdentity|None=None):
+    def __init__(self,store: Store,retention: Retention|None=None,*,operational_identity:OperationalIdentity|None=None,r3_spec=None):
         if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY:
-            raise ValueError("Unreviewed operational policy")
+            if not is_r3_primary_identity(operational_identity) or approved_r3_identity(r3_spec)!=operational_identity:
+                raise ValueError("Unreviewed operational policy")
+        elif r3_spec is not None:raise ValueError("R3 specification without primary policy")
+        self._r3_spec=r3_spec
         self.store=store
         self.retention=retention or Retention()
         self._operational_identity=operational_identity
@@ -944,6 +993,7 @@ class ReadingStore:
             create_last_center_evidence_table(db)
             create_roller_evidence_table(db)
             create_bootstrap_evidence_table(db)
+            create_r3_primary_table(db)
 
     def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None,clock_session=None,bootstrap_start=None)->AttemptFence:
         """Reserve never-reused capture sequences and snapshot current eligibility.
@@ -1021,7 +1071,7 @@ class ReadingStore:
                provenance:OperationalIdentity|None=None,accepted_digests:tuple[str,...]=(),
                duration_ms:int|None=None,physics_context:PhysicsContext|None=None,clock_session=None,clock_monotonic_ms=None,
                last_center_context:LastCenterContext|None=None,roller_context:RollerContext|None=None,bootstrap_context:BootstrapContext|None=None,
-               stage_timings_ms:dict|None=None)->bool:
+               stage_timings_ms:dict|None=None,r3_proof:dict|None=None)->bool:
         """Atomically consume an outcome. False means stale/already committed.
 
         Accepted history, durable last event, accepted baseline and watermark
@@ -1056,16 +1106,51 @@ class ReadingStore:
             # reviewed operational identity. The runtime binds this provenance
             # to its actual adapter/clock lease; validate the exact current
             # persisted layout and never accept with missing or foreign metadata.
+            primary=is_r3_primary_identity(self._operational_identity)
+            v2_policies=(V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY)
+            approved=(self._operational_identity,) if primary else v2_policies
             if provenance is not None and (type(provenance) is not OperationalIdentity
-                    or self._operational_identity!=V2_OPERATIONAL_POLICY
-                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY) or not context.operational_layout):
+                    or (not primary and self._operational_identity!=V2_OPERATIONAL_POLICY)
+                    or provenance not in approved or not context.operational_layout):
                 return False
             if (isinstance(decision,Decision) and decision.status==Status.ACCEPTED
-                    and self._operational_identity is not None and provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY)):
+                    and self._operational_identity is not None and provenance not in approved):
                 return False
             if clock_session is not None and (not _clock_session(clock_session) or clock_session!=fence.clock_session
-                    or provenance not in (V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY) or not _integer(clock_monotonic_ms)):
+                    or provenance not in approved or not _integer(clock_monotonic_ms)):
                 return False
+            r3_encoded=None
+            if primary and provenance is not None:
+                from .r3_primary import (canonical,current_bound,pair_decision,policy_for,digests_of)
+                try:
+                    if type(r3_proof) is not dict or set(r3_proof)!={"current","previous"}:return False
+                    current=r3_proof["current"];previous=r3_proof["previous"]
+                    meter=db.execute("SELECT * FROM meters WHERE id=?",(context.meter_id,)).fetchone()
+                    cfg=configuration_record(db,meter,load_state(db,context.meter_id),reference_meta(db,context.meter_id))
+                    if (not self._r3_spec.matches(cfg,fence.reference_digest)
+                            or not current_bound(current,fence,provenance,self._r3_spec.geometry_fingerprint,completed_at_ms)
+                            or pair is None or digests_of(current)[-1]!=original.digest):return False
+                    policy=policy_for(context.layout,context.max_ml_per_hour,context.frame_count)
+                    derived,used=pair_decision(current,previous,context.layout,policy,provenance)
+                    if derived!=decision or decision.status not in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):return False
+                    if (decision.status==Status.ACCEPTED)!=used:return False
+                    if used:
+                        prior_row=db.execute("SELECT observation_id,status FROM reading_attempts WHERE meter_id=? ORDER BY rowid DESC LIMIT 1",(context.meter_id,)).fetchone()
+                        if (prior_row is None or prior_row["status"]!="provisional" or prior_row["observation_id"]!=previous["observation_id"]
+                              or _r3_saved(db,context.meter_id,previous["observation_id"])!={"current":previous,"previous":None}
+                              or tuple(accepted_digests)!=digests_of(current)
+                              or clock_session is None or clock_monotonic_ms!=current["frames"][-1]["monotonic_ms"]):return False
+                        old=_last(db,context.meter_id)
+                        old_digests=set(old.accepted_digests) if old is not None else set()
+                        if old is not None and parse_r3_identity(old.provenance) is not None:
+                            old_proof=_r3_saved(db,context.meter_id,old.observation_id)
+                            if old_proof is None:return False
+                            old_digests.update(digests_of(old_proof["previous"]))
+                        if old_digests.intersection(digests_of(current)+digests_of(previous)):return False
+                    elif previous is not None:return False
+                    r3_encoded=canonical(r3_proof)
+                except (ValueError,TypeError,KeyError,AttributeError,OverflowError):return False
+            elif r3_proof is not None:return False
             if clock_monotonic_ms is not None and clock_session is None:return False
             if provenance==V2_CONTEXT_POLICY:
                 if clock_session is None:return False
@@ -1134,6 +1219,9 @@ class ReadingStore:
                           capture_sequence=excluded.capture_sequence,provenance=excluded.provenance,accepted_digests=excluded.accepted_digests""",fields)
             if event is not None and clock_session is not None:
                 db.execute("INSERT INTO reading_context_clock VALUES(?,?,?)",(event.observation_id,clock_session,clock_monotonic_ms))
+            if r3_encoded is not None:
+                db.execute("INSERT INTO reading_r3_primary VALUES(?,?,?,?)",(fence.observation_id,context.meter_id,
+                    r3_encoded,hashlib.sha256(r3_encoded.encode()).hexdigest()))
             if event is not None and provenance==V2_CONTEXT_POLICY:
                 encoded_context=serialize_context(physics_context)
                 db.execute("INSERT INTO reading_context_evidence VALUES(?,?,?,?,?)",(event.observation_id,event.meter_id,
@@ -1294,7 +1382,9 @@ class ReadingStore:
         deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS)
         def current():return time.monotonic()<deadline and allowed()
         try:
-            if not current() or self._operational_identity!=V2_OPERATIONAL_POLICY or not self.retention.diagnostic_count:
+            if (not current() or not self.retention.diagnostic_count or
+                    (self._operational_identity!=V2_OPERATIONAL_POLICY and
+                     (not is_r3_primary_identity(self._operational_identity) or r3_spec!=self._r3_spec))):
                 return False
             identity={'schema':SCHEMA,'model_sha256':MODEL_SHA};quality_threshold=None
             if r3_spec is not None:
@@ -1506,6 +1596,9 @@ class ReadingStore:
         db.execute("""DELETE FROM reading_roller_evidence WHERE meter_id=?
             AND observation_id NOT IN (SELECT observation_id FROM accepted_history WHERE meter_id=?)
             AND observation_id NOT IN (SELECT observation_id FROM reading_attempts WHERE meter_id=?)""",(meter_id,meter_id,meter_id))
+        db.execute("""DELETE FROM reading_r3_primary WHERE meter_id=?
+            AND observation_id NOT IN (SELECT observation_id FROM accepted_history WHERE meter_id=?)
+            AND observation_id NOT IN (SELECT observation_id FROM reading_attempts WHERE meter_id=?)""",(meter_id,meter_id,meter_id))
         db.execute("""DELETE FROM reading_diagnostics WHERE observation_id IN
                     (SELECT d.observation_id FROM reading_diagnostics d JOIN reading_attempts a USING(observation_id)
                      WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT -1 OFFSET ?)""",
@@ -1534,6 +1627,9 @@ class ReadingStore:
         result={"observation_id":event.observation_id,"raw_m3":format_m3(event.raw_ml),
                 "total_m3":format_m3(event.total_ml),"observed_at_ms":event.observed_at_ms,
                 "calibration_revision":event.calibration_revision,"acquisition_revision":event.acquisition_revision}
+        r3_identity=parse_r3_identity(event.provenance)
+        if r3_identity is not None and _valid_digests(event.accepted_digests):
+            result["operational_policy_id"]=r3_identity.policy_id
         if event.provenance==V2_OPERATIONAL_POLICY.serialized and _valid_digests(event.accepted_digests):
             result["operational_policy_id"]=V2_OPERATIONAL_POLICY.policy_id
         elif event.provenance==V2_CONTEXT_POLICY.serialized and _valid_digests(event.accepted_digests):

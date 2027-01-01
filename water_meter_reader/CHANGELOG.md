@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.0 (experimental)
+
+- Add an explicit geometry-bound independent R3 primary acquisition mode with two-burst confirmation, durable proof and qualified publication.
+
 ## 0.7.3 (experimental)
 
 - Corroborate fixed-camera identity with independent static texture patches and replace one visibly damaged camera capture before consensus.

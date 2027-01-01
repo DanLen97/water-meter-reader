@@ -168,7 +168,7 @@ class BurstStoreTests(unittest.TestCase):
         f.store.initialize();self.assertEqual(self.learning.snapshot(fixture.METER),before)
         self.assertEqual(self.learning.image(fixture.METER,eid),images[-1])
         with f.store.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],20)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],21)
             self.assertEqual(db.execute('SELECT count(*) FROM learning_bursts').fetchone()[0],0)
             self.assertIsNone(db.execute('SELECT burst_index FROM learning_examples').fetchone()[0])
 

@@ -2,7 +2,7 @@ import {test} from 'node:test';
 import pilotFixture from './fallback-pilot-fixture.cjs';
 const {pilotShadow}=pilotFixture;
 import assert from 'node:assert/strict';
-import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
+import {operationalMetadata,R3_PRIMARY_POLICY,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
 import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold,shadowThresholds,fallbackPilot,pilotReasonText,r3BurstDiagnostic} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
@@ -310,4 +310,16 @@ test('R3 burst summary independently reports raw agreement, profile, and failure
  const unknown=make();Object.assign(unknown.frames[1].wheels[7],{raw_class:10,reason:'unknown_class'});assert.equal(run(unknown).status,'insufficient_evidence');
  const poor=make();poor.frames[0].wheels[7].quality_known_ppm=960000;assert.deepEqual(run(poor).below_quality_wheels,[8]);
  const invalid=make();delete invalid.frames[0].wheels[7].quality_known_ppm;assert.throws(()=>run(invalid));
+});
+
+test('R3 primary is separate from V2 and never promotes provisional evidence',()=>{
+  const operational={available:true,model_id:'own-target-wheel-v3-r3-experimental',policy_id:R3_PRIMARY_POLICY,clock_policy:'local-clock-continuity-v1',clock_ready:true,scope:'eight_confirmed_rollers'};
+  const metadata={phase:{available:false,model_id:null,diagnostic_only:true},stock:{available:true,diagnostic_only:true},operational};
+  assert.deepEqual(operationalMetadata(metadata),operational);
+  assert.equal(operationalMetadata({...metadata,operational:{...operational,model_id:'own-window-rollover-v2'}}),null);
+  const event={...accepted,operational_policy_id:R3_PRIMARY_POLICY};
+  const history=historySnapshot({meter_id:meter,readings:[event],attempts:[{...rejected,status:'provisional',reason:'r3_requires_second_burst'}]},meter);
+  assert.equal(history.readings[0].operational_policy_id,R3_PRIMARY_POLICY);
+  assert.equal(history.attempts[0].status,'provisional');
+  assert.match(reasonText('r3_requires_second_burst','en'),/second independent/);
 });

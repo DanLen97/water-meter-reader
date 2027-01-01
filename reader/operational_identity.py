@@ -68,6 +68,37 @@ def approved_operational_identity(spec):
     except TypeError:return None
 
 
+R3_PRIMARY_POLICY_ID="own-target-r3-two-burst-primary-v1"
+R3_PRIMARY_THRESHOLDS=(850000,850000,850000,850000,850000,700000,700000,850000)
+R3_PRIMARY_DIGIT_SHA="27e5c8537b8ee4c780602425bdd98445c1ea4dd7378f6913d75772a13c3f8de1"
+R3_PRIMARY_QUALITY_SHA="5a9a6cb95edb0bf570beff1b8c290851ba26b53d643c359e5afbe8c0421abd10"
+R3_PRIMARY_MODEL_ID="own-target-wheel-v3-r3-experimental"
+
+
+def approved_r3_identity(spec):
+    """Only these reviewed artifacts, in an operator-pinned geometry-bound manifest."""
+    from .v3_shadow_r3 import R3Spec
+    if (type(spec) is not R3Spec or spec.digit_sha256!=R3_PRIMARY_DIGIT_SHA
+            or spec.quality_sha256!=R3_PRIMARY_QUALITY_SHA):return None
+    return OperationalIdentity(R3_PRIMARY_POLICY_ID,R3_PRIMARY_MODEL_ID,
+                               spec.digit_sha256,spec.manifest_sha256,"local-clock-continuity-v1")
+
+
+def is_r3_primary_identity(identity):
+    from .model_package import canonical_sha
+    return (type(identity) is OperationalIdentity and identity.policy_id==R3_PRIMARY_POLICY_ID
+            and identity.model_id==R3_PRIMARY_MODEL_ID and identity.model_sha256==R3_PRIMARY_DIGIT_SHA
+            and canonical_sha(identity.manifest_sha256) and identity.clock_policy=="local-clock-continuity-v1")
+
+
+def parse_r3_identity(serialized):
+    try:
+        if not isinstance(serialized,str) or len(serialized)>1024:return None
+        identity=OperationalIdentity(**json.loads(serialized))
+        return identity if is_r3_primary_identity(identity) and identity.serialized==serialized else None
+    except (ValueError,TypeError):return None
+
+
 def operational_layout_supported(configuration):
     """Eight confirmed rollers in physical left-to-right descending order.
 

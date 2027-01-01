@@ -17,7 +17,7 @@ from typing import Callable
 
 from .configuration import configuration_record,load_state,reference_meta
 from .reading_store import _context,_last,_event,requires_resume,ReadingConflict,context_event_valid,last_center_event_valid,roller_event_valid
-from .operational_identity import OperationalIdentity,V2_OPERATIONAL_POLICY,operational_layout_supported
+from .operational_identity import OperationalIdentity,V2_OPERATIONAL_POLICY,operational_layout_supported,is_r3_primary_identity
 from .mqtt_settings import MqttSettingsStore,PrivateMqttSnapshot
 from .mqtt_output import (
     MqttReconciler,OutputJournal,OutputSnapshot,MeterOutput,AcceptedObservation,ReconcileResult,
@@ -46,7 +46,7 @@ def publication_snapshot(settings_store:MqttSettingsStore,
     an identity is an in-process synthetic test seam only; create_app never
     enables it. No baseline or diagnostic can become a measurement.
     """
-    if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY:
+    if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY and not is_r3_primary_identity(operational_identity):
         raise ValueError("Unreviewed operational publication policy")
     with (settings_store.connect() if connection is None else nullcontext(connection)) as db:
         if connection is None:
@@ -82,8 +82,14 @@ def publication_snapshot(settings_store:MqttSettingsStore,
                         context=_context(db,meter_id,config["revision"])
                         acquisition=context.acquisition_revision
                         last=_last(db,meter_id)
-                        provenance_ok=(operational_identity is None or (last is not None
-                            and (last.provenance==operational_identity.serialized or context_event_valid(db,last,context) or last_center_event_valid(db,last,context) or roller_event_valid(db,last,context))
+                        if is_r3_primary_identity(operational_identity):
+                            from .reading_store import r3_event_valid
+                            verified_provenance=r3_event_valid(db,last,context,operational_identity)
+                        else:
+                            verified_provenance=(last is not None and operational_identity is not None and
+                                  (last.provenance==operational_identity.serialized or context_event_valid(db,last,context)
+                                   or last_center_event_valid(db,last,context) or roller_event_valid(db,last,context)))
+                        provenance_ok=(operational_identity is None or (last is not None and verified_provenance
                             and len(last.accepted_digests)==context.frame_count
                             and _event(db.execute("SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?",
                                                   (meter_id,last.observation_id)).fetchone())==last))
@@ -134,7 +140,7 @@ class MqttRuntime:
             raise ValueError("Invalid MQTT worker schedule")
         self.settings=settings
         self.qualified=qualified
-        if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY:
+        if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY and not is_r3_primary_identity(operational_identity):
             raise ValueError("Unreviewed operational publication policy")
         if operational_identity is not None and (not callable(qualification_lease) or not callable(qualification_sample)):
             raise ValueError("Operational publication requires a revocable clock lease")
