@@ -1,5 +1,5 @@
 "use strict";
-import {orientationFrame,reprojectGeometry,pointFromClient,moveRegion,resizeRegion,
+import {orientationFrame,reprojectGeometry,pointFromClient,calibrationView,moveRegion,moveRegionGroup,templateDigitRect,resizeRegion,
   appendRegion,replaceRegion,removeRegion,reorderRegion,setDialPoint,dialCalibrationValid,regionInsideSource,jpegHeaderDimensions,coordinateUnit}
   from "./calibration-geometry.mjs";
 import {recognitionDiagnostic} from "./recognition-diagnostic.mjs";
@@ -17,7 +17,7 @@ function appUrl(path){
   return url.href;
 }
 const intentHeaders=method=>method==="GET"||method==="HEAD"?{}:{"X-WMR-Intent":"same-origin"};
-const APP_VERSION = '0.9.0';
+const APP_VERSION = '0.10.0';
 const API = "/api/v1/meters";
 const maxMillilitres = 9223372036854775807n;
 const header = document.querySelector("#header");
@@ -430,7 +430,7 @@ async function portableWizardDraft(raw,review){
     baseline_m3:review.baseline_m3,rollover_capacity_m3:value.operation.rollover_capacity_m3===null?null:canonicalDecimal(value.operation.rollover_capacity_m3),
     enabled:false,ha_included:false}});
   return {name:review.name,importCamera:{name:review.camera.name,url:review.camera.url,requires_credentials:review.camera.requires_credentials},
-    image,orientation,geometry,operation};
+    image,orientation,geometry,operation,staticAnchors:clone(value.static_anchors??[]),anchorPreview:null};
 }
 function importPortable(){
   const draft=state.wizard;
@@ -461,7 +461,7 @@ function importPortable(){
   const use=button(t("Im Assistenten übernehmen","Use in setup"),()=>{
     if(busy||!current()||!prepared)return;
     invalidateProposals(draft);cameraState.editor=null;cameraState.capture=null;
-    Object.assign(draft,prepared,{setupMode:"advanced",source_id:null,sourceRevision:null,sourceReviewRequired:false,sourceFieldConflict:null,
+    Object.assign(draft,prepared,{digitRoi:null,setupMode:"advanced",source_id:null,sourceRevision:null,sourceReviewRequired:false,sourceFieldConflict:null,
       pendingImage:null,selection:{},drawRegion:null,adoptedSuggestionIds:new Set(),rotationAnchor:null,tentative:null,
       rotationPreviewUnavailable:false,referenceError:null,confirmGeometry:false,pointerReviewed:new Set(),guidedRotationReview:false,guidedRotationReviewed:false});
     state.formError=null;closePortable(dialog);render();
@@ -490,7 +490,8 @@ function portableDocument(draft,desired){
   const {enabled,ha_included,...operation}=desired.operation;
   return {schema:1,name:desired.name,camera:{name:draft.importCamera.name.trim(),url:normalizeCameraUrl(draft.importCamera.url.trim()),
     requires_credentials:draft.importCamera.requires_credentials},reference_jpeg_base64:desired.reference_jpeg_base64,
-    orientation:desired.orientation,digits:desired.digits.map(omitId),dials:desired.dials.map(omitId),operation};
+    orientation:desired.orientation,digits:desired.digits.map(omitId),dials:desired.dials.map(omitId),operation,
+    ...(desired.static_anchors?.length?{static_anchors:desired.static_anchors}:{})};
 }
 async function finishImportedWizard(draft,desired){
   const dialog=portableModal(t("Neuen Zähler anlegen","Create new meter"));if(!dialog)return;
@@ -527,7 +528,7 @@ async function finishImportedWizard(draft,desired){
       if(confirmed.name!==desired.name||!confirmed.source_id||confirmed.source_revision!==0||
         state.meters.some(m=>m.id===confirmed.id)||cameraState.sources.some(source=>source.id===confirmed.source_id)||
         !sameOrientation(confirmed.orientation,desired.orientation)||!sameRegions(stripIds(confirmed.digits),stripIds(desired.digits))||
-        !sameRegions(stripIds(confirmed.dials),stripIds(desired.dials))||
+        !sameRegions(stripIds(confirmed.dials),stripIds(desired.dials))||!sameAnchorRects(confirmed.static_anchors,desired.static_anchors)||
         Object.entries(desired.operation).some(([k,v])=>confirmed.operation[k]!==v)||
         confirmed.calibration_status!=="confirmed"||confirmed.confirmed_geometry_revision!==confirmed.geometry_revision||
         !confirmed.operation.baseline_confirmed||confirmed.operation.enabled||confirmed.operation.ha_included)throw new Error("unconfirmed import setup");
@@ -1081,7 +1082,7 @@ const clone=value=>structuredClone(value);
 const sameOrientation=(a,b)=>a.quarter_turns===b.quarter_turns&&a.fine_millidegrees===b.fine_millidegrees;
 function calibrationEntry(id){
   if(!calibrationEntries.has(id))calibrationEntries.set(id,{id,loaded:false,loading:false,config:null,image:null,pendingImage:null,
-    name:"",orientation:defaultOrientation(),geometry:emptyGeometry(),operation:defaultOperation(),selection:{},dirty:{},referenceError:null});
+    name:"",orientation:defaultOrientation(),geometry:emptyGeometry(),staticAnchors:[],operation:defaultOperation(),selection:{},dirty:{},referenceError:null});
   return calibrationEntries.get(id);
 }
 function activeConfiguration(id){return state.page==="meter"&&state.tab==="config"&&state.record?.id===id;}
@@ -1133,8 +1134,8 @@ function configurationRecord(value,id){
     if(!ref||!/^([0-9a-f]{64})$/.test(ref.digest)||!Number.isInteger(ref.width)||!Number.isInteger(ref.height)||
       ref.width<1||ref.height<1||ref.width>4096||ref.height>4096||ref.width*ref.height>4000000)throw new Error("invalid reference identity");
     const frame=orientationFrame(ref,value.orientation);
-    if(!draftRegionsValid(value,"digits",frame)||!draftRegionsValid(value,"dials",frame))throw new Error("invalid region response");
-  }else if(value.digits.length||value.dials.length)throw new Error("regions without a reference");
+    if(!draftRegionsValid(value,"digits",frame)||!draftRegionsValid(value,"dials",frame)||!anchorRectsValid(value.static_anchors??[],frame))throw new Error("invalid region response");
+  }else if(value.digits.length||value.dials.length||value.static_anchors?.length)throw new Error("regions without a reference");
   else orientationFrame({width:1,height:1},value.orientation);
   return value;
 }
@@ -1151,9 +1152,10 @@ function applyCalibration(entry,config,changed=null){invalidateProposals(entry);
   if(!keep("reference")){entry.orientation=clone(config.orientation);entry.pendingImage=null;entry.tentative=null;entry.rotationPreviewUnavailable=false;}
   if(changed==="reference"||!keep("digits"))entry.geometry.digits=clone(config.digits);
   if(changed==="reference"||!keep("dials"))entry.geometry.dials=clone(config.dials);
+  if(changed==="reference"||changed==="source"||!keep("static_anchors")){entry.staticAnchors=clone(config.static_anchors??[]);entry.anchorPreview=null;}
   if(!keep("operation"))entry.operation=operationFromConfig(config);
   if(changed===null)entry.dirty={};else delete entry.dirty[changed];
-  if(changed==="reference"){delete entry.dirty.digits;delete entry.dirty.dials;entry.adoptedSuggestionIds=new Set();}else if(changed==="digits"||changed==="dials"){for(const region of config[changed])entry.adoptedSuggestionIds?.delete(region.id);}else if(changed==="confirm")entry.adoptedSuggestionIds=new Set();
+  if(changed==="reference"){delete entry.dirty.static_anchors;entry.digitRoi=null;delete entry.dirty.digits;delete entry.dirty.dials;entry.adoptedSuggestionIds=new Set();}else if(changed==="digits"||changed==="dials"){for(const region of config[changed])entry.adoptedSuggestionIds?.delete(region.id);}else if(changed==="confirm")entry.adoptedSuggestionIds=new Set();
   if(!config.reference||old?.reference?.digest!==config.reference.digest)entry.image=null;
   entry.config=config;entry.referenceError=null;entry.loaded=true;
   if(!keepAssignment){cameraState.choices.set(config.id,config.source_id);entry.sourceRevision=config.source_revision;entry.sourceReviewRequired=false;entry.assignmentEdited=false;}if(changed==="source"||changed===null){entry.sourceFieldConflict=null;entry.sourceConfigConflict=false;}if(entry.nameEdited||entry.assignmentEdited)entry.dirty.source=true;else delete entry.dirty.source;
@@ -1188,6 +1190,7 @@ async function saveCalibrationStep(record,entry,body,message){
     if(body.step==="source"&&(("name" in body&&update.name!==body.name)||("source_id" in body&&(update.source_id!==body.source_id||update.source_revision!==body.source_revision))))throw new Error("source not confirmed");
     if(body.step==="reference"&&!sameOrientation(update.orientation,body.orientation))throw new Error("orientation not confirmed");
     if(["digits","dials"].includes(body.step)&&!sameRegions(update[body.step],body[body.step]))throw new Error("regions not confirmed");
+    if(body.step==="static_anchors"&&!sameAnchorRects(update.static_anchors,body.static_anchors))throw new Error("anchors not confirmed");
     if(body.step==="operation"&&(Object.entries(body.operation).some(([k,v])=>update.operation[k]!==v)||
       (body.confirm_baseline&&!update.operation.baseline_confirmed)))throw new Error("operation not confirmed");
     applyCalibration(entry,update,body.step);
@@ -1252,11 +1255,12 @@ function proposalContext(entry){
   return {image,rawDigest:stored?config.reference.digest:image.etag?.slice(1,-1)??null,
     orientation:clone(entry.orientation),configRevision:config?.revision??null,
     geometryRevision:config?.geometry_revision??null,sourceRevision:entry.sourceRevision??null,
-    sourceId,stored};
+    sourceId,stored,digitRoi:entry.digitRoi?clone(entry.digitRoi):null,
+    wheelCount:entry.digitRoi?(guidedSetup(entry)?guidedCount(entry):(entry.proposalWheelCount??Math.max(1,entry.geometry.digits.length||8))):null};
 }
 function sameProposalContext(a,b){
   return !!a&&!!b&&a.image===b.image&&a.rawDigest===b.rawDigest&&sameOrientation(a.orientation,b.orientation)&&
-    a.configRevision===b.configRevision&&a.geometryRevision===b.geometryRevision&&a.sourceRevision===b.sourceRevision&&a.sourceId===b.sourceId&&a.stored===b.stored;
+    a.configRevision===b.configRevision&&a.geometryRevision===b.geometryRevision&&a.sourceRevision===b.sourceRevision&&a.sourceId===b.sourceId&&a.stored===b.stored&&sameAnchorRects(a.digitRoi?[a.digitRoi]:[],b.digitRoi?[b.digitRoi]:[])&&a.wheelCount===b.wheelCount;
 }
 function proposalEntryActive(entry){
   return state.page==="wizard"?state.wizard===entry:activeConfiguration(entry.id);
@@ -1277,6 +1281,7 @@ function proposalResponse(value,context,frame){
   if(!ref||!digest(ref.raw_digest)||!digest(ref.upright_digest)||(context.rawDigest&&ref.raw_digest!==context.rawDigest)||
     !ref.orientation||!sameOrientation(ref.orientation,context.orientation)||
     ref.revision!==(context.stored?context.configRevision:null)||ref.geometry_revision!==(context.stored?context.geometryRevision:null)||
+    (context.digitRoi&&(!sameAnchorRects([ref.digit_roi],[context.digitRoi])||ref.wheel_count!==context.wheelCount))||
     !["provisional","partial_or_unknown","manual"].includes(value.status)||!Array.isArray(value.regions)||value.regions.length>64||
     !Array.isArray(value.reasons)||value.reasons.length>64||value.reasons.some(r=>typeof r!=="string"||r.length>80))throw new Error("invalid proposal response");
   const counts={digit:0,dial:0};
@@ -1291,7 +1296,7 @@ function proposalResponse(value,context,frame){
     return {key:r.kind+":"+index,index,kind:r.kind,rect:clone(r.rect),center:c?clone(c):null};
   });
   if(value.status==="manual"&&regions.length)throw new Error("manual result has regions");
-  return {status:value.status,regions};
+  return {status:value.status,regions,assisted:value.reasons.includes("assisted_equal_grid")};
 }
 async function requestProposals(entry){
   const context=proposalContext(entry),frame=currentFrame(entry);
@@ -1308,10 +1313,11 @@ async function requestProposals(entry){
     const path=context.stored?meterUrl(entry.id)+"/proposals":"/api/v1/proposals";
     const body=context.stored?{expected_revision:context.configRevision,reference_digest:context.rawDigest,orientation:context.orientation}:
       {reference_jpeg_base64:base64Image(context.image),orientation:context.orientation};
+    if(context.digitRoi){body.digit_roi=context.digitRoi;body.wheel_count=context.wheelCount;}
     const value=await request(path,"POST",body,controller.signal);
     if(entry.proposals!==proposal||!sameProposalContext(context,proposalContext(entry))||!proposalEntryActive(entry))return;
     const parsed=proposalResponse(value,context,frame);
-    proposal.status=parsed.status;proposal.regions=parsed.regions;
+    proposal.status=parsed.status;proposal.regions=parsed.regions;proposal.assisted=parsed.assisted;
   }catch(error){
     if(controller.signal.aborted||entry.proposals!==proposal||!sameProposalContext(context,proposalContext(entry))||!proposalEntryActive(entry))return;
     proposal.status=error.status===409?"stale":error.status===429?"busy":error.status===408?"timeout":"error";
@@ -1334,6 +1340,7 @@ function proposalMessage(entry){
   if(result.status==="stale")return t("Referenz oder Konfiguration geändert. Neu laden und erneut prüfen.","Reference or configuration changed. Reload and review before retrying.");
   if(result.status==="error")return t("Vorschläge konnten nicht erstellt werden. Manuelle Bereiche bleiben möglich.","Unable to generate suggestions. Add regions manually.");
   if(!result.regions.length)return t("Keine verlässlichen Vorschläge. Bereiche manuell hinzufügen.","No reliable suggestions. Add regions manually.");
+  if(result.assisted)return t("Vorläufiges gleichmäßiges Raster (kein erkannter Ziffernbereich). Jede Position und Größe vor der Bestätigung prüfen.","Tentative equal grid (not detected digit boundaries). Review every position and size before confirming.");
   const number=availableProposals(entry).length;
   if(number===0)return t("Alle Vorschläge geprüft. Weitere Bereiche können manuell ergänzt werden.","All suggestions reviewed. Add more regions manually if needed.");return number+" "+(number===1?t("vorläufiger Vorschlag. Bereich prüfen.","tentative suggestion. Review the region."):t("vorläufige Vorschläge. Jeden Bereich prüfen.","tentative suggestions. Review every region."))+
     (result.status==="partial_or_unknown"?" "+t("Es können Bereiche fehlen.","Some regions may be missing."):"");
@@ -1367,7 +1374,7 @@ function proposalControls(entry,kind=null){
   const trigger=button(t("Vorschläge","Suggest regions"),()=>requestProposals(entry),{className:"proposal-trigger"});
   const status=paragraph("","muted small proposal-status");status.setAttribute("role","status");
   const list=element("div",{className:"proposal-list"});
-  panel.append(trigger,status,list);
+  panel.append(trigger);if(kind==="digits")panel.append(digitStripPanel(entry));panel.append(status,list);
   panel.refreshProposalPanel=()=>{
     const result=activeProposals(entry),available=availableProposals(entry,kind);
     trigger.disabled=state.mutation||!!entry.referenceLoading||!!entry.referenceError||!currentImage(entry)||result?.status==="loading";
@@ -1388,12 +1395,77 @@ function refreshProposalViews(entry){
   document.querySelectorAll(".proposal-panel").forEach(panel=>panel.refreshProposalPanel?.());
   document.querySelectorAll(".calibration-canvas").forEach(svg=>svg.refreshProposals?.());
 }
-function hasDirtyRegions(entry){return !!(entry.config&&(entry.dirty.digits||entry.dirty.dials));}
+function sameAnchorRects(a=[],b=[]){
+  return Array.isArray(a)&&Array.isArray(b)&&a.length===b.length&&a.every((r,i)=>r&&b[i]&&["x","y","width","height"].every(k=>r[k]===b[i][k]));
+}
+function anchorRectsValid(rows,frame){return Array.isArray(rows)&&rows.length<=4&&rows.every(r=>regionRectValid(r,frame));}
+function dragRectImage(entry,rectangles,onDraw,label,{insideSource=false,disabled=false}={}){
+  const image=currentImage(entry),frame=currentFrame(entry);
+  if(!image||!frame)return paragraph(t("Referenz fehlt.","Reference missing."),"muted small");
+  const svg=svgElement("svg",{class:"roi-selection-canvas",viewBox:"0 0 "+frame.width+" "+frame.height,role:"img","aria-label":label});
+  svg.append(svgElement("g",{transform:"matrix("+frame.matrix.join(" ")+")"},svgElement("image",{href:image.dataUrl,x:0,y:0,width:image.width,height:image.height,preserveAspectRatio:"none"})));
+  const layer=svgElement("g",{"aria-hidden":"true"});svg.append(layer);
+  const paint=(draft=null)=>{layer.replaceChildren();for(const rect of [...rectangles,...(draft?[draft]:[])])layer.append(svgElement("rect",{x:rect.x/coordinateUnit*frame.width,y:rect.y/coordinateUnit*frame.height,width:rect.width/coordinateUnit*frame.width,height:rect.height/coordinateUnit*frame.height,class:"selection-region"}));};
+  paint();let gesture=null;
+  const point=(e,clampOutside=false)=>pointFromClient({x:e.clientX,y:e.clientY},svg.getBoundingClientRect(),frame,{clampOutside});
+  const preview=p=>({x:Math.min(gesture.start.x,p.x),y:Math.min(gesture.start.y,p.y),width:Math.abs(gesture.start.x-p.x),height:Math.abs(gesture.start.y-p.y)});
+  svg.addEventListener("pointerdown",e=>{if(disabled||state.mutation||!e.isPrimary||e.button!==0||gesture)return;const start=point(e);if(!start)return;gesture={start,id:e.pointerId};svg.setPointerCapture(e.pointerId);e.preventDefault();});
+  svg.addEventListener("pointermove",e=>{if(gesture?.id!==e.pointerId)return;const p=point(e,true);if(p)paint(preview(p));});
+  const finish=(e,commit)=>{if(gesture?.id!==e.pointerId)return;const p=point(e,true),rect=p?preview(p):null;gesture=null;if(svg.hasPointerCapture(e.pointerId))svg.releasePointerCapture(e.pointerId);if(commit&&regionRectValid(rect,frame)&&(!insideSource||regionInsideSource({rect},frame)))onDraw(rect);else paint();};
+  svg.addEventListener("pointerup",e=>finish(e,true));svg.addEventListener("pointercancel",e=>finish(e,false));svg.addEventListener("lostpointercapture",e=>finish(e,false));
+  return svg;
+}
+function digitStripPanel(entry){
+  const details=element("details",{className:"roi-selection-panel",open:entry.roiPanelOpen===true});details.addEventListener("toggle",()=>{entry.roiPanelOpen=details.open;});
+  const count=guidedSetup(entry)?guidedCount(entry):(entry.proposalWheelCount??Math.max(1,entry.geometry.digits.length||8));
+  const valid=Number.isInteger(count)&&count>=1&&count<=19;
+  const draw=rect=>{entry.roiPanelOpen=true;entry.digitRoi=rect;invalidateProposals(entry);render();};
+  details.append(element("summary",{},t("Nur Ziffernstreifen vorschlagen","Suggest digit strip only")),
+    paragraph(t("Ziehe einen waagerechten Rahmen um alle Walzen einschließlich der Zwischenräume. Die Höhe bestimmt die zunächst gleiche Walzenhöhe. Danach Vorschläge prüfen.","Draw a horizontal rectangle around every wheel and its gaps. Height determines the initial equal wheel height. Then review suggestions."),"small muted"),
+    dragRectImage(entry,entry.digitRoi?[entry.digitRoi]:[],draw,t("Ziffernstreifen markieren","Draw digit strip"),{insideSource:true}),
+    element("label",{},t("Anzahl Walzen","Wheel count"),guidedSetup(entry)?element("strong",{},String(count)):element("input",{type:"number",min:1,max:19,step:1,value:count,onChange:e=>{entry.proposalWheelCount=Number(e.target.value);invalidateProposals(entry);render();}})),
+    element("div",{className:"source-actions"},button(t("Vorschläge im markierten Bereich","Suggest marked strip"),()=>requestProposals(entry),{disabled:!entry.digitRoi||!valid||state.mutation}),button(t("Markierung entfernen","Clear selection"),()=>{entry.digitRoi=null;invalidateProposals(entry);render();},{disabled:!entry.digitRoi||state.mutation})));
+  return details;
+}
+function anchorPreviewKey(entry){return JSON.stringify([entry.orientation,entry.geometry,entry.staticAnchors??[],entry.config?.revision??null]);}
+function anchorPreviewReady(entry){const p=entry.anchorPreview;return !!(p?.ready&&p.key===anchorPreviewKey(entry)&&p.image===currentImage(entry));}
+async function testStaticAnchors(entry){
+  const context=proposalContext(entry),key=anchorPreviewKey(entry);
+  if(!context||state.mutation||entry.anchorPreview?.loading)return;
+  entry.anchorPreview={key,image:context.image,loading:true};render();
+  try{
+    const path=context.stored?meterUrl(entry.id)+"/proposals":"/api/v1/proposals";
+    const body=context.stored?{expected_revision:context.configRevision,reference_digest:context.rawDigest,orientation:context.orientation}:{reference_jpeg_base64:base64Image(context.image),orientation:context.orientation};
+    body.anchor_preview={digits:entry.geometry.digits,dials:entry.geometry.dials,static_anchors:entry.staticAnchors??[]};
+    const response=await request(path,"POST",body),ref=response?.reference,p=response?.anchor_preview;
+    if(!proposalEntryActive(entry)||key!==anchorPreviewKey(entry)||context.image!==currentImage(entry))return;
+    if(!p||typeof p.ready!=="boolean"||!Number.isInteger(p.static_samples)||p.static_samples<0||p.static_samples>448||typeof p.reason!=="string"||!ref||!sameOrientation(ref.orientation,context.orientation)||(context.rawDigest&&ref.raw_digest!==context.rawDigest)||ref.revision!==(context.stored?context.configRevision:null)||ref.geometry_revision!==(context.stored?context.geometryRevision:null))throw new Error("invalid anchor preview");
+    entry.anchorPreview={...p,key,image:context.image};
+  }catch{if(key===anchorPreviewKey(entry)&&context.image===currentImage(entry))entry.anchorPreview={key,image:context.image,ready:false};}
+  finally{if(proposalEntryActive(entry))render();}
+}
+function staticAnchorPanel(entry,wizard,record){
+  const rows=entry.staticAnchors??[],frame=currentFrame(entry),blocked=!!(entry.config&&(entry.dirty.reference||entry.dirty.digits||entry.dirty.dials));
+  const setRows=items=>{entry.anchorPanelOpen=true;entry.staticAnchors=items;entry.anchorPreview=null;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;if(entry.dirty)entry.dirty.static_anchors=!sameAnchorRects(items,entry.config.static_anchors??[]);render();};
+  const details=element("details",{className:"roi-selection-panel",open:entry.anchorPanelOpen===true||rows.length>0&&entry.anchorPanelOpen!==false});details.addEventListener("toggle",()=>{entry.anchorPanelOpen=details.open;});
+  const p=entry.anchorPreview,ready=anchorPreviewReady(entry);
+  const contents=element("div",{},element("summary",{},t("Statische Ausrichtungsanker (optional)","Static alignment anchors (optional)")),paragraph(t("Standardmäßig wird das gesamte statische Bild verwendet. Markiere nur dauerhaft unveränderliche, strukturreiche Bereiche, möglichst zwei breite und verteilte Flächen. Glanz, bewegliche Walzen und Rotationsränder liefern keine Anker. Kleine Flächen können die Ausrichtung verschlechtern.","By default the full static image is used. Mark only permanent textured areas, preferably two wide and distributed areas. Glare, moving wheels and rotation padding are not anchors. Small patches can worsen alignment."),"small muted"),
+    blocked?paragraph(t("Speichere zuerst Referenz und Ziffern-/Zeigerbereiche.","Save the reference and digit/dial regions first."),"notice"):null,
+    dragRectImage(entry,rows,rect=>{if(rows.length<4)setRows([...rows,rect]);},t("Statische Anker markieren","Draw static anchors"),{disabled:blocked||rows.length>=4}),
+    paragraph(rows.length?rows.length+" "+t("Anker markiert","anchors selected"):t("Automatische Ausrichtung (keine Anker)","Automatic alignment (no anchors)"),"small muted"),
+    element("div",{className:"source-actions"},button(t("Letzten entfernen","Remove last"),()=>setRows(rows.slice(0,-1)),{disabled:blocked||!rows.length||state.mutation}),button(t("Automatische Ausrichtung verwenden","Use automatic alignment"),()=>setRows([]),{disabled:blocked||!rows.length||state.mutation}),
+      button(t("Anker am Referenzbild prüfen","Check anchors on reference"),()=>testStaticAnchors(entry),{disabled:blocked||!rows.length||!completeGeometryValid(entry.geometry,frame)||state.mutation||p?.loading})),
+    p?.loading?paragraph(t("Statische Struktur wird geprüft…","Checking static texture…"),"muted small"):rows.length?paragraph(ready?t("Referenz und kleine Testverschiebung bestanden: ","Reference and small test shift passed: ")+p.static_samples+" "+t("statische Punkte. Live-Messungen weiterhin prüfen.","static samples. Check live readings too."):p?t("Anker nicht eindeutig oder Vorschau veraltet. Breitere, verteilte Flächen markieren und erneut prüfen.","Anchors ambiguous or preview expired. Mark wider distributed areas and check again."):t("Vor dem Speichern oder Anlegen Anker prüfen.","Check anchors before saving or creating."),ready?"notice":"muted small"):null,
+    wizard?null:element("div",{className:"source-actions"},button(t("Anker speichern","Save anchors"),()=>saveCalibrationStep(record,entry,{step:"static_anchors",static_anchors:rows},t("Anker gespeichert. Geometrie erneut bestätigen.","Anchors saved. Confirm geometry again.")),{disabled:blocked||!entry.dirty.static_anchors||!!rows.length&&!ready||state.mutation||state.uncertainSaves.has(record.id)}),button(t("Änderungen verwerfen","Discard changes"),()=>{setRows(clone(entry.config.static_anchors??[]));},{disabled:!entry.dirty.static_anchors||state.mutation})));
+  details.append(...contents.childNodes);
+  return details;
+}
+function hasDirtyRegions(entry){return !!(entry.config&&(entry.dirty.digits||entry.dirty.dials||entry.dirty.static_anchors));}
 function markReferenceDraft(entry,img){
   if(hasDirtyRegions(entry)){entry.referenceError="save_regions_first";return false;}
   const same=currentImage(entry)?.dataUrl===img.dataUrl;
   if(same){if(entry.pendingImage?.cameraOrigin&&!img.cameraOrigin){invalidateProposals(entry);entry.pendingImage={...img};entry.referenceError=null;return true;}entry.referenceError=null;return false;}
-  invalidateProposals(entry);entry.adoptedSuggestionIds=new Set();entry.pendingImage=img;entry.referenceError=null;entry.orientation=defaultOrientation();
+  invalidateProposals(entry);entry.digitRoi=null;entry.staticAnchors=[];entry.anchorPreview=null;entry.adoptedSuggestionIds=new Set();entry.pendingImage=img;entry.referenceError=null;entry.orientation=defaultOrientation();
   entry.rotationAnchor=null;entry.tentative=null;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.pointerReviewed?.clear();
   if(entry.dirty)entry.dirty.reference=true;
   else{entry.geometry=emptyGeometry();entry.selection={};entry.pointerReviewed?.clear();entry.guidedRotationReview=false;entry.guidedRotationReviewed=false;}
@@ -1401,7 +1473,7 @@ function markReferenceDraft(entry,img){
 }
 function discardReferenceDraft(entry){
   if(!entry.config||state.mutation||entry.referenceLoading)return;
-  invalidateProposals(entry);entry.pendingImage=null;entry.orientation=clone(entry.config.orientation);entry.tentative=null;entry.rotationPreviewUnavailable=false;
+  invalidateProposals(entry);entry.digitRoi=null;entry.staticAnchors=clone(entry.config.static_anchors??[]);entry.anchorPreview=null;entry.pendingImage=null;entry.orientation=clone(entry.config.orientation);entry.tentative=null;entry.rotationPreviewUnavailable=false;
   entry.referenceError=null;delete entry.dirty.reference;render();
 }
 function discardRegionDraft(entry,kind){
@@ -1466,7 +1538,7 @@ function rotateDraft(entry,quarter,fine){
         assignGuidedPlaces(entry);entry.guidedRotationReview=true;entry.guidedRotationReviewed=false;
       }
     }
-    invalidateProposals(entry);entry.orientation=next;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.pointerReviewed?.clear();entry.referenceError=null;return true;
+    invalidateProposals(entry);entry.digitRoi=null;entry.anchorPreview=null;entry.staticAnchors=entry.config&&!entry.pendingImage&&sameOrientation(next,entry.config.orientation)?clone(entry.config.static_anchors??[]):[];entry.orientation=next;entry.confirmGeometry=false;entry.operation.confirmBaseline=false;entry.pointerReviewed?.clear();entry.referenceError=null;return true;
   }catch{entry.referenceError="rotation_bounds";return false;}
 }
 function referenceGeometry(entry){
@@ -1490,16 +1562,25 @@ function svgElement(tag,attrs={},...children){
 function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
   const image=currentImage(entry),frame=currentFrame(entry);
   if(!image||!frame)return element("div",{className:"image-panel"},paragraph(entry.config?.reference?t("Referenzbild nicht verfügbar.","Reference image unavailable."):t("Kein Referenzbild gespeichert.","No reference image stored."),"muted"));
-  const svg=svgElement("svg",{class:"calibration-canvas",viewBox:"0 0 "+frame.width+" "+frame.height,role:editable?"group":"img",
-    "aria-label":t("Referenzbild","Reference image")});
+  const interactive=editable||reference,scope=reference?"reference":kind;
+  const viewState=interactive?((entry.previewViews??={})[scope]??={zoom:1,cx:coordinateUnit/2,cy:coordinateUnit/2,mode:""}):{};
+  let view=calibrationView(frame,viewState);
+  const svg=svgElement("svg",{class:"calibration-canvas",viewBox:[view.x,view.y,view.width,view.height].join(" "),role:editable?"group":"img",
+    "aria-label":t("Referenzbild","Reference image"),...(interactive?{tabindex:"0"}:{})});
   svg.append(svgElement("g",{transform:"matrix("+frame.matrix.join(" ")+")"},svgElement("image",{href:image.dataUrl,x:0,y:0,width:image.width,height:image.height,preserveAspectRatio:"none"})));
-  if(reference&&entry.alignmentGuides!==false){
-    const grid=svgElement("g",{class:"alignment-guides","aria-hidden":"true"});
-    for(const fraction of [1/8,2/8,3/8,4/8,5/8,6/8,7/8]){
-      grid.append(svgElement("line",{x1:0,x2:frame.width,y1:frame.height*fraction,y2:frame.height*fraction}),svgElement("line",{x1:frame.width*fraction,x2:frame.width*fraction,y1:0,y2:frame.height}));
+  const grid=reference&&entry.alignmentGuides!==false?svgElement("g",{class:"alignment-guides","aria-hidden":"true"}):null;
+  function paintGuides(){
+    if(!grid)return;
+    grid.replaceChildren();
+    const step=coordinateUnit/8,shift=value=>((value??0)%step+step)%step;
+    for(let i=0;i<8;i++){
+      const x=(i*step+shift(viewState.guideX))/coordinateUnit*frame.width,y=(i*step+shift(viewState.guideY))/coordinateUnit*frame.height;
+      if(x>0)grid.append(svgElement("line",{x1:x,x2:x,y1:0,y2:frame.height}));
+      if(y>0)grid.append(svgElement("line",{x1:0,x2:frame.width,y1:y,y2:y}));
     }
-    svg.append(grid);
   }
+  if(grid){paintGuides();svg.append(grid);}
+  else if(viewState.mode==="guides")viewState.mode="";
   const proposalsLayer=svgElement("g",{class:"proposal-overlay","aria-hidden":"true"});if(reference||editable)svg.append(proposalsLayer);const layer=svgElement("g",{class:"calibration-overlay"});
   svg.append(layer);
   const px=(p)=>({x:p.x/coordinateUnit*frame.width,y:p.y/coordinateUnit*frame.height});
@@ -1509,14 +1590,14 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
       const top=px(r.rect);
       proposalsLayer.append(svgElement("rect",{x:top.x,y:top.y,width:r.rect.width/coordinateUnit*frame.width,height:r.rect.height/coordinateUnit*frame.height,
         class:"proposal-box","data-proposal-kind":r.kind}));
-      if(r.center){const p=px(r.center);proposalsLayer.append(svgElement("circle",{cx:p.x,cy:p.y,r:Math.max(frame.width,frame.height)*.008,class:"proposal-center"}));}
+      if(r.center){const p=px(r.center);proposalsLayer.append(svgElement("circle",{cx:p.x,cy:p.y,r:Math.max(frame.width,frame.height)*.008/view.zoom,class:"proposal-center"}));}
     }
   }
   if(reference||editable){paintProposals();svg.refreshProposals=paintProposals;}
   const selected=()=>entry.selection[kind];
   function paint(override=null){
     layer.replaceChildren();
-    const geometry=reference?referenceGeometry(entry):entry.geometry;
+    const geometry=reference?referenceGeometry(entry):Array.isArray(override)?{...entry.geometry,[kind]:override}:entry.geometry;
     const kinds=kind?[kind]:["digits","dials"];
     for(const k of kinds)for(const original of geometry[k]){
       const r=override?.id===original.id?override:original,rect=r.rect;
@@ -1532,39 +1613,108 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
       if(k==="dials"){
         const c=px(r.center),z=px(r.zero);
         layer.append(svgElement("line",{x1:c.x,y1:c.y,x2:z.x,y2:z.y,class:"dial-zero"}));
-        for(const [point,p] of [["center",c],["zero",z]])layer.append(svgElement("circle",{cx:p.x,cy:p.y,r:Math.max(frame.width,frame.height)*.008,class:"dial-point"+(editable&&isSelected?" editable":""),
+        for(const [point,p] of [["center",c],["zero",z]])layer.append(svgElement("circle",{cx:p.x,cy:p.y,r:Math.max(frame.width,frame.height)*.008/view.zoom,class:"dial-point"+(editable&&isSelected?" editable":""),
           ...(editable&&isSelected?{"data-region-id":r.id,"data-gesture":point}:{} )}));
       }
-      if(isSelected)layer.append(svgElement("rect",{x:top.x+w-frame.width*.009,y:top.y+h-frame.height*.009,width:frame.width*.018,height:frame.height*.018,class:"roi-resize","data-region-id":r.id,"data-gesture":"resize"}));
+      if(isSelected)layer.append(svgElement("rect",{x:top.x+w-frame.width*.009/view.zoom,y:top.y+h-frame.height*.009/view.zoom,width:frame.width*.018/view.zoom,height:frame.height*.018/view.zoom,class:"roi-resize","data-region-id":r.id,"data-gesture":"resize"}));
     }
   }
   paint();
-  if(editable){
+  let toolbar=null;
+  if(interactive){
     let gesture=null;
-    const clientPoint=(event,clampOutside=false)=>pointFromClient({x:event.clientX,y:event.clientY},svg.getBoundingClientRect(),frame,{clampOutside});
+    // Bounding box excludes CSS border so normalized coordinates correspond to
+    // the SVG viewport, not outer CSS box; the viewBox still includes padding.
+    const clientPoint=(event,clampOutside=false,box=view)=>{
+      const outer=svg.getBoundingClientRect(),css=getComputedStyle(svg);
+      const l=parseFloat(css.borderLeftWidth)||0,r=parseFloat(css.borderRightWidth)||0;
+      const t=parseFloat(css.borderTopWidth)||0,b=parseFloat(css.borderBottomWidth)||0;
+      return pointFromClient({x:event.clientX,y:event.clientY},{left:outer.left+l,top:outer.top+t,width:outer.width-l-r,height:outer.height-t-b},frame,{clampOutside,view:box});
+    };
+    const zoomLabel=element("output",{className:"calibration-zoom-value","aria-live":"polite"},"100%");
+    const zoomIn=button("+",()=>setZoom(Math.min(8,view.zoom*2)),{"aria-label":t("Bild vergr\u00f6\u00dfern","Zoom in"),title:t("Bild vergr\u00f6\u00dfern","Zoom in")});
+    const zoomOut=button("\u2212",()=>setZoom(Math.max(1,view.zoom/2)),{"aria-label":t("Bild verkleinern","Zoom out"),title:t("Bild verkleinern","Zoom out")});
+    const reset=button(t("Ganzes Bild","Fit image"),()=>{viewState.mode="";updateView({zoom:1,cx:coordinateUnit/2,cy:coordinateUnit/2});});
+    const pan=button(t("Bild verschieben","Pan image"),()=>toggleMode("pan"),{"aria-pressed":"false"});
+    const moveAll=editable&&kind==="digits"?button(t("Ziffernraster verschieben","Move digit grid"),()=>toggleMode("group"),{"aria-pressed":"false"}):null;
+    const moveGuides=grid?button(t("Hilfsraster verschieben","Move alignment guides"),()=>toggleMode("guides"),{"aria-pressed":"false"}):null;
+    const resetGuides=grid?button(t("Hilfsraster zur\u00fccksetzen","Reset alignment guides"),()=>{viewState.guideX=0;viewState.guideY=0;paintGuides();}):null;
+    const hint=paragraph("", "muted small calibration-mode-hint");
+    function updateControls(){
+      zoomLabel.textContent=Math.round(view.zoom*100)+"%";
+      zoomIn.disabled=state.mutation||view.zoom>=8;zoomOut.disabled=state.mutation||view.zoom<=1;
+      reset.disabled=state.mutation||view.zoom===1&&viewState.mode!=="pan";
+      pan.disabled=state.mutation||view.zoom===1;
+      if(view.zoom===1&&viewState.mode==="pan")viewState.mode="";
+      if(moveAll)moveAll.disabled=state.mutation||!entry.geometry.digits.length;
+      if(moveGuides)moveGuides.disabled=state.mutation;if(resetGuides)resetGuides.disabled=state.mutation;
+      for(const [control,mode] of [[pan,"pan"],[moveAll,"group"],[moveGuides,"guides"]])control?.setAttribute("aria-pressed",String(viewState.mode===mode));
+      svg.setAttribute("data-view-mode",viewState.mode||"edit");
+      hint.textContent=viewState.mode==="pan"?t("Bild ziehen oder Pfeiltasten verwenden. Markierungen bleiben unver\u00e4ndert.","Drag the image or use arrow keys. Regions stay unchanged."):
+        viewState.mode==="group"?t("Ziehen oder Pfeiltasten: alle Ziffernbereiche gemeinsam verschieben.","Drag or use arrow keys to move all digit regions together."):
+        viewState.mode==="guides"?t("Ziehen oder Pfeiltasten: nur das Hilfsraster verschieben.","Drag or use arrow keys to move the alignment guides only."):"";
+      hint.hidden=!hint.textContent;
+    }
+    function updateView(next){
+      view=calibrationView(frame,{...viewState,...next});Object.assign(viewState,{zoom:view.zoom,cx:view.cx,cy:view.cy});
+      svg.setAttribute("viewBox",[view.x,view.y,view.width,view.height].join(" "));paintProposals();paint();updateControls();
+    }
+    function setZoom(z){
+      const active=editable&&entry.geometry[kind].find(r=>r.id===selected());
+      const rect=active?.rect,firstZoom=view.zoom===1&&z>1&&rect&&[rect.x,rect.y,rect.width,rect.height].every(Number.isFinite);
+      updateView({zoom:z,...(firstZoom?{cx:rect.x+rect.width/2,cy:rect.y+rect.height/2}:{})});
+    }
+    function toggleMode(mode){
+      viewState.mode=viewState.mode===mode?"":mode;
+      if(viewState.mode&&editable)entry.drawRegion=null;
+      updateControls();
+      // The manual-mark control can be activated again independently.
+      if(editable){render();document.querySelector(".calibration-canvas[data-view-mode]")?.focus();}else svg.focus();
+    }
+    toolbar=element("div",{className:"calibration-viewport-tools"},
+      element("div",{className:"calibration-viewport-actions","aria-label":t("Bildansicht","Image viewport"),role:"group"},zoomOut,zoomLabel,zoomIn,reset,pan,moveAll,moveGuides,resetGuides),hint);
+    updateControls();
+    const startGesture=(event,details)=>{gesture={id:event.pointerId,...details};svg.setPointerCapture(event.pointerId);event.preventDefault();};
+    const createPreview=(g,point)=>{
+      if(g.template){const rect=templateDigitRect(g.template,point.x);return rect?{rect,exponent:nextRegionExponent(entry,kind)}:null;}
+      return {rect:{x:Math.min(g.start.x,point.x),y:Math.min(g.start.y,point.y),width:Math.abs(point.x-g.start.x),height:Math.abs(point.y-g.start.y)},exponent:nextRegionExponent(entry,kind)};
+    };
+    const paintCreation=preview=>{
+      paint();if(!preview)return;const rect=preview.rect,top=px(rect);
+      layer.append(svgElement("rect",{x:top.x,y:top.y,width:rect.width/coordinateUnit*frame.width,height:rect.height/coordinateUnit*frame.height,class:"roi-box selected"}));
+    };
     svg.addEventListener("pointerdown",event=>{
       if(!event.isPrimary||event.button!==0||state.mutation||gesture)return;
       const target=event.target.closest("[data-region-id]"),start=clientPoint(event);
-      const region=entry.geometry[kind].find(r=>r.id===target?.getAttribute("data-region-id"));
       if(!start)return;
-      if(!region&&guidedSetup(entry)&&entry.drawRegion===kind&&entry.geometry[kind].length<guidedRegionLimit(entry,kind)){
-        gesture={id:event.pointerId,start,mode:"create",preview:null};
-        svg.setPointerCapture(event.pointerId);event.preventDefault();return;
+      if(viewState.mode==="pan"&&view.zoom>1){startGesture(event,{start,mode:"pan",view:{...view}});return;}
+      if(viewState.mode==="guides"&&grid){startGesture(event,{start,mode:"guides",guideX:viewState.guideX??0,guideY:viewState.guideY??0});return;}
+      if(!editable)return;
+      if(viewState.mode==="group"&&kind==="digits"&&entry.geometry.digits.length){startGesture(event,{start,mode:"group",regions:clone(entry.geometry.digits),preview:null});return;}
+      const region=entry.geometry[kind].find(r=>r.id===target?.getAttribute("data-region-id"));
+      if(!region&&entry.drawRegion===kind&&entry.geometry[kind].length<guidedRegionLimit(entry,kind)){
+        const template=kind==="digits"&&entry.equalDigitDraft!==false?entry.geometry.digits[0]:null;
+        startGesture(event,{start,mode:"create",preview:null,template});
+        if(template){gesture.preview=createPreview(gesture,start);paintCreation(gesture.preview);}return;
       }
       if(!region)return;
-      entry.selection[kind]=region.id;gesture={id:event.pointerId,start,region:clone(region),mode:target.getAttribute("data-gesture"),preview:null};
-      svg.setPointerCapture(event.pointerId);event.preventDefault();paint();
+      entry.selection[kind]=region.id;startGesture(event,{start,region:clone(region),mode:target.getAttribute("data-gesture"),preview:null});paint();
     });
     svg.addEventListener("pointermove",event=>{
       if(!gesture||gesture.id!==event.pointerId)return;
-      const point=clientPoint(event,true);if(!point)return;
-      const g=gesture;
+      const g=gesture,point=clientPoint(event,true,g.mode==="pan"?g.view:view);if(!point)return;
       try{
-        if(g.mode==="create"){
-          const x=Math.min(g.start.x,point.x),y=Math.min(g.start.y,point.y),width=Math.abs(point.x-g.start.x),height=Math.abs(point.y-g.start.y);
-          g.preview={rect:{x,y,width,height},exponent:0};
-          paint();const top=px(g.preview.rect);layer.append(svgElement("rect",{x:top.x,y:top.y,width:width/coordinateUnit*frame.width,height:height/coordinateUnit*frame.height,class:"roi-box selected"}));return;
+        if(g.mode==="pan"){
+          updateView({cx:g.view.cx-(point.x-g.start.x),cy:g.view.cy-(point.y-g.start.y)});return;
         }
+        if(g.mode==="guides"){
+          viewState.guideX=g.guideX+point.x-g.start.x;viewState.guideY=g.guideY+point.y-g.start.y;paintGuides();return;
+        }
+        if(g.mode==="group"){
+          const moved=moveRegionGroup(g.regions,point.x-g.start.x,point.y-g.start.y,frame);
+          if(moved){g.preview=moved;paint(moved);}return;
+        }
+        if(g.mode==="create"){g.preview=createPreview(g,point);paintCreation(g.preview);return;}
         g.preview=g.mode==="resize"?resizeRegion(g.region,point,Math.ceil(Math.max(coordinateUnit/frame.width,coordinateUnit/frame.height))):
           g.mode==="center"||g.mode==="zero"?setDialPoint(g.region,g.mode,point):moveRegion(g.region,point.x-g.start.x,point.y-g.start.y);
         paint(g.preview);
@@ -1572,26 +1722,49 @@ function canvasGeometry(entry,{kind=null,editable=false,reference=false}={}){
     });
     const finish=(event,commit)=>{
       if(!gesture||gesture.id!==event.pointerId)return;
-      const preview=gesture.preview,mode=gesture.mode;gesture=null;
+      const g=gesture,{preview,mode}=g;gesture=null;
+      if(svg.hasPointerCapture(event.pointerId))svg.releasePointerCapture(event.pointerId);
+      if(mode==="pan"){if(!commit)updateView(g.view);return;}
+      if(mode==="guides"){if(!commit){viewState.guideX=g.guideX;viewState.guideY=g.guideY;paintGuides();}return;}
       if(commit&&preview){
         if(mode==="create"){
           if(regionRectValid(preview.rect,frame)&&regionInsideSource(preview,frame)){
             const rect=preview.rect,center={x:rect.x+Math.floor(rect.width/2),y:rect.y+Math.floor(rect.height/2)};
-            const newBox={...preview,id:idForRegion(),...(kind==="dials"?{center,zero:{x:center.x,y:rect.y},direction:""}:{})};
-            entry.geometry=appendRegion(entry.geometry,kind,newBox);entry.selection[kind]=newBox.id;geometryChanged(entry,kind);
+            const newBox={...preview,id:idForRegion(),...(kind==="dials"?{center,zero:{x:center.x,y:rect.y},direction:guidedSetup(entry)?"":"cw"}:{})};
+            entry.geometry=appendRegion(entry.geometry,kind,newBox);entry.selection[kind]=newBox.id;geometryChanged(entry,kind);state.formError=null;
           }else state.formError="calibration_invalid";
+        }else if(mode==="group"){
+          if(preview.some((r,i)=>r.rect.x!==g.regions[i].rect.x||r.rect.y!==g.regions[i].rect.y)){
+            entry.geometry={...entry.geometry,[kind]:preview};geometryChanged(entry,kind);
+          }
         }else{entry.geometry=replaceRegion(entry.geometry,kind,preview);geometryChanged(entry,kind);}
       }
-      if(svg.hasPointerCapture(event.pointerId))svg.releasePointerCapture(event.pointerId);
       render();
     };
     svg.addEventListener("pointerup",event=>finish(event,true));svg.addEventListener("pointercancel",event=>finish(event,false));
     svg.addEventListener("lostpointercapture",event=>finish(event,false));
-    svg.addEventListener("keydown",event=>{const id=event.target.getAttribute("data-region-id");if(id&&(event.key==="Enter"||event.key===" ")){event.preventDefault();entry.selection[kind]=id;render();}});
-    svg.refreshGeometry=()=>paint();
+    svg.addEventListener("keydown",event=>{
+      if(state.mutation||gesture)return;
+      const id=event.target.getAttribute("data-region-id");
+      if(editable&&id&&(event.key==="Enter"||event.key===" ")){event.preventDefault();entry.selection[kind]=id;render();return;}
+      const arrows={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]},direction=arrows[event.key];
+      if(!direction||!viewState.mode)return;
+      event.preventDefault();
+      const [x,y]=direction;
+      if(viewState.mode==="pan"){updateView({cx:view.cx+x*coordinateUnit/view.zoom/8,cy:view.cy+y*coordinateUnit/view.zoom/8});return;}
+      const scale=event.shiftKey?10:1,dx=x*Math.ceil(coordinateUnit/frame.width)*scale,dy=y*Math.ceil(coordinateUnit/frame.height)*scale;
+      if(viewState.mode==="guides"){viewState.guideX=(viewState.guideX??0)+dx;viewState.guideY=(viewState.guideY??0)+dy;paintGuides();return;}
+      if(viewState.mode==="group"&&kind==="digits"){
+        const moved=moveRegionGroup(entry.geometry.digits,dx,dy,frame);
+        if(moved&&moved.some((r,i)=>r.rect.x!==entry.geometry.digits[i].rect.x||r.rect.y!==entry.geometry.digits[i].rect.y)){
+          entry.geometry={...entry.geometry,digits:moved};geometryChanged(entry,kind);render();document.querySelector(".calibration-canvas[data-view-mode=group]")?.focus();
+        }
+      }
+    });
+    if(editable)svg.refreshGeometry=()=>paint();
   }
-  return element("div",{className:"calibration-visual"},svg,
-    paragraph(frame.width+" × "+frame.height+" px · "+t("Keine Messung","Not a reading"),"muted small"));
+  return element("div",{className:"calibration-visual"},toolbar,svg,
+    paragraph(frame.width+" \u00d7 "+frame.height+" px \u00b7 "+t("Keine Messung","Not a reading"),"muted small"));
 }
 function referenceView(record,entry){
   const wizard=state.page==="wizard",img=currentImage(entry),sourceId=wizard?entry.source_id:entry.config.source_id,blocked=hasDirtyRegions(entry);
@@ -1641,14 +1814,20 @@ function regionLabel(entry,kind,id){
   const index=entry.geometry[kind].findIndex(r=>r.id===id)+1;
   return (kind==="digits"?t("Ziffer","Digit"):t("Zeiger","Dial"))+" "+index;
 }
+function nextRegionExponent(entry,kind){
+  const list=entry.geometry[kind];
+  const previous=kind==="digits"?(list.at(-1)?.exponent??1):(list.at(-1)?.exponent??entry.geometry.digits.at(-1)?.exponent??0);
+  return Math.max(-6,previous-1);
+}
 function newRegion(entry,kind){
   const frame=currentFrame(entry);if(!frame||entry.geometry[kind].length>=guidedRegionLimit(entry,kind))return;
   const list=entry.geometry[kind],index=list.length;
   const w=Math.min(coordinateUnit,Math.max(Math.ceil(coordinateUnit/frame.width),kind==="digits"?130000:200000));
   const h=Math.min(coordinateUnit,Math.max(Math.ceil(coordinateUnit/frame.height),kind==="digits"?220000:300000));
   const x=Math.min(coordinateUnit-w,100000+index*(w+15000)),y=Math.min(coordinateUnit-h,kind==="digits"?200000:550000);
-  const exponent=kind==="digits"?(list.at(-1)?.exponent??1)-1:(list.at(-1)?.exponent??entry.geometry.digits.at(-1)?.exponent??0)-1;
-  const region={id:idForRegion(),rect:{x,y,width:w,height:h},exponent:Math.max(-6,exponent),
+  const first=kind==="digits"&&entry.equalDigitDraft!==false?list[0]:null,last=list.at(-1);
+  const template=first&&templateDigitRect(first,last.rect.x+last.rect.width+Math.round(first.rect.width*.15)+first.rect.width/2);
+  const region={id:idForRegion(),rect:template||{x,y,width:w,height:h},exponent:nextRegionExponent(entry,kind),
     ...(kind==="dials"?{center:{x:x+Math.floor(w/2),y:y+Math.floor(h/2)},zero:{x:x+Math.floor(w/2),y},direction:guidedSetup(entry)?"":"cw"}:{})};
   try{entry.geometry=appendRegion(entry.geometry,kind,region);entry.selection[kind]=region.id;geometryChanged(entry,kind);render();}catch{state.formError="calibration_invalid";render();}
 }
@@ -1691,7 +1870,7 @@ function regionEditor(entry,kind){
   function edit(value){
     const r=selected();if(!r)return;
     entry.geometry=replaceRegion(entry.geometry,kind,value(r));geometryChanged(entry,kind);
-    document.querySelector(".calibration-canvas")?.refreshGeometry?.();
+    document.querySelector(".calibration-canvas:not(.roi-selection-canvas)")?.refreshGeometry?.();
     if(guided){
       document.querySelector(".region-list")?.replaceChildren(...regionButtons());
       const place=document.querySelector("#guided-place-value");if(place)place.textContent=(kind==="dials"?t("Wert je Teilstrich: ","Value per division: "):t("Wert je Stelle: ","Value per place: "))+placeLabel(selected()?.exponent);
@@ -1714,9 +1893,17 @@ function regionEditor(entry,kind){
   const r=selected();
   return element("div",{className:"region-editor-flow"},proposalControls(entry,kind),element("div",{className:"source-workspace region-workspace"},
     element("div",{},element("h2",{},kind==="digits"?t("Ziffernwerk","Roller digits"):t("Analoge Zeiger","Analog dials")),
-      paragraph(guided?t("Vorschläge prüfen oder Manuell markieren wählen und einen Rahmen um jede Stelle ziehen. Rahmen lassen sich verschieben und vergrößern.","Review suggestions or choose Mark manually and drag a box around each place. Boxes can be moved and resized."):t("Bereich ziehen oder an der Ecke skalieren. Exakte Positionen rechts einstellen.","Drag a region or resize its corner. Use the exact position fields."),"muted small"),
+      paragraph(guided?t("Vorschläge prüfen oder Manuell markieren wählen und einen Rahmen um jede Stelle ziehen. Rahmen lassen sich verschieben und vergrößern.","Review suggestions or choose Mark manually and drag a box around each place. Boxes can be moved and resized."):t("Manuell markieren w\u00e4hlen, um einen Bereich hinzuzuf\u00fcgen. Rahmen ziehen, an der Ecke skalieren oder Position exakt einstellen.","Choose Mark manually to add a region. Drag boxes, resize their corners or use the exact position fields."),"muted small"),
       canvasGeometry(entry,{kind,editable:true}),
-      guided?button(t("Manuell markieren","Mark manually"),()=>{entry.drawRegion=kind;render();},{className:entry.drawRegion===kind?"primary":"",disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)}):null,
+      element("div",{className:"calibration-editor-tools"},button(t("Manuell markieren","Mark manually"),()=>{
+        entry.drawRegion=entry.drawRegion===kind?null:kind;
+        if(entry.previewViews?.[kind])entry.previewViews[kind].mode="";
+        render();
+      },{className:entry.drawRegion===kind?"primary":"","aria-pressed":String(entry.drawRegion===kind),disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)}),
+      kind==="digits"&&list.length?checkbox(t("Gr\u00f6\u00dfe und H\u00f6he der ersten Ziffer verwenden","Match the first digit size and height"),"equal-digit-template",entry.equalDigitDraft!==false,v=>{entry.equalDigitDraft=v;render();}):null),
+      entry.drawRegion===kind?paragraph(kind==="digits"&&list.length&&entry.equalDigitDraft!==false?
+        t("Klicke auf die Mitte der n\u00e4chsten Ziffer. Breite und H\u00f6he sind bereits voreingestellt; danach kann jeder Rahmen einzeln angepasst werden.","Click the center of the next digit. Its width and height are preset; you can then edit each box independently."):
+        t("Ziehe einen neuen Rahmen im Bild auf.","Drag a new box on the image."),"muted small"):null,
       button(kind==="digits"?t("Ziffer hinzufügen","Add digit"):t("Zeiger hinzufügen","Add dial"),()=>newRegion(entry,kind),{disabled:state.mutation||list.length>=guidedRegionLimit(entry,kind)})),
     element("div",{className:"source-main"},guided?guidedLayoutPanel(entry,kind):null,element("h2",{},guided?t("Markierte Stellen","Marked places"):t("Bereiche","Regions")),
       element("div",{className:"region-list"},regionButtons()),
@@ -1902,7 +2089,7 @@ function operationView(entry,wizard=false){
     paragraph(t("Die Aufnahme allein veröffentlicht nichts. MQTT wird separat aktiviert; nur nachgewiesene bestätigte V2-Messwerte einer geeigneten aktuellen Konfiguration werden veröffentlicht.","Inclusion alone publishes nothing. MQTT is enabled separately; only proven confirmed V2 readings from a currently eligible configuration are published."),"muted small"));
 }
 async function confirmGeometry(record,entry){
-  if(state.mutation||!entry.loaded||!entry.image||entry.dirty.reference||entry.dirty.digits||entry.dirty.dials||
+  if(state.mutation||!entry.loaded||!entry.image||entry.dirty.reference||entry.dirty.digits||entry.dirty.dials||entry.dirty.static_anchors||
     state.uncertainSaves.has(record.id)||!completeGeometryValid(entry.geometry,currentFrame(entry)))return;
   state.mutation=true;state.formError=null;render();
   try{
@@ -1915,11 +2102,12 @@ async function confirmGeometry(record,entry){
   finally{state.mutation=false;render();}
 }
 function geometryReview(entry,wizard,record){
-  const frame=currentFrame(entry),padding=geometryInPadding(entry.geometry,frame);const valid=completeGeometryValid(entry.geometry,frame),dirty=entry.dirty&&(entry.dirty.reference||entry.dirty.digits||entry.dirty.dials);
+  const frame=currentFrame(entry),padding=geometryInPadding(entry.geometry,frame);const valid=completeGeometryValid(entry.geometry,frame),dirty=entry.dirty&&(entry.dirty.reference||entry.dirty.digits||entry.dirty.dials||entry.dirty.static_anchors);
   return element("div",{className:"section geometry-review"},
     element("h2",{},t("Kalibrierung prüfen","Review calibration")),
     canvasGeometry(entry),paragraph(padding?t("Bereiche im leeren Rotationsrand verschieben. Alle Bereiche müssen vollständig im Originalbild liegen.","Move regions out of blank rotation padding. Every region must lie inside the original image."):valid?t("Prüfe alle Ziffern- und Zeigerbereiche im Referenzbild.","Review every digit and dial region in the reference image."):
       t("Geometrie unvollständig oder ungültig. Ziffern und Zeiger müssen aufeinanderfolgende Stellen ohne Überlappung im Originalbild haben.","Geometry is incomplete or invalid. Digits and dials must have consecutive places without overlap inside the original image."),"muted small"),
+    staticAnchorPanel(entry,wizard,record),
     wizard?(guidedSetup(entry)?null:checkbox(t("Geometrie bestätigen","Confirm geometry"),"confirm-geometry",entry.confirmGeometry,v=>{entry.confirmGeometry=v;},!valid)):
       element("div",{className:"source-actions"},paragraph(dirty?t("Speichere zuerst alle Geometrieänderungen.","Save all geometry changes first."):
         entry.config.calibration_status==="confirmed"?t("Geometrie bestätigt.","Geometry confirmed."):t("Geometrie noch nicht bestätigt.","Geometry not yet confirmed."),"muted small"),
@@ -2005,7 +2193,7 @@ function openWizard(routeMode="push",fromRoute=false){
   ++loadSequence;selectionController?.abort();state.loading=false;state.error=null;
   cameraState.editor=null;cameraState.capture=null;
   state.wizard={id:"wizard",step:0,name:"",source_id:null,sourceRevision:null,sourceReviewRequired:false,image:null,pendingImage:null,
-    orientation:defaultOrientation(),geometry:emptyGeometry(),operation:defaultOperation(),selection:{},confirmGeometry:false,
+    orientation:defaultOrientation(),geometry:emptyGeometry(),staticAnchors:[],operation:defaultOperation(),selection:{},confirmGeometry:false,
     setupMode:"guided",wholePlaces:5,fractionPlaces:3,pointerReviewed:new Set(),drawRegion:null,guidedRotationReview:false,guidedRotationReviewed:false,
     previousHash:stateHash(),uncertain:false};
   state.page="wizard";state.formError=null;writeRoute(routeMode);render();
@@ -2056,17 +2244,18 @@ async function advanceWizard(){
   if(error){state.formError=error;render();return;}
   if(draft.step<4){draft.name=draft.name.trim();draft.step=guidedSetup(draft)&&draft.step===0?2:draft.step+1;draft.drawRegion=null;state.formError=null;cameraState.editor=null;render();return;}
   const invalid=[0,1,2,3].map(i=>wizardStepError(draft,i)).find(Boolean);
+  if(draft.staticAnchors?.length&&!anchorPreviewReady(draft)){state.formError="calibration_invalid";render();return;}
   if(invalid||!draft.confirmGeometry){if(invalid==="source_conflict"){draft.step=0;draft.confirmGeometry=false;draft.operation.confirmBaseline=false;}state.formError=invalid||"geometry_review";render();return;}
   const operation=operationData(draft,true);
   if(operation.error){state.formError=operation.error;render();return;}
   const desired={name:draft.name,source_id:draft.source_id,source_revision:draft.sourceRevision,reference_jpeg_base64:base64Image(currentImage(draft)),
-    orientation:draft.orientation,digits:draft.geometry.digits,dials:draft.geometry.dials,operation:{...operation.operation,...(guidedSetup(draft)||draft.importCamera?{enabled:false,ha_included:false}:{})},confirm_calibration:true,confirm_baseline:true};
+    orientation:draft.orientation,digits:draft.geometry.digits,dials:draft.geometry.dials,...(draft.staticAnchors?.length?{static_anchors:draft.staticAnchors}:{}),operation:{...operation.operation,...(guidedSetup(draft)||draft.importCamera?{enabled:false,ha_included:false}:{})},confirm_calibration:true,confirm_baseline:true};
   if(draft.importCamera){await finishImportedWizard(draft,desired);return;}
   state.mutation=true;state.formError=null;render();
   try{
     const confirmed=configurationRecord(await request(API+"/setup","POST",desired));
     if(confirmed.name!==desired.name||confirmed.source_id!==desired.source_id||confirmed.source_revision!==desired.source_revision||!sameOrientation(confirmed.orientation,desired.orientation)||
-      !sameRegions(confirmed.digits,desired.digits)||!sameRegions(confirmed.dials,desired.dials)||
+      !sameRegions(confirmed.digits,desired.digits)||!sameRegions(confirmed.dials,desired.dials)||!sameAnchorRects(confirmed.static_anchors,desired.static_anchors)||
       Object.entries(desired.operation).some(([k,v])=>confirmed.operation[k]!==v)||
       confirmed.calibration_status!=="confirmed"||confirmed.confirmed_geometry_revision!==confirmed.geometry_revision||
       !confirmed.operation.baseline_confirmed||state.meters.some(m=>m.id===confirmed.id))throw new Error("unconfirmed setup");
@@ -2101,12 +2290,20 @@ function wizardView(){
   const guided=guidedSetup(draft),indices=[0,2,3,4],visibleIndex=indices.indexOf(step);
   const steps=guided?element("nav",{className:"stepper","aria-label":t("Konfigurationsschritte","Configuration steps")},[t("Bild","Image"),t("Ziffern","Digits"),t("Zeiger","Pointers"),t("Prüfen","Review")].map((label,i)=>button("",()=>{if(i<=visibleIndex){draft.step=indices[i];state.formError=null;cameraState.editor=null;render();}else if(i===visibleIndex+1)advanceWizard();},{disabled:state.mutation||draft.uncertain||i>visibleIndex+1,"aria-current":i===visibleIndex?"step":"false"}))):configStepper(step,i=>{if(i<=step){draft.step=i;state.formError=null;cameraState.editor=null;render();}else if(i===step+1)advanceWizard();},draft.uncertain,true);
   if(guided)[...steps.children].forEach((node,i)=>node.append(element("span",{},String(i+1))," "+[t("Bild","Image"),t("Ziffern","Digits"),t("Zeiger","Pointers"),t("Prüfen","Review")][i]));
+  const guidance=guided?[
+    [t("Bild und Ausrichtung","Image and alignment"),t("W\u00e4hle deine Kamera oder lade ein Referenzbild hoch. Drehe es so, dass die Ziffern in einer waagerechten Reihe liegen.","Choose a camera or upload a reference image. Rotate it until the digits form a horizontal row.")],
+    [t("Ziffern markieren","Mark digits"),t("Stelle die Anzahl der Stellen ein, pr\u00fcfe Vorschl\u00e4ge oder markiere die Ziffern im Bild von links nach rechts.","Set the number of places, review suggestions or mark the digits from left to right.")],
+    [t("Optionale Zeiger","Optional pointers"),t("Nur bei analogen Zeigern weitere Bereiche markieren. Bei einem reinen Ziffernwerk kannst du diesen Schritt \u00fcberspringen.","Mark additional regions only if the meter has analog pointers. Skip this step for a digits-only display.")],
+    [t("Kalibrierung pr\u00fcfen","Review calibration"),t("Kontrolliere die Bildbereiche und den manuell abgelesenen Ausgangswert. Die Messung bleibt bis zur Aktivierung aus.","Check the regions and the manually read initial value. Measurement stays off until activated.")]
+  ][visibleIndex]:null;
   const content=step===0?(draft.importCamera?importCameraView(draft):guided?element("div",{className:"source-workspace guided-reference-step"},cameraConfiguration(draft,true),referenceView(draft,draft)):cameraConfiguration(draft)):step===1?referenceView(draft,draft):step===2?regionEditor(draft,"digits"):
     step===3?regionEditor(draft,"dials"):guided?element("div",{className:"source-workspace"},element("div",{},geometryReview(draft,true,draft),element("div",{id:"manual-preview"},guidedPreview(draft)),paragraph(t("Vorschau der eingegebenen Stellen. Keine automatische Erkennung.","Preview of entered places. Not automatic recognition."),"muted small")),guidedOperationView(draft)):[operationView(draft,true),geometryReview(draft,true,draft)];
   return element("div",{className:"wizard"},
     element("header",{className:"detail-head"},element("h1",{},t("Wasserzähler einrichten","Set up water meter")),
       paragraph(t("Lokale Einrichtung · keine automatische Erfassung","Local setup · no automatic capture"),"muted")),
-    element("div",{className:"content"},steps,step===0?element("div",{className:"source-actions"},button(t("Konfiguration importieren","Import configuration"),importPortable,{className:"quiet",disabled:state.mutation||draft.uncertain||draft.referenceLoading}),draft.importCamera?null:button(guided?t("Erweiterte Einrichtung","Advanced setup"):t("Geführte Einrichtung","Guided setup"),()=>{draft.setupMode=guided?"advanced":"guided";draft.confirmGeometry=false;draft.operation.confirmBaseline=false;draft.operation.ha_included=false;if(!guided)assignGuidedPlaces(draft);state.formError=null;render();},{className:"quiet",disabled:state.mutation||draft.geometry.digits.length>0||draft.geometry.dials.length>0})):null,content,
+    element("div",{className:"content"},steps,step===0?element("div",{className:"source-actions"},button(t("Konfiguration importieren","Import configuration"),importPortable,{className:"quiet",disabled:state.mutation||draft.uncertain||draft.referenceLoading}),draft.importCamera?null:button(guided?t("Erweiterte Einrichtung","Advanced setup"):t("Geführte Einrichtung","Guided setup"),()=>{draft.setupMode=guided?"advanced":"guided";draft.confirmGeometry=false;draft.operation.confirmBaseline=false;draft.operation.ha_included=false;if(!guided)assignGuidedPlaces(draft);state.formError=null;render();},{className:"quiet",disabled:state.mutation||draft.geometry.digits.length>0||draft.geometry.dials.length>0})):null,guidance?element("section",{className:"wizard-guidance"},
+          element("p",{className:"small muted"},t("Schritt ","Step ")+(visibleIndex+1)+t(" von 4"," of 4")),
+          element("strong",{},guidance[0]),paragraph(guidance[1],"small")):null,content,
       element("div",{className:"form-footer"},button(t("Abbrechen","Cancel"),cancelWizard,{className:"quiet",disabled:state.mutation}),
         button(t("Zurück","Back"),wizardBack,{disabled:state.mutation||step===0}),
         button(step===4?(guided?t("Geprüft & anlegen","Reviewed & create"):t("Zähler hinzufügen","Add meter")):guided&&step===3&&!draft.geometry.dials.length?t("Zeiger überspringen","Skip pointers"):t("Weiter","Continue"),step===4&&guided?()=>confirmGuidedSetup(draft):advanceWizard,

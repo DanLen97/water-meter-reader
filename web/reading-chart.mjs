@@ -1,4 +1,4 @@
-// A read-only diagnostic graph of retained accepted totals; never a calculation
+// A read-only diagnostic graph of retained confirmed physical readings; never a calculation
 // of consumption or an alternate source of confirmed readings.
 const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ML=9223372036854775807n,MAX_POINTS=10000,MAX_TIME=253402300799999;
@@ -6,17 +6,17 @@ const WINDOWS={'6h':21600000,'24h':86400000,'7d':604800000};
 const HEIGHT=164;
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 function parseMl(value){
-  if(typeof value!=='string'||!/^(0|[1-9][0-9]{0,12})(\.[0-9]{0,5}[1-9])?$/.test(value))throw new Error('invalid total');
+  if(typeof value!=='string'||!/^(0|[1-9][0-9]{0,12})(\.[0-9]{0,5}[1-9])?$/.test(value))throw new Error('invalid reading');
   const [whole,fraction='']=value.split('.'),ml=BigInt(whole)*1000000n+BigInt(fraction.padEnd(6,'0'));
-  if(ml<0n||ml>MAX_ML)throw new Error('total outside exact range');return ml;
+  if(ml<0n||ml>MAX_ML)throw new Error('reading outside exact range');return ml;
 }
 export function parseSeries(value,meterId){
   if(typeof meterId!=='string'||!idPattern.test(meterId)||!object(value)||value.meter_id!==meterId||Object.keys(value).length!==2||!Array.isArray(value.points)||value.points.length>MAX_POINTS)throw new Error('invalid series');
   let previous=-1;
   return value.points.map(point=>{
-    if(!object(point)||Object.keys(point).length!==2||!Number.isSafeInteger(point.observed_at_ms)||point.observed_at_ms<0||point.observed_at_ms>MAX_TIME||point.observed_at_ms<previous)throw new Error('invalid point');
-    const ml=parseMl(point.total_m3);previous=point.observed_at_ms;
-    return {observed_at_ms:point.observed_at_ms,total_m3:point.total_m3,ml};
+    if(!object(point)||Object.keys(point).length!==3||typeof point.break_before!=='boolean'||!Number.isSafeInteger(point.observed_at_ms)||point.observed_at_ms<0||point.observed_at_ms>MAX_TIME||point.observed_at_ms<previous)throw new Error('invalid point');
+    const ml=parseMl(point.raw_m3);previous=point.observed_at_ms;
+    return {observed_at_ms:point.observed_at_ms,raw_m3:point.raw_m3,break_before:point.break_before,ml};
   });
 }
 export function formatMl(ml,language='en'){
@@ -89,7 +89,7 @@ export function chartGeometry(points,width=360,language='en'){
   const gap=gapLimit(points),segments=[],gapBands=[];let segment=[];
   for(let i=0;i<projected.length;i++){
     const p=projected[i],dt=i?p.point.observed_at_ms-projected[i-1].point.observed_at_ms:0;
-    if(i&&!(dt>0&&dt<=gap)){if(segment.length>1)segments.push(segment);if(dt>gap)gapBands.push({from:projected[i-1].x,to:p.x});segment=[];}
+    if(i&&(!(dt>0&&dt<=gap)||p.point.break_before||p.point.ml<projected[i-1].point.ml)){if(segment.length>1)segments.push(segment);if(dt>gap)gapBands.push({from:projected[i-1].x,to:p.x});segment=[];}
     segment.push(p);
   }
   if(segment.length>1)segments.push(segment);
@@ -122,14 +122,14 @@ export function pointNear(geometry,x,y,scaleX,scaleY,radius){
 }
 const dom=(tag,cls,text)=>{const el=document.createElement(tag);if(cls)el.className=cls;if(text!==undefined)el.textContent=text;return el;};
 const svgNode=(tag,attrs={},text)=>{const el=document.createElementNS('http://www.w3.org/2000/svg',tag);for(const [k,v] of Object.entries(attrs))el.setAttribute(k,String(v));if(text!==undefined)el.textContent=text;return el;};
-const key=p=>`${p.observed_at_ms}:${p.total_m3}`;
+const key=p=>`${p.observed_at_ms}:${p.raw_m3}`;
 export function readingChart({meterId,language='en',request,isCurrent=()=>true}){
   const t=(de,en)=>language==='de'?de:en,locale=language==='de'?'de-AT':'en-GB';
   const element=dom('section','reading-chart');element.setAttribute('aria-label',t('Diagnosegraph bestätigter Messungen','Diagnostic graph of confirmed readings'));
   const header=dom('div','reading-chart-header');header.append(dom('h3',null,t('Messverlauf','Reading trend')));
   const controls=dom('div','reading-chart-ranges');controls.setAttribute('role','group');controls.setAttribute('aria-label',t('Zeitraum','Range'));
   const options=new Map();let range='24h';
-  const plot=svgNode('svg',{class:'reading-chart-svg',role:'group',preserveAspectRatio:'none','aria-label':t('Gesamtstand in Kubikmetern. Pfeiltasten wählen eine gespeicherte Messung, Escape schließt den Tooltip.','Cumulative total in cubic metres. Arrow keys select a retained reading; Escape closes the tooltip.')});
+  const plot=svgNode('svg',{class:'reading-chart-svg',role:'group',preserveAspectRatio:'none','aria-label':t('Physischer Zählerstand in Kubikmetern. Pfeiltasten wählen eine gespeicherte Messung, Escape schließt den Tooltip.','Physical meter reading in cubic metres. Arrow keys select a retained reading; Escape closes the tooltip.')});
   const coverage=dom('p','muted small reading-chart-coverage');
   const frame=dom('div','reading-chart-plot'),tooltip=dom('div','reading-chart-tooltip'),tooltipTime=dom('span','reading-chart-tooltip-time'),tooltipValue=dom('strong','reading-chart-tooltip-value');
   tooltip.hidden=true;tooltip.setAttribute('aria-hidden','true');tooltip.append(tooltipTime,tooltipValue);frame.append(plot,tooltip);

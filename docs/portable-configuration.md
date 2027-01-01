@@ -31,3 +31,5 @@ or authorization credential. Clipboard/download are user-initiated. The
 import UI keeps the JSON and credential inputs only in the transient dialog;
 no local storage or camera fetch occurs during import. Existing setup and meter
 operation flows are unchanged.
+
+Optional `static_anchors` is included only when configured. It contains at most four normalized inclusion rectangles bound to the exact reference image and orientation. Import validates their texture and synthetic displacement preflight before accepting the portable document. Existing schema-1 documents without anchors continue to use automatic alignment. The exact anchor setting participates in the preview token; nothing is automatically enabled after import.

@@ -85,14 +85,31 @@ captures must qualify and agree. Native clock, freshness, direction and
 maximum flow checks are unchanged. A long-gap rejection may require explicit
 manual review.
 
-One complete good burst is provisional, not a reading. The next independent
-confirmation is scheduled after 125 seconds; it must agree on the complete
-reading and occur 120–300 seconds from the first burst. Disagreement or an
-incomplete attempt cannot publish. A restart/configuration or clock change
-does not reuse a provisional seed. Accepted readings atomically retain both
-bursts' bounded proof, manifest identity and capture provenance; MQTT
-rechecks that durable proof and current geometry. The original R3 diagnostics
-remain available in retained history without rerunning recognition.
+The default primary mode is now one complete two-image burst
+(`own-target-r3-single-burst-primary-v1`). When both distinct captures qualify
+and agree on every digit, the native reading is accepted directly, at the actual
+second capture time. There is no additional 125-second confirmation scheduling;
+normal acquisition cadence and rejection retries remain unchanged. A weak,
+unknown, unaligned or conflicting wheel in either image still prevents acceptance.
+Scores and independent quality thresholds have not been relaxed. Per-wheel fusion,
+even if one image is very confident, remains non-operational: frozen held-out
+comparison showed a correlated last-wheel error in both captures which a
+singleton rescue would have incorrectly promoted. A long-gap rejection is not
+converted into an immediate reading.
+
+Each policy uses its own exact identity and bounded durable proof, rederived on
+commit and again before publication with the current geometry, capture provenance
+and qualified clock marker. Prior accepted capture digests and retained legacy
+pending evidence cannot be reused as new observations when changing modes.
+The original R3 diagnostics remain available in history without rerunning
+recognition.
+
+For explicit rollback to the prior two-complete-burst policy, set
+`WMR_R3_PRIMARY_MODE=dual` and restart the reader in the same version; `single`
+is the default, with any other value rejected. Dual mode retains the original
+125-second confirmation (120–300 second interval), and old dual-burst proof rows
+are not reinterpreted as single-burst readings. The previous mode's last accepted
+event cannot publish under the new mode until a new qualified reading is accepted.
 
 This is an experimental, target-specific first policy, not a claim of
 qualification for arbitrary meters. Use the same version for V2 rollback

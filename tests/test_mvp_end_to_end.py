@@ -131,7 +131,7 @@ class MvpEndToEndTests(unittest.TestCase):
     def _event(self,client,total):
         data=self._reading(client)
         event=data["last_accepted"]
-        return event if event is not None and event["total_m3"]==total else None
+        return event if event is not None and event["raw_m3"]==total else None
 
     def test_application_lifecycle_accept_reject_offline_recovery_latest_only_and_restart(self):
         with fixture() as server, ExitStack() as stack:
@@ -223,7 +223,7 @@ class MvpEndToEndTests(unittest.TestCase):
                     and server.retained.get(root+"/last_valid")==self.stamp(latest),"broker recovery latest only")
                 self.assertEqual(self.water_messages(server,water),["2.400000","2.600000"])
                 history=client.get(f"/api/v1/meters/{self.meter_id}/history").json()
-                self.assertEqual([x["total_m3"] for x in history["readings"]],["2.6","2.5","2.4"])
+                self.assertEqual([x["raw_m3"] for x in history["readings"]],["2.6","2.5","2.4"])
                 self.assertEqual([x["status"] for x in history["attempts"]],
                                  ["accepted","accepted","rejected","accepted"])
                 self.assertEqual(self._reading(client)["manual_baseline_m3"],"2.3")
@@ -250,7 +250,7 @@ class MvpEndToEndTests(unittest.TestCase):
                 self.assertEqual(self.water_messages(server,water),["2.400000","2.600000","2.600000","2.700000"])
                 self.assertEqual(self.meter.calls,15)
                 history=client.get(f"/api/v1/meters/{self.meter_id}/history").json()
-                self.assertEqual([x["total_m3"] for x in history["readings"]],["2.7","2.6","2.5","2.4"])
+                self.assertEqual([x["raw_m3"] for x in history["readings"]],["2.7","2.6","2.5","2.4"])
                 self.assertEqual(len({x["observation_id"] for x in history["readings"]}),4)
             self.assertEqual(server.errors,[])
             self.assertTrue(self.network_attempts)

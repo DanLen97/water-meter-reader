@@ -1131,7 +1131,7 @@ test('reading overview separates exact raw and cumulative accepted data from rej
   const accepted={observation_id:'aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
   const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',optical_hint_m3:null,quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
   await withPage(320,'en-US',async({page,calls})=>{
-    await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+    await page.getByText('0.000035 m³',{exact:true}).waitFor();
     await page.getByText('Maximum flow exceeded',{exact:true}).waitFor();
     await page.getByText('Last confirmed reading unchanged',{exact:true}).waitFor();
     assert.equal(await page.getByText('Raw meter display: 0.000035 m³',{exact:true}).count(),0);
@@ -1139,7 +1139,7 @@ test('reading overview separates exact raw and cumulative accepted data from rej
     assert.equal(await page.locator('.last-attempt').count(),0);
     assert.match(await page.getByText(/Reading time:/).innerText(),/Reading time: /);
     await page.getByRole('tab',{name:'History',exact:true}).click();
-    await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+    await page.getByText('0.000035 m³',{exact:true}).waitFor();
     assert.equal(await page.getByText(/Optical hint \(not confirmed\)/).count(),0);
     await page.locator('.history-row').filter({hasText:'500 m³'}).locator('summary').click();
     await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
@@ -1154,7 +1154,7 @@ test('reading overview separates exact raw and cumulative accepted data from rej
     }
     await page.getByLabel('Select water meter').selectOption('66666666-6666-4666-8666-666666666666');
     await page.getByText('No confirmed reading yet',{exact:true}).waitFor();
-    assert.equal(await page.getByText('1000.000035 m³',{exact:true}).count(),0);
+    assert.equal(await page.getByText('0.000035 m³',{exact:true}).count(),0);
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.getByText('No readings available.',{exact:true}).waitFor();
     assert.equal(await page.getByRole('img',{name:'Original image'}).count(),0);
@@ -1185,7 +1185,7 @@ test('manual resume confirms continuity independently, rollover is explicitly co
     assert.equal(calls[0].body.operation.rollover_capacity_m3,null);
     await page.getByRole('tab',{name:'Configuration',exact:true}).click();
     await page.getByRole('heading',{name:'Manual replacement or resume',exact:true}).waitFor();
-    await page.getByText('Previous confirmed cumulative total: 1000.000035 m³',{exact:true}).waitFor();
+    await page.getByText('Last confirmed meter reading: 0.000035 m³',{exact:true}).waitFor();
     await page.getByText('New manual raw display: 0 m³',{exact:true}).waitFor();
     const confirm=page.getByRole('button',{name:'Confirm resume',exact:true});
     assert.equal(await confirm.isEnabled(),false);assert.equal(resumeCalls.length,0);
@@ -1202,7 +1202,7 @@ test('manual resume confirms continuity independently, rollover is explicitly co
     await page.getByText('Changes saved.',{exact:true}).waitFor();
     assert.equal(calls[1].body.operation.enabled,true);assert.equal(calls[1].body.operation.rollover_capacity_m3,'0.00001');
     await page.getByRole('tab',{name:'Overview',exact:true}).click();
-    await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+    await page.getByText('0.000035 m³',{exact:true}).waitFor();
   },{resumeData:{accepted,attempt:null}});
 });
 
@@ -1219,7 +1219,7 @@ test('late reading snapshot from a previous meter cannot replace the selected me
     await page.getByLabel('Wasserzähler auswählen').selectOption('66666666-6666-4666-8666-666666666666');
     assert.match((await aborted).failure()?.errorText??'',/ERR_ABORTED/,'disposed read must be cancelled');
     await page.getByText('Noch keine bestätigte Messung',{exact:true}).waitFor();
-    assert.equal(await page.getByText('1000,000035 m³',{exact:true}).count(),0);
+    assert.equal(await page.getByText('0,000035 m³',{exact:true}).count(),0);
     await page.getByRole('tab',{name:'Verlauf',exact:true}).click();
     await page.getByText('Keine Messungen vorhanden.',{exact:true}).waitFor();
     assert.equal(calls.length,0);
@@ -1324,7 +1324,7 @@ test('ingress index document keeps assets, reading requests, diagnostic images a
   const attempt={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'500',quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
   await withPage(320,'en-US',async({page,calls,requests,prefix})=>{
     assert.equal(new URL(page.url()).pathname,prefix+'/index.html');
-    await page.getByText('1000.000035 m³',{exact:true}).waitFor();
+    await page.getByText('0.000035 m³',{exact:true}).waitFor();
     await page.getByRole('tab',{name:'History',exact:true}).click();
     await page.locator('.history-row').filter({hasText:'500 m³'}).locator('summary').click();
     await page.getByText('Candidate (not a confirmed reading): 500 m³',{exact:true}).waitFor();
@@ -1532,7 +1532,7 @@ test('expanded history alone shows compact stage timings, partial remainder and 
     const de=language.startsWith('de');
     await withPage(width,language,async({page,calls})=>{
       const stage=de?'Laufzeiten:':'Stage times:';
-      await page.getByText(de?'1000,000035 m³':'1000.000035 m³',{exact:true}).waitFor();
+      await page.getByText(de?'0,000035 m³':'0.000035 m³',{exact:true}).waitFor();
       assert.equal(await page.getByText(stage,{exact:false}).count(),0);
       await page.getByRole('tab',{name:de?'Verlauf':'History',exact:true}).click();
       const row=id=>page.locator('.history-row[data-observation-id="'+id+'"]');
@@ -2144,7 +2144,7 @@ test('History diagnostic graph uses exact retained totals, local ranges, actual 
   for(const [width,language,ingress,dark] of [[1200,'en-US',false,false],[320,'de-DE',true,true]])await withPage(width,language,async({page,calls,requests,setChartData})=>{
     const de=language==='de-DE',id=initial.id,now=await page.evaluate(()=>Date.now());
     const values=[[-8*24*h,'288.8'],[-6*24*h,'288.81'],[-23*h,'288.82'],[-5*h,'288.83'],[-5*h+300000,'288.831'],[-h,'288.85'],[-h+300000,'288.851'],[-h+600000,'288.853']];
-    const points=values.map(([dt,total_m3])=>({observed_at_ms:now+dt,total_m3}));
+    const points=values.map(([dt,raw_m3])=>({observed_at_ms:now+dt,raw_m3,break_before:false}));
     setChartData(id,{meter_id:id,points});
     await page.getByText(de?'Noch keine bestätigte Messung':'No confirmed reading yet',{exact:true}).waitFor();
     assert.equal(await page.locator('.reading-chart').count(),0);assert.equal(requests.filter(r=>r.path.endsWith('/reading-series')).length,0);
@@ -2170,13 +2170,13 @@ test('History diagnostic graph uses exact retained totals, local ranges, actual 
     await page.mouse.move(firstBox.x+firstBox.width/2,firstBox.y+firstBox.height/2);assert.match(await detail.innerText(),new RegExp(total('288.83').replace('.','\\.')));
     await chart.getByRole('button',{name:de?'Alle':'All',exact:true}).click();assert.match(await coverage.innerText(),/^8 /);await plot.focus();await page.keyboard.press('Home');assert.match(await detail.innerText(),new RegExp(total('288.8').replace('.','\\.')));
     await chart.getByRole('button',{name:de?'7 Tage':'7 d',exact:true}).click();assert.match(await coverage.innerText(),/7 .*8/);
-    const newest={observed_at_ms:now-1000,total_m3:'288.854'};setChartData(id,{meter_id:id,points:[...points,newest]});
+    const newest={observed_at_ms:now-1000,raw_m3:'288.854',break_before:false};setChartData(id,{meter_id:id,points:[...points,newest]});
     const refresh=page.getByRole('button',{name:de?'Angezeigte Daten aktualisieren':'Refresh displayed data',exact:true});await page.locator('.meter-data-refresh:not([disabled])').waitFor();await refresh.click();
     await detail.getByText(new RegExp(total('288.854').replace('.','\\.'))).waitFor({state:'attached'});assert.equal(await chart.getByRole('button',{name:de?'7 Tage':'7 d',exact:true}).getAttribute('aria-pressed'),'true');
-    const later={observed_at_ms:now+20000,total_m3:'288.855'};setChartData(id,{meter_id:id,points:[...points,newest,later]});await page.clock.runFor(30000);await detail.getByText(new RegExp(total('288.855').replace('.','\\.'))).waitFor({state:'attached'});
+    const later={observed_at_ms:now+20000,raw_m3:'288.855',break_before:false};setChartData(id,{meter_id:id,points:[...points,newest,later]});await page.clock.runFor(30000);await detail.getByText(new RegExp(total('288.855').replace('.','\\.'))).waitFor({state:'attached'});
     // A malformed foreign response can neither replace this graph nor mark
     // the independent History readback stale. Previous graph is labeled stale.
-    setChartData(id,{meter_id:'66666666-6666-4666-8666-666666666666',points:[{observed_at_ms:now,total_m3:'9999'}]});await refresh.click();
+    setChartData(id,{meter_id:'66666666-6666-4666-8666-666666666666',points:[{observed_at_ms:now,raw_m3:'9999',break_before:false}]});await refresh.click();
     await chart.locator('.reading-chart-status').getByText(de?'Graph konnte nicht aktualisiert werden. Zuletzt geladene Messungen.':'Graph refresh failed. Showing previously fetched readings.',{exact:true}).waitFor();
     assert.match(await detail.innerText(),new RegExp(total('288.855').replace('.','\\.')));assert.doesNotMatch(await chart.innerText(),/9999/);await page.locator('.meter-data-refresh:not([disabled])').waitFor();
     assert.equal(await page.locator('.meter-data-refresh').getAttribute('data-refresh-state'),'ready');assert.equal(calls.length,0);
@@ -2186,13 +2186,13 @@ test('History diagnostic graph uses exact retained totals, local ranges, actual 
 test('History graph aborts detached meter request, shows honest unavailable and no-data or single-point states, and never fetches in Overview',async()=>{
   const first=initial.id,second='66666666-6666-4666-8666-666666666666',rangePath=id=>'/api/v1/meters/'+id+'/reading-series';
   await withPage(320,'en-US',async({page,calls,requests,setChartData})=>{
-    const now=await page.evaluate(()=>Date.now());setChartData(first,{meter_id:first,points:[{observed_at_ms:now-1000,total_m3:'12345.6'}]});setChartData(second,{meter_id:second,points:[{observed_at_ms:now,total_m3:'invalid'}]});
+    const now=await page.evaluate(()=>Date.now());setChartData(first,{meter_id:first,points:[{observed_at_ms:now-1000,raw_m3:'12345.6',break_before:false}]});setChartData(second,{meter_id:second,points:[{observed_at_ms:now,raw_m3:'invalid',break_before:false}]});
     const oldRequest=page.waitForRequest(r=>r.url().endsWith(rangePath(first)));await page.getByRole('tab',{name:'History',exact:true}).click();await oldRequest;
     const aborted=page.waitForEvent('requestfailed',{predicate:r=>r.url().endsWith(rangePath(first))});await page.getByLabel('Select water meter',{exact:true}).selectOption(second);
     assert.match((await aborted).failure()?.errorText??'',/ERR_ABORTED/);await page.getByText('No confirmed reading yet',{exact:true}).waitFor();assert.equal(await page.locator('.reading-chart').count(),0);
     await page.getByRole('tab',{name:'History',exact:true}).click();const chart=page.locator('.reading-chart');await chart.getByText('Reading trend unavailable.',{exact:true}).waitFor();
     assert.equal(await chart.locator('.reading-chart-selected').count(),0);assert.doesNotMatch(await chart.innerText(),/12345|invalid/);
-    const older={observed_at_ms:now-2*86400000,total_m3:'3.1'};setChartData(second,{meter_id:second,points:[older]});
+    const older={observed_at_ms:now-2*86400000,raw_m3:'3.1',break_before:false};setChartData(second,{meter_id:second,points:[older]});
     await page.getByRole('button',{name:'Refresh displayed data',exact:true}).click();await chart.getByText('No readings in this range',{exact:true}).waitFor();assert.equal(await chart.locator('.reading-chart-selected').count(),0);
     await chart.getByRole('button',{name:'All',exact:true}).click();await chart.getByText('Only one reading in this range.',{exact:true}).waitFor();assert.match(await chart.locator('.reading-chart-announcement').innerText(),/3\.1 m³/);assert.equal(await chart.locator('.reading-chart-line').count(),0);assert.equal(await chart.locator('.reading-chart-measured-band,.reading-chart-gap-band').count(),0);
     await page.getByRole('tab',{name:'Overview',exact:true}).click();await page.getByText('No confirmed reading yet',{exact:true}).waitFor();const before=requests.filter(r=>r.path.endsWith('/reading-series')).length;await page.clock.runFor(30000);assert.equal(requests.filter(r=>r.path.endsWith('/reading-series')).length,before);assert.equal(await page.locator('.reading-chart').count(),0);assert.equal(calls.length,0);
@@ -2205,7 +2205,7 @@ test('History chart regular local ticks remain legible responsively and distingu
   for(const [width,ingress] of [[1440,false],[320,true]])await withPage(width,'de-DE',async({page,calls,setChartData})=>{
     const id=initial.id,to=Date.parse('2026-02-18T18:05:00+01:00'),from=Date.parse('2026-02-18T15:25:00+01:00');
     await page.clock.setFixedTime(new Date(to+600000));
-    setChartData(id,{meter_id:id,points:[{observed_at_ms:from,total_m3:'288.85'},{observed_at_ms:from+300000,total_m3:'288.851'},{observed_at_ms:to-300000,total_m3:'288.852'},{observed_at_ms:to,total_m3:'288.853'}]});
+    setChartData(id,{meter_id:id,points:[{observed_at_ms:from,raw_m3:'288.85',break_before:false},{observed_at_ms:from+300000,raw_m3:'288.851',break_before:false},{observed_at_ms:to-300000,raw_m3:'288.852',break_before:false},{observed_at_ms:to,raw_m3:'288.853',break_before:false}]});
     await page.getByRole('tab',{name:'Verlauf',exact:true}).click();const chart=page.locator('.reading-chart'),ticks=chart.locator('.reading-chart-time-tick');
     await chart.locator('.reading-chart-announcement').getByText(/288,853/).waitFor({state:'attached'});await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));
     const localTicks=await ticks.allTextContents();
@@ -2216,7 +2216,7 @@ test('History chart regular local ticks remain legible responsively and distingu
     // must use actual elapsed time with distinct local UTC offsets.
     if(width===1440){
       const a=Date.parse('2026-10-25T01:45:00+02:00'),b=Date.parse('2026-10-25T03:15:00+01:00');
-      await page.clock.setFixedTime(new Date(b+600000));setChartData(id,{meter_id:id,points:[{observed_at_ms:a,total_m3:'288.85'},{observed_at_ms:b,total_m3:'288.86'}]});
+      await page.clock.setFixedTime(new Date(b+600000));setChartData(id,{meter_id:id,points:[{observed_at_ms:a,raw_m3:'288.85',break_before:false},{observed_at_ms:b,raw_m3:'288.86',break_before:false}]});
       await page.getByRole('button',{name:'Angezeigte Daten aktualisieren',exact:true}).click();await chart.locator('.reading-chart-announcement').getByText(/288,86/).waitFor({state:'attached'});
       const labels=await ticks.allTextContents();assert(labels.some(l=>l.includes('02:00')&&l.includes('+2')));assert(labels.some(l=>l.includes('02:00')&&l.includes('+1')));assert.equal(new Set(labels).size,labels.length);await chart.locator('svg').focus();await page.keyboard.press('Home');assert.match(await chart.locator('.reading-chart-announcement').innerText(),/GMT\+2/);await page.keyboard.press('End');assert.match(await chart.locator('.reading-chart-announcement').innerText(),/GMT\+1/);
     }
@@ -2228,7 +2228,7 @@ test('History chart regular local ticks remain legible responsively and distingu
 test('History chart tooltip anchors exact retained point on hover, keyboard and touch without layout shifts',async()=>{
   for(const [width,language,ingress,touch] of [[1200,'en-US',false,false],[320,'de-DE',true,true]])await withPage(width,language,async({page,calls,setChartData})=>{
     const de=language==='de-DE',id=initial.id,a=Date.parse('2026-10-25T02:05:07.123+02:00'),b=Date.parse('2026-10-25T02:05:07.456+01:00');
-    await page.clock.setFixedTime(new Date(b+600000));setChartData(id,{meter_id:id,points:[{observed_at_ms:a,total_m3:'288.853001'},{observed_at_ms:b,total_m3:'288.853002'}]});
+    await page.clock.setFixedTime(new Date(b+600000));setChartData(id,{meter_id:id,points:[{observed_at_ms:a,raw_m3:'288.853001',break_before:false},{observed_at_ms:b,raw_m3:'288.853002',break_before:false}]});
     await page.getByRole('tab',{name:de?'Verlauf':'History',exact:true}).click();
     const chart=page.locator('.reading-chart'),plot=chart.locator('svg'),tooltip=chart.locator('.reading-chart-tooltip'),marker=chart.locator('.reading-chart-selected');
     await marker.waitFor();await page.waitForFunction(()=>document.querySelector('.reading-chart-svg').viewBox.baseVal.width===Math.max(240,Math.round(document.querySelector('.reading-chart-svg').getBoundingClientRect().width)));

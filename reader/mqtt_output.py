@@ -24,8 +24,9 @@ _QUALITIES=frozenset(("unknown","good","uncertain","rejected"))
 @dataclass(frozen=True)
 class AcceptedObservation:
     event_sequence: int          # durable accepted event sequence, never attempt id
-    total_ml: int                 # exact cumulative (not raw dial/roller)
+    raw_ml: int                   # exact physical dial/roller display
     observed_at: datetime         # capture time UTC-aware
+    reset_at: datetime | None=None # explicitly reviewed baseline reset preceding this reading
 
 @dataclass(frozen=True)
 class MeterOutput:
@@ -70,22 +71,26 @@ def _valid_id(value: str) -> bool:
 
 def _volume(value: int) -> str:
     if type(value) is not int or not 0<=value<=_MAX_ML:
-        raise ValueError("Invalid accepted cumulative volume")
+        raise ValueError("Invalid accepted physical display")
     return f"{value//1000000}.{value%1000000:06d}"
 
-def _event_key(event: AcceptedObservation) -> tuple[int,int,str]:
+def _event_key(event: AcceptedObservation) -> tuple[int,int,str,str|None]:
     if (type(event.event_sequence) is not int or not 1<=event.event_sequence<=_MAX_ML or
         not isinstance(event.observed_at,datetime) or event.observed_at.utcoffset() is None):
         raise ValueError("Invalid accepted observation identity/time")
-    _volume(event.total_ml)
-    return event.event_sequence,event.total_ml,event.observed_at.astimezone(timezone.utc).isoformat()
+    _volume(event.raw_ml)
+    reset=event.reset_at
+    if reset is not None and (not isinstance(reset,datetime) or reset.utcoffset() is None or reset>=event.observed_at):
+        raise ValueError("Invalid accepted baseline-reset time")
+    return (event.event_sequence,event.raw_ml,event.observed_at.astimezone(timezone.utc).isoformat(),
+            reset.astimezone(timezone.utc).isoformat() if reset is not None else None)
 
 class OutputJournal:
     """Durable attempted ownership and ACK hashes, kept separately from history.
 
     Persist ownership BEFORE sending, even if PUBACK is lost. Persist the
     highest accepted event used for output BEFORE measurement publish to
-    prevent accidental older/reversed totals after an uncertain delivery.
+    prevent accidental older/reversed physical readings after uncertain delivery.
     Single worker only, not a distributed client lock.
     """
     def __init__(self,path: str):
@@ -99,6 +104,11 @@ class OutputJournal:
               installation TEXT NOT NULL, meter TEXT NOT NULL,
               event_sequence INTEGER NOT NULL,total_ml INTEGER NOT NULL,observed_at TEXT NOT NULL,
               PRIMARY KEY(installation,meter)
+            );
+            CREATE TABLE IF NOT EXISTS mqtt_raw_event_floor (
+              installation TEXT NOT NULL, meter TEXT NOT NULL,
+              event_sequence INTEGER NOT NULL,raw_ml INTEGER NOT NULL,observed_at TEXT NOT NULL,
+              reset_at TEXT, PRIMARY KEY(installation,meter)
             );
         """)
         self.db.commit()
@@ -125,19 +135,33 @@ class OutputJournal:
                 self.db.execute("UPDATE mqtt_owned SET ack_hash=? WHERE installation=? AND broker=? AND topic=?",
                                 (sha256(payload.encode()).hexdigest(),installation,broker,topic))
     def has_event(self,installation: str,meter: str) -> bool:
-        return self.db.execute("SELECT 1 FROM mqtt_event_floor WHERE installation=? AND meter=?",
-                               (installation,meter)).fetchone() is not None
+        return any(self.db.execute(f"SELECT 1 FROM {table} WHERE installation=? AND meter=?",
+                       (installation,meter)).fetchone() is not None
+                   for table in ("mqtt_event_floor","mqtt_raw_event_floor"))
     def allow_event(self,installation: str,meter: str,event: AcceptedObservation) -> bool:
         key=_event_key(event)
-        old=self.db.execute("SELECT event_sequence,total_ml,observed_at FROM mqtt_event_floor WHERE installation=? AND meter=?",
+        stamp=event.observed_at.astimezone(timezone.utc)
+        # A previous-version cumulative value is not a comparable physical
+        # reading. Keep its replay/time fence but never reuse its numeric value.
+        previous=self.db.execute("SELECT event_sequence,observed_at FROM mqtt_event_floor WHERE installation=? AND meter=?",
+                               (installation,meter)).fetchone()
+        if previous is not None and (key[0]<=previous[0] or stamp<=datetime.fromisoformat(previous[1])):return False
+        if self.db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mqtt_raw_upgrade_cutoff'").fetchone():
+            cutoff=self.db.execute("SELECT event_sequence,observed_at_ms FROM mqtt_raw_upgrade_cutoff WHERE meter=?",(meter,)).fetchone()
+            if cutoff is not None:
+                from datetime import timedelta
+                cutoff_time=datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(milliseconds=cutoff[1])
+                if key[0]<=cutoff[0] or stamp<=cutoff_time:return False
+        old=self.db.execute("SELECT event_sequence,raw_ml,observed_at,reset_at FROM mqtt_raw_event_floor WHERE installation=? AND meter=?",
                             (installation,meter)).fetchone()
         if old is not None:
-            if key[0]<old[0] or key[1]<old[1] or (key[0]==old[0] and key!=old):
-                return False
-            if key[0]>old[0] and datetime.fromisoformat(key[2])<=datetime.fromisoformat(old[2]):
-                return False
+            if key[0]<old[0] or (key[0]==old[0] and key!=old):return False
+            if key[0]>old[0]:
+                before=datetime.fromisoformat(old[2])
+                if stamp<=before:return False
+                if key[1]<old[1] and (event.reset_at is None or event.reset_at<=before):return False
         with self.db:
-            self.db.execute("INSERT INTO mqtt_event_floor VALUES (?,?,?,?,?) ON CONFLICT(installation,meter) DO UPDATE SET event_sequence=excluded.event_sequence,total_ml=excluded.total_ml,observed_at=excluded.observed_at",
+            self.db.execute("INSERT INTO mqtt_raw_event_floor VALUES (?,?,?,?,?,?) ON CONFLICT(installation,meter) DO UPDATE SET event_sequence=excluded.event_sequence,raw_ml=excluded.raw_ml,observed_at=excluded.observed_at,reset_at=excluded.reset_at",
                             (installation,meter,*key))
         return True
 
@@ -183,8 +207,8 @@ class MqttReconciler:
         result[self._topic(meter.meter_id,"status")]=meter.status
         result[self._topic(meter.meter_id,"errors")]=str(meter.error_count)
         if meter.latest_accepted is not None:
-            _,total,stamp=_event_key(meter.latest_accepted)
-            result[self._topic(meter.meter_id,"water")]=_volume(total)
+            _,raw,stamp,_=_event_key(meter.latest_accepted)
+            result[self._topic(meter.meter_id,"water")]=_volume(raw)
             result[self._topic(meter.meter_id,"last_valid")]=stamp
         return result
 

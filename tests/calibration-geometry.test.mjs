@@ -124,3 +124,36 @@ test("JPEG predecode scanner rejects oversized, truncated and missing-SOF inputs
   assert.throws(()=>jpegHeaderDimensions(new Uint8Array([0xff,0xd8,0xff,0xe0,0,20,1,0xff,0xd9])),e=>e.code==="image_invalid");
   assert.throws(()=>jpegHeaderDimensions(new Uint8Array([0xff,0xd8,0xff,0xd9])),e=>e.code==="image_invalid");
 });
+
+import {calibrationView,moveRegionGroup,templateDigitRect} from "../web/calibration-geometry.mjs";
+test("zoom and pan preserve full oriented native coordinates at multiple magnifications",()=>{
+  const frame={width:800,height:500},viewport={left:10,top:20,width:400,height:400};
+  for(const zoom of [1,2,4,8]){
+    const view=calibrationView(frame,{zoom,cx:600000,cy:400000});
+    const point={x:view.cx,y:view.cy};
+    assert.deepEqual(pointFromClient({x:210,y:220},viewport,frame,{view}),point);
+    assert.deepEqual(pointFromClient({x:10,y:95},viewport,frame,{view}),{x:Math.round(view.x/800*1e6),y:Math.round(view.y/500*1e6)});
+    assert.equal(pointFromClient({x:210,y:80},viewport,frame,{view}),null);
+  }
+  const edge=calibrationView(frame,{zoom:4,cx:0,cy:2e6});
+  assert.deepEqual([edge.x,edge.y,edge.width,edge.height],[0,375,200,125]);
+  assert.deepEqual(pointFromClient({x:410,y:345},viewport,frame,{view:edge}),{x:250000,y:1000000});
+  assert.deepEqual(calibrationView(frame,{zoom:999,cx:NaN}),calibrationView(frame,{zoom:8}));
+});
+test("moving the grid clamps every rectangle by one translation and preserves its dimensions",()=>{
+  const regions=[geometry.digits[0],{id:"digit2",rect:{x:350000,y:200000,width:200000,height:100000},exponent:0}];
+  const snapshot=structuredClone(regions),frame=orientationFrame({width:800,height:500},{quarter_turns:0,fine_millidegrees:0});
+  const moved=moveRegionGroup(regions,900000,-900000,frame);
+  assert.deepEqual(moved.map(r=>r.rect),[{x:550000,y:0,width:200000,height:100000},{x:800000,y:0,width:200000,height:100000}]);
+  assert.deepEqual(regions,snapshot);
+  const rotated=orientationFrame({width:800,height:500},{quarter_turns:0,fine_millidegrees:45000});
+  assert.equal(moveRegionGroup(regions,-100000,-200000,rotated),null);
+});
+test("new template uses first digit dimensions and vertical line without sharing geometry",()=>{
+  const first=geometry.digits[0],template=templateDigitRect(first,550000);
+  assert.deepEqual(template,{x:450000,y:200000,width:200000,height:100000});
+  template.height=50;
+  assert.equal(first.rect.height,100000);
+  assert.deepEqual(templateDigitRect(first,999999),{x:800000,y:200000,width:200000,height:100000});
+  assert.equal(templateDigitRect({rect:{x:0,y:900000,width:10,height:200000}},0),null);
+});

@@ -108,6 +108,17 @@ def _rect(value, frame):
     return result
 
 
+def validate_static_anchors(value, frame):
+    """Optional inclusion rectangles; actual static pixels are sampled after
+    subtracting changing regions and source padding. Empty = legacy behavior."""
+    if not isinstance(value,list) or len(value)>4:
+        raise CalibrationError("There may be up to four static alignment anchors")
+    result=[_rect(rect,frame) for rect in value]
+    if any(rect in result[:i] for i,rect in enumerate(result)):
+        raise CalibrationError("Static alignment anchors must be unique")
+    return result
+
+
 def _region(value, frame, *, dial=False):
     keys = ("id", "rect", "exponent", "center", "zero", "direction") if dial else ("id", "rect", "exponent")
     item = _object(value, keys, "dial region" if dial else "digit region")

@@ -1,6 +1,6 @@
 # Water Meter Reader
 
-A lightweight, self-hosted water meter reader for mechanical water meters. The project is intended to acquire still images from compatible HTTP cameras, recognize configured digits and optional analog dials locally, validate cumulative readings conservatively, and optionally publish confirmed totals to Home Assistant via MQTT.
+A lightweight, self-hosted water meter reader for mechanical water meters. The project is intended to acquire still images from compatible HTTP cameras, recognize configured digits and optional analog dials locally, validate physical meter readings conservatively, and optionally publish confirmed meter displays to Home Assistant via MQTT.
 
 The reader runs as a standalone Docker/Compose service with a local browser setup and diagnostic interface. It does not depend on Home Assistant or an external recognition service for local reading. An experimental Home Assistant OS app uses the same implementation.
 
@@ -28,7 +28,7 @@ The exact local build of revision `b864db2` was installed and tested on an isola
 
 ## Project status
 
-The MVP is in development. The local workspace supports camera sources, snapshot tests, calibrated JPEG references, provisional region suggestions and digit/dial candidate diagnostics. The meter overview keeps confirmed totals, unconfirmed optical hints, recent diagnostic images and attempt status distinct; history retains the corresponding local reading and attempt records.
+The MVP is in development. The local workspace supports camera sources, snapshot tests, calibrated JPEG references, provisional region suggestions and digit/dial candidate diagnostics. The meter overview keeps confirmed physical readings, unconfirmed optical hints, recent diagnostic images and attempt status distinct; history retains the corresponding local reading and attempt records.
 
 Explicitly enabled meters can run bounded scheduled measurement attempts or request a new attempt from the overview with **Measure now**. This request follows the same acquisition, clock and recognition qualification checks, and is not a confirmed measurement. Meter management supports rename, configuration and pause/resume. Deleting a meter requires explicit confirmation, removes its associated local records and images without deleting shared camera sources, and is blocked while global Home Assistant output is enabled or the meter still owns retained MQTT topics. Complete previously authorized cleanup separately before deletion.
 

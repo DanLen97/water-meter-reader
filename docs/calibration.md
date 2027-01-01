@@ -73,6 +73,27 @@ Names, unchanged values and unrelated operation edits do not by themselves
 change the geometry revision. Every legacy camera,
 reference, and meter mutation route shares these invalidations.
 
+## Precision image editing
+
+The guided setup explains each step before creation; Advanced setup remains
+available for direct access to every setting. In Reference and in the digit
+or dial editor, zoom in up to 800%, return to the whole image, or activate
+**Pan image** and drag the viewport (also using arrow keys). Zoom, pan and
+movable alignment-guide lines affect only the temporary view; saving rotation
+or regions still uses the full oriented image coordinates, never viewport
+coordinates.
+
+**Mark manually** is available during setup and while editing an existing
+meter. Draw the first digit rectangle. By default, click the horizontal
+centre of each following digit to copy the first rectangle's width, height
+and top edge. Uncheck **Match the first digit size and height** to draw a
+free-size rectangle; all boxes stay individually editable via their handles
+or exact numeric fields. **Move digit grid** translates all digit boxes by a
+shared offset without resizing them; arrow keys move roughly one native
+pixel, Shift+arrow moves ten. A group move cannot force regions into rotation
+padding. Changes remain draft until the ordinary explicit save/review; neither
+viewport interaction nor a suggested box confirms calibration.
+
 ## Configured regions and exact volume
 
 A digit region is `{id,rect,exponent}`. A dial region is

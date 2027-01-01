@@ -9,7 +9,7 @@ from enum import StrEnum
 from typing import Literal
 
 from .volume import MAX_VOLUME_ML
-from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY,R3_PRIMARY_POLICY_ID,R3_PRIMARY_THRESHOLDS
+from .operational_identity import V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY,R3_PRIMARY_POLICY_IDS,R3_PRIMARY_THRESHOLDS
 from .physics_context import bound_proof
 from .last_center import bound_proof as bound_last_center_proof
 from .roller_corroboration import bound_proof as bound_roller_proof
@@ -194,7 +194,7 @@ class Policy:
             raise ValueError("Policy requires explicit positive quality thresholds")
         if self.min_spacing_ms * (self.frame_count - 1) > self.max_burst_span_ms:
             raise ValueError("Burst timing policy cannot permit the required captures")
-        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id,V2_BOOTSTRAP_POLICY.policy_id,R3_PRIMARY_POLICY_ID):
+        if self.adapter_policy_id not in (None, V2_OPERATIONAL_POLICY.policy_id, V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id,V2_BOOTSTRAP_POLICY.policy_id,*R3_PRIMARY_POLICY_IDS):
             raise ValueError("Unknown operational evidence policy")
 
 
@@ -253,7 +253,7 @@ def _valid_observed_time(value: object) -> bool:
 
 
 def _compose_frame(layout: Layout, frame: Frame, policy: Policy, assisted_places=()) -> CompleteCandidate | Reason:
-    operational = policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id,R3_PRIMARY_POLICY_ID)
+    operational = policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id,*R3_PRIMARY_POLICY_IDS)
     if operational:
         # Narrow static raw-digit contract: no dials, guessed carry, wrap,
         # calibrated alignment score or calibrated digit confidence. Static
@@ -285,7 +285,7 @@ def _compose_frame(layout: Layout, frame: Frame, policy: Policy, assisted_places
         if not _int_between(evidence.contribution_ml, 0, 9 * region.weight_ml) or evidence.contribution_ml % region.weight_ml:
             return Reason.REGION_SIGNIFICANCE
         if operational:
-            minimum=(R3_PRIMARY_THRESHOLDS[place] if policy.adapter_policy_id==R3_PRIMARY_POLICY_ID
+            minimum=(R3_PRIMARY_THRESHOLDS[place] if policy.adapter_policy_id in R3_PRIMARY_POLICY_IDS
                      else 500_001 if place in assisted_places else max(900_000,policy.min_confidence_ppm))
             if evidence.confidence_ppm is not None or not _int_between(evidence.raw_score_ppm, minimum, _PPM_MAX):
                 return Reason.REGION_CONFIDENCE
@@ -470,7 +470,7 @@ def evaluate_burst(snapshot: Snapshot, layout: Layout, attempt: Attempt, policy:
         if isinstance(candidate, Reason):
             return reject(candidate)
         candidates.append(candidate)
-    if policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id,R3_PRIMARY_POLICY_ID) and len({c.raw_ml for c in candidates}) != 1:
+    if policy.adapter_policy_id in (V2_OPERATIONAL_POLICY.policy_id,V2_CONTEXT_POLICY.policy_id,*R3_PRIMARY_POLICY_IDS) and len({c.raw_ml for c in candidates}) != 1:
         return reject(Reason.BURST_DISAGREEMENT)
     capacity = layout.capacity_ml
     elapsed = attempt.frames[-1].observed_at_ms - prior.observed_at_ms

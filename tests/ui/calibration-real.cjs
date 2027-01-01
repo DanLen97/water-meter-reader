@@ -447,3 +447,140 @@ test("stale camera source revision rejects setup atomically until explicit revie
     await overflow();
   });
 });
+
+test("marked digit strip yields unconfirmed editable grid in local UI",{timeout:90000},async()=>{
+  await withService(1100,async({page,get,writes})=>{
+    const before=(await get("/api/v1/meters")).meters;
+    await action(page,"New meter").click();await action(page,"Advanced setup").click();
+    await page.locator('#camera-source:not([disabled])').waitFor();await field(page,"Meter name","Synthetic strip");
+    await next(page,"2 Reference");await chooseImage(page,syntheticReference());await next(page,"3 Roller digits");
+    await page.getByText("Suggest digit strip only",{exact:true}).click();
+    const svg=page.getByRole("img",{name:"Draw digit strip",exact:true});await svg.scrollIntoViewIfNeeded();
+    const points=await svg.evaluate(node=>{const box=node.getBoundingClientRect(),v=node.viewBox.baseVal,scale=Math.min(box.width/v.width,box.height/v.height),w=v.width*scale,h=v.height*scale;return [[.15,.25],[.85,.45]].map(f=>({x:box.left+(box.width-w)/2+f[0]*w,y:box.top+(box.height-h)/2+f[1]*h}));});
+    await page.mouse.move(points[0].x,points[0].y);await page.mouse.down();await page.mouse.move(points[1].x,points[1].y,{steps:10});await page.mouse.up();
+    await field(page,"Wheel count",4);await action(page,"Suggest marked strip").click();
+    await page.getByText(/Tentative equal grid/).waitFor();await action(page,"Add all suggestions").click();
+    assert.equal(await page.locator(".region-list button").count(),4);
+    await action(page,"Cancel").click();await page.getByRole("heading",{name:"Demo meter",exact:true}).waitFor();
+    assert.deepEqual((await get("/api/v1/meters")).meters,before);
+    assert(writes.every(w=>w.path==="/api/v1/proposals"));
+  });
+});
+
+test("optional static anchors preview, save and reconfirm in local UI",{timeout:90000},async()=>{
+  await withService(1100,async({page,get,mutate})=>{
+    const image=execFileSync(python,["-c","import sys;sys.path.insert(0,'tests');from test_alignment import frame;frame().save(sys.stdout.buffer,'JPEG',quality=96)"],{cwd:root,timeout:10000});
+    const cfg=await mutate("POST","/api/v1/meters/setup",{name:"Synthetic anchors",source_id:null,source_revision:null,reference_jpeg_base64:image.toString("base64"),orientation:{quarter_turns:0,fine_millidegrees:0},digits:[{id:"digit-one",rect:rect(100000,200000,200000,100000),exponent:0}],dials:[{id:"dial-tenth",rect:rect(400000,600000,200000,200000),exponent:-1,center:{x:500000,y:700000},zero:{x:500000,y:600000},direction:"cw"}],operation:{interval_seconds:300,max_rate_m3_per_hour:"1.25",frames_per_attempt:3,retry_count:2,ha_included:false,baseline_m3:"2.3"},confirm_calibration:true,confirm_baseline:true},201);
+    await page.reload();await selectMeter(page,cfg.id,cfg.name);await page.getByRole("tab",{name:"Configuration"}).click();await action(page,"5 Operation").click();
+    await page.getByText("Static alignment anchors (optional)",{exact:true}).click();
+    const drag=async(a,b)=>{
+      const target=page.getByRole("img",{name:"Draw static anchors",exact:true});await target.scrollIntoViewIfNeeded();
+      const points=await target.evaluate((node,[a,b])=>{const box=node.getBoundingClientRect(),v=node.viewBox.baseVal,scale=Math.min(box.width/v.width,box.height/v.height),w=v.width*scale,h=v.height*scale;return [a,b].map(f=>({x:box.left+(box.width-w)/2+f[0]*w,y:box.top+(box.height-h)/2+f[1]*h}));},[a,b]);
+      await page.mouse.move(points[0].x,points[0].y);await page.mouse.down();await page.mouse.move(points[1].x,points[1].y,{steps:10});await page.mouse.up();
+    };
+    await drag([.002,.002],[.998,.65]);await drag([.002,.65],[.5,.998]);
+    await action(page,"Check anchors on reference").click();await page.getByText(/Reference and small test shift passed/).waitFor();await action(page,"Save anchors").click();
+    const saved=await waitConfig(get,cfg.id,c=>c.static_anchors?.length===2);assert.equal(saved.calibration_status,"needs_confirmation");assert.equal(saved.operation.enabled,false);
+    await action(page,"Confirm geometry").click();const confirmed=await waitConfig(get,cfg.id,c=>c.calibration_status==="confirmed");assert.equal(confirmed.static_anchors.length,2);
+  });
+});
+
+
+test("precision zoom, pan, first-digit template and grid translation use native coordinates in guided and existing calibration",{timeout:180000},async()=>{
+  await withService(1100,async({page,get,overflow,writes})=>{
+    const name="Synthetic precision editor",image=syntheticReference();
+    const before=(await get("/api/v1/meters")).meters.length;
+    await action(page,"New meter").click();
+    await page.locator('#camera-source:not([disabled])').waitFor();
+    await field(page,"Meter name",name);
+    await chooseImage(page,image);
+    const canvas=page.locator(".calibration-canvas:not(.roi-selection-canvas)");
+    await canvas.waitFor();
+    assert.equal(await canvas.getAttribute("viewBox"),"0 0 480 640");
+    await page.getByText("Step 1 of 4",{exact:true}).waitFor();
+    await action(page,"Zoom in").click();
+    assert.equal(await canvas.getAttribute("viewBox"),"120 160 240 320");
+    await action(page,"Pan image").click();
+    await page.keyboard.press("ArrowRight");
+    assert.equal(await canvas.getAttribute("viewBox"),"150 160 240 320");
+    const screen=async(x,y)=>{await canvas.scrollIntoViewIfNeeded();return canvas.evaluate((svg,coords)=>{
+      const p=svg.createSVGPoint();p.x=480*coords[0];p.y=640*coords[1];const mapped=p.matrixTransform(svg.getScreenCTM());return {x:mapped.x,y:mapped.y};
+    },[x,y]);};
+    const drag=async(x,y,x2,y2)=>{const a=await screen(x,y),b=await screen(x2,y2);await page.mouse.move(a.x,a.y);await page.mouse.down();await page.mouse.move(b.x,b.y,{steps:5});await page.mouse.up();};
+    const click=async(x,y)=>{const p=await screen(x,y);await page.mouse.click(p.x,p.y);};
+    await drag(.55,.5,.60,.5);
+    const panned=Number((await canvas.getAttribute("viewBox")).split(" ")[0]);
+    assert(panned<150&&panned>120,"pan must translate the view, not geometry");
+    await action(page,"Fit image").click();
+    assert.equal(await canvas.getAttribute("viewBox"),"0 0 480 640");
+    const firstLine=canvas.locator(".alignment-guides line").first();
+    const lineX=await firstLine.getAttribute("x1");
+    await action(page,"Move alignment guides").click();await page.keyboard.press("ArrowRight");
+    assert.notEqual(await firstLine.getAttribute("x1"),lineX);
+    await action(page,"Reset alignment guides").click();
+    assert.equal(await firstLine.getAttribute("x1"),lineX);
+    await action(page,"Move alignment guides").click();
+    await next(page,"2 Digits");
+    await page.getByText("Step 2 of 4",{exact:true}).waitFor();
+    await field(page,"Digits before decimal",2);await field(page,"Digits after decimal",0);
+    await action(page,"Zoom in").click();await action(page,"Zoom in").click();
+    assert.equal(await canvas.getAttribute("viewBox"),"180 240 120 160");
+    const boxes=()=>canvas.locator("rect.roi-box[data-region-id]").evaluateAll(nodes=>nodes.map(n=>({id:n.getAttribute("data-region-id"),x:Number(n.getAttribute("x")),y:Number(n.getAttribute("y")),w:Number(n.getAttribute("width")),h:Number(n.getAttribute("height"))})));
+    await action(page,"Mark manually").click();await drag(.40,.42,.46,.54);
+    assert.equal((await boxes()).length,1);
+    const first=(await boxes())[0];
+    assert(Math.abs(first.x-192)<2&&Math.abs(first.y-268.8)<2&&Math.abs(first.w-28.8)<2&&Math.abs(first.h-76.8)<2,"zoomed drag must map to full-image coordinates");
+    assert.equal(await page.getByRole("checkbox",{name:"Match the first digit size and height"}).isChecked(),true);
+    await click(.55,.51);
+    let rows=await boxes();assert.equal(rows.length,2);
+    assert.equal(rows[1].w,rows[0].w);assert.equal(rows[1].h,rows[0].h);assert.equal(rows[1].y,rows[0].y);
+    assert(Math.abs(rows[1].x+rows[1].w/2-264)<2);
+    // Zoom, pan and template marking do not write configuration until reviewed.
+    assert.equal((await get("/api/v1/meters")).meters.length,before);
+    assert(!writes.some(w=>w.path.includes("/meters/setup")));
+    await action(page,"Move digit grid").click();
+    await page.keyboard.press("ArrowRight");
+    const shifted=await boxes();
+    for(let i=0;i<rows.length;i++){
+      assert(Math.abs(shifted[i].x-rows[i].x-1)<.01,"one keyboard arrow moves one native pixel");
+      assert.equal(shifted[i].y,rows[i].y);assert.equal(shifted[i].w,rows[i].w);assert.equal(shifted[i].h,rows[i].h);
+    }
+    await drag(.47,.59,.48,.60);
+    const dragged=await boxes();
+    for(let i=0;i<shifted.length;i++){
+      assert(Math.abs(dragged[i].x-shifted[i].x-4.8)<2&&Math.abs(dragged[i].y-shifted[i].y-6.4)<2,"group drag maps native coordinates");
+      assert.equal(dragged[i].w,shifted[i].w);assert.equal(dragged[i].h,shifted[i].h);
+    }
+    await action(page,"Move digit grid").click();
+    await action(page,"Fit image").click();
+    assert.deepEqual(await boxes(),dragged);
+    await next(page,"3 Pointers");await action(page,"Skip pointers").click();await activeStep(page,"4 Review");
+    await field(page,"Manual baseline (m\u00b3)",12);await field(page,"Maximum rate (m\u00b3/h)",2);
+    await action(page,"Reviewed & create").click();await page.getByRole("heading",{name,exact:true}).waitFor();
+    const meter=(await get("/api/v1/meters")).meters.find(m=>m.name===name);assert(meter);
+    const persisted=await get(configPath(meter.id));assert.equal(persisted.digits.length,2);
+    assert.equal(persisted.digits[0].rect.width,persisted.digits[1].rect.width);
+    assert.equal(persisted.digits[0].rect.height,persisted.digits[1].rect.height);
+    assert.equal(persisted.digits[0].rect.y,persisted.digits[1].rect.y);
+    assert.equal(persisted.operation.enabled,false);
+    // Existing meters also use the manual image editor, with independent saves.
+    await page.getByRole("tab",{name:"Configuration"}).click();await action(page,"3 Roller digits").click();await canvas.waitFor();
+    await action(page,"Digit 2").click();await action(page,"Remove region").click();
+    await action(page,"Zoom in").click();await action(page,"Mark manually").click();
+    await click(.62,.50);rows=await boxes();assert.equal(rows.length,2);
+    assert.equal(rows[1].w,rows[0].w);assert.equal(rows[1].h,rows[0].h);assert.equal(rows[1].y,rows[0].y);
+    await field(page,"Height (%)",10);
+    rows=await boxes();assert.notEqual(rows[1].h,rows[0].h,"each rectangle remains independently editable");
+    // Free drawing remains an explicit alternative to a matched-size template.
+    await page.getByRole("checkbox",{name:"Match the first digit size and height"}).uncheck();
+    await drag(.60,.62,.65,.66);
+    const free=await boxes();assert.equal(free.length,3);assert.notEqual(free[2].w,free[0].w);assert.notEqual(free[2].h,free[0].h);
+    await action(page,"Remove region").click();
+    assert.deepEqual((await get(configPath(meter.id))).digits,persisted.digits);
+    await action(page,"Save").click();
+    const saved=await waitConfig(get,meter.id,c=>c.geometry_revision>persisted.geometry_revision);
+    assert.equal(saved.digits.length,2);assert.equal(saved.digits[0].id,persisted.digits[0].id);
+    assert.equal(saved.digits[1].rect.height,100000);assert.equal(saved.operation.enabled,false);
+    await overflow();
+  });
+});

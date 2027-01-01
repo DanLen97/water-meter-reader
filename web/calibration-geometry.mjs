@@ -78,16 +78,50 @@ export function resizeRegion(region,bottomRight,minimum=1) {
   return {...region,rect:{x,y,width,height}};
 }
 
-// Map a mouse/touch client point onto an object-fit:contain viewport.
+// The zoomed view is UI-only: normalized position, never calibration data.
+// Uniform zoom preserves the oriented image aspect ratio, including padding.
+export function calibrationView(frame,{zoom=1,cx=coordinateUnit/2,cy=coordinateUnit/2}={}) {
+  const z=clamp(Number.isFinite(zoom)?zoom:1,1,8), half=coordinateUnit/(2*z);
+  const x=clamp(Number.isFinite(cx)?cx:coordinateUnit/2,half,coordinateUnit-half);
+  const y=clamp(Number.isFinite(cy)?cy:coordinateUnit/2,half,coordinateUnit-half);
+  return {zoom:z,cx:x,cy:y,x:(x-half)/coordinateUnit*frame.width,y:(y-half)/coordinateUnit*frame.height,width:frame.width/z,height:frame.height/z};
+}
+
+// Map a mouse/touch client point onto the actual contained, possibly zoomed image.
+// The result is *always* normalized to the whole oriented canvas, not the view.
 // Letterbox clicks have no geometry; a previously active drag may clamp outside.
-export function pointFromClient(client,viewport,frame,{clampOutside=false}={}) {
-  if(!(viewport.width>0 && viewport.height>0 && frame.width>0 && frame.height>0))return null;
-  const scale=Math.min(viewport.width/frame.width,viewport.height/frame.height);
-  const width=frame.width*scale,height=frame.height*scale;
+export function pointFromClient(client,viewport,frame,{clampOutside=false,view=null}={}) {
+  const box=view??{x:0,y:0,width:frame.width,height:frame.height};
+  if(!(viewport.width>0 && viewport.height>0 && frame.width>0 && frame.height>0 && box.width>0 && box.height>0))return null;
+  const scale=Math.min(viewport.width/box.width,viewport.height/box.height);
+  const width=box.width*scale,height=box.height*scale;
   const x=(client.x-viewport.left-(viewport.width-width)/2)/width;
   const y=(client.y-viewport.top-(viewport.height-height)/2)/height;
   if(!Number.isFinite(x)||!Number.isFinite(y)||(!clampOutside&&(x<0||x>1||y<0||y>1)))return null;
-  return {x:Math.round(clamp(x,0,1)*coordinateUnit),y:Math.round(clamp(y,0,1)*coordinateUnit)};
+  return {
+    x:Math.round(clamp((box.x+clamp(x,0,1)*box.width)/frame.width*coordinateUnit,0,coordinateUnit)),
+    y:Math.round(clamp((box.y+clamp(y,0,1)*box.height)/frame.height*coordinateUnit,0,coordinateUnit))
+  };
+}
+
+// Use a single shared translation, so clipping one boundary cannot distort a grid.
+export function moveRegionGroup(regions,deltaX,deltaY,frame){
+  if(!regions.length||!Number.isFinite(deltaX)||!Number.isFinite(deltaY)||regions.some(r=>{
+    const {x,y,width,height}=r.rect;
+    return ![x,y,width,height].every(Number.isInteger)||x<0||y<0||width<=0||height<=0||x+width>coordinateUnit||y+height>coordinateUnit;
+  }))return null;
+  const dx=clamp(Math.round(deltaX),-Math.min(...regions.map(r=>r.rect.x)),coordinateUnit-Math.max(...regions.map(r=>r.rect.x+r.rect.width)));
+  const dy=clamp(Math.round(deltaY),-Math.min(...regions.map(r=>r.rect.y)),coordinateUnit-Math.max(...regions.map(r=>r.rect.y+r.rect.height)));
+  const moved=regions.map(r=>moveRegion(r,dx,dy));
+  return frame&&moved.some(r=>!regionInsideSource(r,frame))?null:moved;
+}
+
+// A following digit starts with the first digit's size and top edge. The user
+// chooses its horizontal centre and can edit every rectangle independently.
+export function templateDigitRect(first,centerX){
+  const {y,width,height}=first.rect;
+  if(![y,width,height].every(Number.isInteger)||!Number.isFinite(centerX)||y<0||width<=0||height<=0||width>coordinateUnit||y+height>coordinateUnit)return null;
+  return {x:clamp(Math.round(centerX-width/2),0,coordinateUnit-width),y,width,height};
 }
 
 const limits = Object.freeze({digits:19,dials:4});

@@ -197,10 +197,39 @@ class TestMqttOutput(unittest.TestCase):
         self.sync()
         self.assertEqual(self.broker.retained,{})
 
-    def test_rollover_cumulative_not_raw(self):
+    def test_explicit_physical_replacement_publishes_raw(self):
         self.settings(meter(latest_accepted=AcceptedObservation(1,999990000,T)));self.sync()
-        self.settings(meter(latest_accepted=AcceptedObservation(2,1000003000,T.replace(hour=13))));self.sync()
-        self.assertEqual(self.broker.retained[self.water()],"1000.003000")
+        self.settings(meter(latest_accepted=AcceptedObservation(2,3000,T.replace(hour=13),T.replace(hour=12,minute=30))));self.sync()
+        self.assertEqual(self.broker.retained[self.water()],"0.003000")
+
+    def test_upgrade_legacy_fence_never_republishes_previous_version_value(self):
+        # Legacy value is an incomparable cumulative magnitude, not a
+        # physical floor. Same sequence is never sent with a new payload.
+        with self.journal.db:
+            self.journal.db.execute("INSERT INTO mqtt_event_floor VALUES(?,?,?,?,?)",
+                ("installation-a","alpha",2,100000003000,T.isoformat()))
+        self.broker.retained[self.water()]="100000.003000"
+        self.settings(meter(latest_accepted=AcceptedObservation(2,3000,T)))
+        self.assertEqual(self.sync(refresh=True).status,"blocked")
+        self.assertEqual(self.broker.calls,[])
+        self.settings(meter(latest_accepted=AcceptedObservation(3,4000,T.replace(hour=13))))
+        self.assertEqual(self.sync(refresh=True).status,"ready")
+        self.assertEqual(self.broker.retained[self.water()],"0.004000")
+        self.restart();self.broker.calls.clear()
+        self.settings(meter(latest_accepted=AcceptedObservation(2,3000,T)))
+        self.assertEqual(self.sync(refresh=True).status,"blocked")
+        self.assertEqual(self.broker.calls,[])
+
+    def test_reset_cannot_be_reused_to_authorize_later_backward_value(self):
+        self.settings(meter());self.sync()
+        reset=T.replace(minute=30)
+        self.settings(meter(latest_accepted=AcceptedObservation(2,1000,T.replace(hour=13),reset)))
+        self.assertEqual(self.sync().status,"ready")
+        self.restart();self.broker.calls.clear()
+        self.settings(meter(latest_accepted=AcceptedObservation(3,0,T.replace(hour=14),reset)))
+        self.assertEqual(self.sync(refresh=True).status,"blocked")
+        self.assertEqual(self.broker.calls,[])
+        self.assertEqual(self.broker.retained[self.water()],"0.001000")
 
     def test_broker_migration_not_cleanup_on_wrong_endpoint(self):
         self.settings(meter());self.sync()

@@ -28,7 +28,7 @@ from .images import ImageError, VerifiedJpeg, verify_jpeg, MAX_IMAGE_BYTES
 from .phase_carry import PhaseAttempt, PhaseFrame, PhaseResolution, WheelObservation, resolve_phase_burst
 from .reading_store import AttemptFence
 from .region_crop import confirmed_geometry
-from .vision import oriented_image
+from .vision import oriented_image, static_anchor_tuples
 from .volume import MAX_VOLUME_ML
 from .wheel_phase import PhaseEngineUnavailable, PhasePolicy, WheelPhaseEngine, WheelPhaseEvidence, recognize_wheel_phase
 
@@ -177,7 +177,7 @@ class _ReferenceAlignmentCache:
 _REFERENCE_ALIGNMENT_CACHE=_ReferenceAlignmentCache()
 
 
-def _reference_alignment_key(reference,configuration,frame,geometry,plan_builder,masks):
+def _reference_alignment_key(reference,configuration,frame,geometry,plan_builder,masks,anchors=()):
     # Confirmed geometry is normalized by confirmed_geometry, including IDs,
     # exponents and dial centers/direction. Include revisions, meter and source
     # identity as well, even when the effective static mask stays the same.
@@ -191,23 +191,23 @@ def _reference_alignment_key(reference,configuration,frame,geometry,plan_builder
     orientation=configuration["orientation"]
     return (meter,source,revisions,reference.digest,reference.width,reference.height,
             orientation["quarter_turns"],orientation["fine_millidegrees"],frame,
-            json.dumps(geometry,sort_keys=True,separators=(",",":")),plan_builder,masks)
+            json.dumps(geometry,sort_keys=True,separators=(",",":")),plan_builder,masks,anchors)
 
 
-def _cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks):
+def _cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks,anchors=()):
     # Unlike a SHA-keyed lookup alone, every hit still validates the supplied
     # immutable JPEG bytes against their declared identity. A forged digest
     # never turns into a previously verified reference.
     if (len(reference.data)>MAX_IMAGE_BYTES or hashlib.sha256(reference.data).hexdigest()!=reference.digest):
         raise ImageError("image_invalid","Reference image identity mismatch",422)
-    key=(_reference_alignment_key(reference,configuration,frame,geometry,plan_builder,masks)
+    key=(_reference_alignment_key(reference,configuration,frame,geometry,plan_builder,masks,anchors)
          if type(reference) is VerifiedJpeg and type(reference.data) is bytes
          and type(reference.digest) is str and type(reference.width) is int and type(reference.height) is int else None)
     prepared=_REFERENCE_ALIGNMENT_CACHE.get(key) if key is not None else None
     if prepared is None:
         upright_ref=oriented_image(reference,configuration["orientation"])
         prepared=_prepare_alignment_reference(upright_ref,masks,
-            lambda x,y,margin:_inside(frame,x,y,margin))
+            lambda x,y,margin:_inside(frame,x,y,margin),**({"static_anchors":anchors} if anchors else {}))
         if key is not None:
             _REFERENCE_ALIGNMENT_CACHE.put(key,prepared)
     return prepared
@@ -229,12 +229,12 @@ def align_phase_observation(reference:VerifiedJpeg,observation:VerifiedJpeg,conf
     return _align_context_observation(reference,observation,configuration,_plan)
 
 
-def align_window_observation(reference:VerifiedJpeg,observation:VerifiedJpeg,configuration:dict):
-    """Align the full real window strip (including wheel gaps) and dials."""
-    return _align_context_observation(reference,observation,configuration,_window_plan)
+def align_window_observation(reference:VerifiedJpeg,observation:VerifiedJpeg,configuration:dict,*,on_oriented=None):
+    """Align the full real window strip; optional diagnostic observes exact upright pixels."""
+    return _align_context_observation(reference,observation,configuration,_window_plan,on_oriented=on_oriented)
 
 
-def _align_context_observation(reference,observation,configuration,plan_builder):
+def _align_context_observation(reference,observation,configuration,plan_builder,*,on_oriented=None):
     """Mask and verify every sampled changing context, with common transform bounds."""
 
     try:
@@ -247,14 +247,21 @@ def _align_context_observation(reference,observation,configuration,plan_builder)
         if plan is None:
             return AlignmentResult(False,reason),None,None
         masks=tuple(_mask(frame,p.context) for p in plan)
-        prepared=_cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks)
+        anchors=static_anchor_tuples(configuration.get("static_anchors",[]),frame)
+        prepared=(_cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks,anchors)
+                  if anchors else _cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks))
         upright_obs=oriented_image(observation,configuration["orientation"])
+        if on_oriented is not None:
+            # Capture only the actual immutable live image reference. An
+            # optional diagnostic callback cannot change alignment policy.
+            try:on_oriented(upright_obs)
+            except Exception:pass
     except (CalibrationError,ImageError,KeyError,AttributeError,TypeError):
         return AlignmentResult(False,"invalid_reference"),None,None
     if isinstance(prepared,AlignmentResult):
         return prepared,None,None
     result=align_reference(prepared,upright_obs,variable_rects=masks,
-                           source_contains=lambda x,y,margin:_inside(frame,x,y,margin))
+                           source_contains=lambda x,y,margin:_inside(frame,x,y,margin),**({"static_anchors":anchors} if anchors else {}))
     if not result.accepted:
         return result,None,None
     if (any(type(v) not in (int,float) or not math.isfinite(v) for v in (result.dx,result.dy,result.clockwise_degrees))

@@ -12,7 +12,8 @@ from .camera import invalid_source, source_origin
 from .images import VerifiedJpeg
 from .portable_config import PortableSetup
 from .calibration import (CalibrationError, validate_orientation, orientation_frame, validate_geometry,
-                          geometry_anchors, project_anchored_geometry, validate_operation, require_compatible_baseline, validate_rollover_capacity)
+                          geometry_anchors, project_anchored_geometry, validate_operation, require_compatible_baseline, validate_rollover_capacity, validate_static_anchors)
+from .vision import require_static_anchor_coverage
 from .configuration import (default_state, encode_state, load_state, insert_state, save_state,
                             reference_meta, reference_dimensions, configuration_record, bump, record_manual_baseline,
                             require_revision, ConfigurationConflict, baseline_issue, invalidate_baseline, source_revision)
@@ -251,8 +252,20 @@ class Store:
                 migrate_learning_schedule(db)
                 create_r3_sheet_table(db)
                 version = 22
-                db.execute("PRAGMA user_version = 22")
-            elif version != 22:
+            if version == 22:
+                from .reading_store import create_r3_pipeline_table
+                create_r3_pipeline_table(db)
+                # A cutover to physical-display publication must not resend
+                # accepted events from an earlier application version. No
+                # historical readings, MQTT topics or HA statistics are edited.
+                db.execute("""CREATE TABLE IF NOT EXISTS mqtt_raw_upgrade_cutoff (
+                    meter TEXT PRIMARY KEY NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+                    event_sequence INTEGER NOT NULL, observed_at_ms INTEGER NOT NULL)""")
+                db.execute("""INSERT OR IGNORE INTO mqtt_raw_upgrade_cutoff
+                    SELECT meter_id,capture_sequence,observed_at_ms FROM last_accepted""")
+                version = 23
+                db.execute("PRAGMA user_version = 23")
+            elif version != 23:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):
@@ -331,6 +344,8 @@ class Store:
                     raise ConfigurationConflict("Complete pending Home Assistant retained-topic cleanup before deleting this meter")
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mqtt_event_floor'").fetchone():
                 db.execute("DELETE FROM mqtt_event_floor WHERE installation=? AND meter=?",(installation,meter_id))
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='mqtt_raw_event_floor'").fetchone():
+                db.execute("DELETE FROM mqtt_raw_event_floor WHERE installation=? AND meter=?",(installation,meter_id))
             return db.execute("DELETE FROM meters WHERE id=?",(meter_id,)).rowcount==1
 
     @staticmethod
@@ -392,6 +407,7 @@ class Store:
                 for linked in db.execute("SELECT id,baseline_ml FROM meters WHERE source_id=?", (source_id,)).fetchall():
                     state = load_state(db, linked["id"])
                     invalidate_baseline(db, linked["id"], state, linked["baseline_ml"], "baseline_source_changed")
+                    state.pop("static_anchors",None)
                     bump(state, geometry=True)
                     save_state(db, linked["id"], state)
             return source_record(db.execute("SELECT * FROM sources WHERE id = ?", (source_id,)).fetchone())
@@ -407,6 +423,7 @@ class Store:
                 self._write_reference(db, meter_id, image)
                 state = load_state(db, meter_id)
                 state.update(digits=[], dials=[], anchors={})
+                state.pop("static_anchors",None)
                 invalidate_baseline(db, meter_id, state, meter["baseline_ml"], "baseline_geometry_incomplete")
                 bump(state, geometry=True)
                 save_state(db, meter_id, state)
@@ -441,7 +458,7 @@ class Store:
             config=configuration_record(db,meter,state,reference_meta(db,meter_id))
             image=VerifiedJpeg(row["image"],row["digest"],row["width"],row["height"])
             return PortableSetup(config["name"],{**dict(source),"requires_credentials":bool(source["requires_credentials"])},
-                                 image,config["orientation"],{"digits":config["digits"],"dials":config["dials"]},config["operation"])
+                                 image,config["orientation"],{"digits":config["digits"],"dials":config["dials"]},config["operation"],config.get("static_anchors",[]))
 
     @staticmethod
     def _portable_conflicts(db, setup):
@@ -477,6 +494,7 @@ class Store:
             state.update(orientation=setup.orientation,**geometry,anchors=geometry_anchors(geometry,frame),
                          operation={k:v for k,v in operation.items() if k!="baseline_m3"},
                          baseline_confirmed=confirmed)
+            if setup.static_anchors:state["static_anchors"]=setup.static_anchors
             bump(state,geometry=True)
             state["operation"]["rollover_capacity_m3"]=operation["rollover_capacity_m3"]
             if confirmed:
@@ -538,10 +556,12 @@ class Store:
         if count>=MAX_ENABLED_METERS:
             raise ConfigurationConflict("Maximum 256 enabled meters; disable one before enabling another")
 
-    def create_setup(self, meter_id, name, source_id, selected_revision, image, orientation, digits, dials, operation):
+    def create_setup(self, meter_id, name, source_id, selected_revision, image, orientation, digits, dials, operation, static_anchors=None):
         orientation = validate_orientation(orientation)
         frame = orientation_frame({"width":image.width,"height":image.height}, orientation)
         geometry = validate_geometry(digits, dials, frame, complete=True)
+        static_anchors=validate_static_anchors([] if static_anchors is None else static_anchors,frame)
+        require_static_anchor_coverage(image,orientation,geometry,static_anchors)
         operation = validate_operation(operation, complete=True)
         validate_rollover_capacity(geometry,frame,operation["rollover_capacity_m3"])
         if operation["enabled"] and source_id is None:
@@ -552,6 +572,7 @@ class Store:
         state.update(orientation=orientation, **geometry, anchors=geometry_anchors(geometry, frame),
                      operation={k:v for k,v in operation.items() if k != "baseline_m3"},
                      baseline_confirmed=True)
+        if static_anchors:state["static_anchors"]=static_anchors
         bump(state, geometry=True)
         # In a complete initial setup these two options were explicitly
         # reviewed against the just-confirmed geometry.
@@ -613,6 +634,7 @@ class Store:
                 geometry_changed = source_id != meter["source_id"]
                 if geometry_changed:
                     invalidate_baseline(db, meter_id, state, baseline, "baseline_source_changed")
+                    state.pop("static_anchors",None)
             elif step == "reference":
                 orientation = validate_orientation(changes["orientation"])
                 if image is not None and (reference is None or reference["digest"] != image.digest):
@@ -620,6 +642,7 @@ class Store:
                     reference = reference_meta(db, meter_id)
                     # A different raw reference must never inherit calibrated geometry.
                     state.update(digits=[], dials=[], anchors={})
+                    state.pop("static_anchors",None)
                     geometry_changed = True
                 dimensions = reference_dimensions(reference)
                 if orientation != state["orientation"]:
@@ -630,6 +653,7 @@ class Store:
                             state, state["anchors"], old_frame, next_frame)
                         state.update(projected)
                     state["orientation"] = orientation
+                    state.pop("static_anchors",None)
                     geometry_changed = True
             elif step in {"digits", "dials"}:
                 frame = orientation_frame(reference_dimensions(reference), state["orientation"])
@@ -642,6 +666,16 @@ class Store:
                                                previous_geometry=old, previous_anchors=state["anchors"])
                     state.update(**validated, anchors=anchors)
                     geometry_changed = True
+            elif step == "static_anchors":
+                frame=orientation_frame(reference_dimensions(reference),state["orientation"])
+                anchors=validate_static_anchors(changes["static_anchors"],frame)
+                if anchors!=state.get("static_anchors",[]):
+                    if anchors:
+                        row=db.execute("SELECT image,digest,width,height FROM meter_references WHERE meter_id=?",(meter_id,)).fetchone()
+                        require_static_anchor_coverage(VerifiedJpeg(row["image"],row["digest"],row["width"],row["height"]),state["orientation"],state,anchors)
+                        state["static_anchors"]=anchors
+                    else:state.pop("static_anchors",None)
+                    geometry_changed=True
             elif step == "acquisition":
                 # Dedicated enable-only mutation; never reconfirm, replace or
                 # alter a baseline, HA inclusion, geometry or other operation.
@@ -718,6 +752,9 @@ class Store:
                 raise ConfigurationConflict("Reference changed; reload before confirming")
             frame = orientation_frame(reference_dimensions(reference), state["orientation"])
             validate_geometry(state["digits"],state["dials"],frame,complete=True)
+            if state.get("static_anchors"):
+                row=db.execute("SELECT image,digest,width,height FROM meter_references WHERE meter_id=?",(meter_id,)).fetchone()
+                require_static_anchor_coverage(VerifiedJpeg(row["image"],row["digest"],row["width"],row["height"]),state["orientation"],state,state["static_anchors"])
             if (state["confirmed_geometry_revision"] != state["geometry_revision"]
                     or state["confirmed_reference_digest"] != digest
                     or state["confirmed_source_id"] != meter["source_id"]):

@@ -66,13 +66,14 @@ class _PreparedAlignmentReference:
     values: tuple[float,...]
     energy: float
     identity_patches: tuple = ()
+    static_anchors: tuple = ()
 
 
 def _validate_mask(variable_rects):
     if not variable_rects or len(variable_rects)>32:
         return _reject("static_mask_required")
     for box in variable_rects:
-        if len(box)!=4 or any(type(v) is not int for v in box):
+        if not isinstance(box,(tuple,list)) or len(box)!=4 or any(type(v) is not int for v in box):
             return _reject("invalid_mask")
         x,y,w,h=box
         if not (0<=x<x+w<=_NORMAL and 0<=y<y+h<=_NORMAL):
@@ -84,7 +85,7 @@ def _valid_size(size):
     return min(size)>=100 and max(size)<=5800 and size[0]*size[1]<=8_000_000
 
 
-def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_contains=None):
+def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_contains=None, *, static_anchors=()):
     """Prepare static evidence only, after validating reference and mask."""
     if not isinstance(reference,Image.Image) or reference.mode!="RGB":
         return _reject("unsupported_image")
@@ -93,6 +94,9 @@ def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_
     rejected=_validate_mask(variable_rects)
     if rejected is not None:
         return rejected
+    if (type(static_anchors) not in (tuple,list) or len(static_anchors)>4
+            or (static_anchors and _validate_mask(static_anchors) is not None)):
+        return _reject("invalid_static_anchors")
     w0,h0=reference.size
     ratio=min(1.,320/max(w0,h0))
     w,h=round(w0*ratio),round(h0*ratio)
@@ -112,16 +116,23 @@ def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_
     # Spread static samples across 4 quadrants, with a sufficient spatial
     # footprint. High-gradient sample bias alone cannot establish identity.
     quadrant=[[] for _ in range(4)]
+    includes=[(x*w/_NORMAL,y*h/_NORMAL,(x+ww)*w/_NORMAL,(y+hh)*h/_NORMAL)
+              for x,y,ww,hh in static_anchors]
+    # An explicit anchor may exclude reflections in a whole side of the image.
+    # Its own bounding box still has to support distributed 2-D texture.
+    mx=(min(c[0] for c in includes)+max(c[2] for c in includes))/2 if includes else w/2
+    my=(min(c[1] for c in includes)+max(c[3] for c in includes))/2 if includes else h/2
     for y in range(margin,h-margin,3):
         for x in range(margin,w-margin,3):
-            if (any(l<=x<=r and t<=y<=z for l,t,r,z in boxes)
+            if ((includes and not any(l<=x<=r and t<=y<=z for l,t,r,z in includes))
+                    or any(l<=x<=r and t<=y<=z for l,t,r,z in boxes)
                     or (source_contains is not None and not source_contains((x+.5)*sx,(y+.5)*sy,math.sqrt(2)*margin*max(sx,sy)))):
                 continue
             j=y*w+x
             gradient=abs(a[j+1]-a[j-1])+abs(a[j+w]-a[j-w])
             if gradient<14:
                 continue
-            q=int(x>=w/2)+2*int(y>=h/2)
+            q=int(x>=mx)+2*int(y>=my)
             quadrant[q].append((gradient,x,y,a[j]))
     if sum(len(items)>=24 for items in quadrant)<3:
         return _reject("insufficient_static_texture")
@@ -134,6 +145,11 @@ def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_
         if count:
             samples.extend((x,y,v,q) for _,x,y,v in (items[i*len(items)//count] for i in range(count)))
     n=len(samples)
+    if includes and samples:
+        # Do not qualify a tiny printed logo as rigid registration evidence.
+        xs=[s[0] for s in samples];ys=[s[1] for s in samples]
+        if max(xs)-min(xs)<.25*w or max(ys)-min(ys)<.20*h:
+            return _reject("insufficient_static_texture",n)
     if n<96:
         return _reject("insufficient_static_texture",n)
     mean=sum(v for _,_,v,_ in samples)/n
@@ -145,7 +161,7 @@ def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_
     # identity when the downsampled runner-up is marginally ambiguous.
     identity_patches=_prepare_identity_patches(reference,samples,sx,sy)
     return _PreparedAlignmentReference(reference.size,tuple(tuple(box) for box in variable_rects),
-                                       w,h,sx,sy,span,max_rot,tuple(samples),tuple(values),energy,identity_patches)
+                                       w,h,sx,sy,span,max_rot,tuple(samples),tuple(values),energy,identity_patches,tuple(tuple(a) for a in static_anchors))
 
 
 _PATCH_RADIUS=8
@@ -304,7 +320,7 @@ def _corroborated_identity(prepared,b,best,ncc,second):
 
 def align_reference(reference: Image.Image | _PreparedAlignmentReference, observation: Image.Image, *,
                     variable_rects: tuple[tuple[int,int,int,int],...],
-                    source_contains=None) -> AlignmentResult:
+                    source_contains=None, static_anchors=()) -> AlignmentResult:
     """Bounded Euclidean matching against known static areas.
 
     Reference/observation have same upright canvas. Variable rects are exact
@@ -326,12 +342,17 @@ def align_reference(reference: Image.Image | _PreparedAlignmentReference, observ
     rejected=_validate_mask(variable_rects)
     if rejected is not None:
         return rejected
+    if (type(static_anchors) not in (tuple,list) or len(static_anchors)>4
+            or (static_anchors and _validate_mask(static_anchors) is not None)):
+        return _reject("invalid_static_anchors")
     if type(reference) is _PreparedAlignmentReference:
-        if reference.variable_rects!=tuple(tuple(box) for box in variable_rects):
+        if (reference.variable_rects!=tuple(tuple(box) for box in variable_rects)
+                or reference.static_anchors!=tuple(tuple(box) for box in static_anchors)):
             return _reject("invalid_mask")
         prepared=reference
     else:
-        prepared=_prepare_alignment_reference(reference,variable_rects,source_contains)
+        prepared=(_prepare_alignment_reference(reference,variable_rects,source_contains,static_anchors=static_anchors)
+                  if static_anchors else _prepare_alignment_reference(reference,variable_rects,source_contains))
     if isinstance(prepared,AlignmentResult):
         return prepared
     w0,h0=prepared.size

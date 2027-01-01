@@ -2,14 +2,14 @@ import {test} from 'node:test';
 import pilotFixture from './fallback-pilot-fixture.cjs';
 const {pilotShadow}=pilotFixture;
 import assert from 'node:assert/strict';
-import {operationalMetadata,R3_PRIMARY_POLICY,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
+import {operationalMetadata,R3_PRIMARY_POLICY,R3_SINGLE_POLICY,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
 import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold,shadowThresholds,fallbackPilot,pilotReasonText,r3BurstDiagnostic} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
-const accepted={observation_id:observation,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
+const accepted={observation_id:observation,raw_m3:'0.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
 const rejected={observation_id:'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',status:'rejected',reason:'max_flow_exceeded',candidate_raw_m3:'0.000002',quality_ppm:842100,consecutive_failures:2,completed_at_ms:1798636805000,has_diagnostic:true};
 const snapshot={meter_id:meter,last_accepted:accepted,latest_attempt:rejected,manual_baseline_m3:'0',manual_baseline_confirmed:true,manual_event_id:1,resume_required:false};
-test('fixed-point raw and cumulative decimal volume never use binary floating point',()=>{
+test('fixed-point physical decimal volume never use binary floating point',()=>{
   assert.equal(volumeText('9223372036854.775807'),'9223372036854.775807 m³');
   assert.equal(volumeText('0.000035','de'),'0,000035 m³');
   assert.equal(volumeText('0'),'0 m³');
@@ -19,12 +19,12 @@ test('valid timestamp must be actual safe integer epoch milliseconds',()=>{
   assert.notEqual(timestampText(1798636800000),'—');
   for(const x of [null,'1798636800000',NaN,-1,1.2,Number.MAX_SAFE_INTEGER])assert.equal(timestampText(x),'—');
 });
-test('reading identity and raw/cumulative fields must all be exact; manual is never accepted',()=>{
+test('reading identity and physical fields must all be exact; manual is never accepted',()=>{
   assert.equal(readingSnapshot(snapshot,meter).last_accepted.raw_m3,'0.000035');
-  assert.equal(readingSnapshot(snapshot,meter).last_accepted.total_m3,'1000.000035');
+  assert.equal('total_m3' in readingSnapshot({...snapshot,last_accepted:{...accepted,total_m3:'1000.000035'}},meter).last_accepted,false);
   assert.equal(readingSnapshot({...snapshot,last_accepted:null},meter).last_accepted,null);
   assert.throws(()=>readingSnapshot({...snapshot,meter_id:'wrong'},meter));
-  assert.throws(()=>readingSnapshot({...snapshot,last_accepted:{...accepted,total_m3:9007199254740992}},meter));
+  assert.throws(()=>readingSnapshot({...snapshot,last_accepted:{...accepted,raw_m3:9007199254740992}},meter));
   assert.throws(()=>readingSnapshot({...snapshot,last_accepted:{...accepted,observed_at_ms:null}},meter));
   assert.throws(()=>readingSnapshot({...snapshot,last_accepted:{...accepted,observation_id:'../other'}},meter));
 });
@@ -85,7 +85,7 @@ test('scheduler readback validates future/nonfuture states without invalidating 
   for(const value of [undefined,null,{},'scheduled',{...future,state:'__proto__'},{...future,next_attempt_in_ms:0},{...future,next_attempt_in_ms:1.5},{...future,next_attempt_in_ms:Number.MAX_SAFE_INTEGER+1},{...future,next_attempt_in_ms:'5'},{...future,next_attempt_at_ms:-1},{...future,next_attempt_at_ms:253402300800000}]){
     assert.deepEqual(scheduleSnapshot(value),unavailable);
     const parsed=readingSnapshot({...snapshot,schedule:value},meter);
-    assert.equal(parsed.last_accepted.total_m3,accepted.total_m3);
+    assert.equal(parsed.last_accepted.raw_m3,accepted.raw_m3);
     assert.deepEqual(parsed.schedule,unavailable);
   }
 });
@@ -120,7 +120,7 @@ test('optional actual duration and native model score never manufacture evidence
   assert.equal(attemptEvent({...rejected,duration_ms:0,model_score_ppm:999999}).model_score_ppm,null);
   for(const invalid of [-1,1.25,'1000',Number.MAX_SAFE_INTEGER+1,null,{}])assert.equal(attemptEvent({...successful,duration_ms:invalid}).duration_ms,null);
   for(const invalid of [899999,1000001,'950000',null,{}])assert.equal(attemptEvent({...successful,model_score_ppm:invalid}).model_score_ppm,null);
-  assert.equal(readingSnapshot({...snapshot,latest_attempt:successful},meter).last_accepted.total_m3,accepted.total_m3);
+  assert.equal(readingSnapshot({...snapshot,latest_attempt:successful},meter).last_accepted.raw_m3,accepted.raw_m3);
 });
 test('next reading time shows local clock today and local date plus time on another day',()=>{
   const now=new Date(2040,0,1,9,0).getTime(),today=new Date(2040,0,1,15,20).getTime(),tomorrow=new Date(2040,0,2,15,20).getTime();
@@ -322,4 +322,12 @@ test('R3 primary is separate from V2 and never promotes provisional evidence',()
   assert.equal(history.readings[0].operational_policy_id,R3_PRIMARY_POLICY);
   assert.equal(history.attempts[0].status,'provisional');
   assert.match(reasonText('r3_requires_second_burst','en'),/second independent/);
+});
+
+test('single-burst R3 policy is distinct, parsed in engine metadata and history',()=>{
+ const metadata={phase:{available:false,model_id:null,diagnostic_only:true},stock:{available:true,diagnostic_only:true},operational:{available:true,model_id:'own-target-wheel-v3-r3-experimental',policy_id:R3_SINGLE_POLICY,clock_policy:'local-clock-continuity-v1',clock_ready:true,scope:'eight_confirmed_rollers'}};
+ assert.equal(operationalMetadata(metadata).policy_id,R3_SINGLE_POLICY);assert.notEqual(R3_SINGLE_POLICY,R3_PRIMARY_POLICY);
+ const event={...accepted,operational_policy_id:R3_SINGLE_POLICY};
+ const result=historySnapshot({meter_id:meter,readings:[event],attempts:[]},meter);
+ assert.equal(result.readings[0].operational_policy_id,R3_SINGLE_POLICY);
 });

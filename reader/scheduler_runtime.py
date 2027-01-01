@@ -45,7 +45,8 @@ from .wheel_phase import WheelPhaseEvidence
 from .store import MAX_ENABLED_METERS
 from .volume import parse_m3, MAX_VOLUME_ML
 from .learning_store import LearningStore
-from .r3_primary import R3PrimaryVision,R3Pending,make_burst,pair_decision,digests_of,policy_for,CONFIRM_DELAY_SECONDS
+from .r3_primary import R3PrimaryVision,R3Pending,make_burst,direct_decision,pair_decision,digests_of,policy_for,CONFIRM_DELAY_SECONDS
+from .operational_identity import R3_SINGLE_POLICY_ID
 
 
 @dataclass(frozen=True)
@@ -156,6 +157,7 @@ class _Evaluated:
     r3_frames: tuple = ()
     r3_spec: object = None
     r3_crop_inputs: tuple = ()
+    r3_pipeline_inputs: tuple = ()
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -831,7 +833,7 @@ class AcquisitionRuntime:
     async def _evaluate_r3(self,context,observations,previous,adapter,runtime_lease):
         """R3 primary on the same captured originals and mandatory record path."""
         prepared=self._prepared(context);fence=prepared.fence;config=prepared.config
-        policy=policy_for(fence.layout,prepared.policy.max_ml_per_hour,prepared.policy.frame_count)
+        policy=policy_for(fence.layout,prepared.policy.max_ml_per_hour,prepared.policy.frame_count,adapter.identity.policy_id)
         if (not adapter.is_supported(config) or len(observations)!=2
                 or any(type(o) is not _Observation or o.sequence!=fence.first_sequence+i
                        for i,o in enumerate(observations))):
@@ -846,27 +848,44 @@ class AcquisitionRuntime:
                     if snapshot is None or snapshot[1]!=fence.geometry_revision:
                         raise AttemptFailure("snapshot_stale",retryable=False)
                     reference=snapshot[0]
-                frames=[];diagnostic=None;crop_inputs=[];aligned_bytes=0
+                from .r3_pipeline import PipelineInput
+                frames=[];diagnostic=None;crop_inputs=[];pipeline_inputs=[];retained_bytes=0
                 for index,o in enumerate(observations):
-                    evidence,aligned,reason=adapter.observe(reference,o.image,config,fence,deadline,o.sequence)
+                    stage={}
+                    evidence,aligned,reason=adapter.observe(reference,o.image,config,fence,deadline,o.sequence,pipeline_input=stage)
                     frames.append(evidence)
-                    # No rendering or encoding in the mandatory recognition loop.
-                    # Preserve only exact aligned RGB references under the same
-                    # cap as V2, for a later bounded optional worker.
+                    # Capture references only, no rendering/hash/extra model
+                    # preprocessing here. Prioritize both aligned frames for
+                    # the existing crop diagnostics within their shared cap.
+                    oriented=stage.get('oriented');kept_aligned=None;kept_oriented=None
                     if aligned is not None and evidence['reason'] in ('complete','incomplete'):
                         size=aligned.width*aligned.height*4
-                        if aligned_bytes+size<=MAX_PENDING_ALIGNED_BYTES:
-                            crop_inputs.append((index,evidence['capture_digest'],aligned));aligned_bytes+=size
+                        if retained_bytes+size<=MAX_PENDING_ALIGNED_BYTES:
+                            crop_inputs.append((index,evidence['capture_digest'],aligned));retained_bytes+=size;kept_aligned=aligned
+                    if oriented is kept_aligned:kept_oriented=kept_aligned
+                    elif oriented is not None:
+                        size=oriented.width*oriented.height*4
+                        reserve=size*(len(observations)-index-1)
+                        if retained_bytes+size+reserve<=MAX_PENDING_ALIGNED_BYTES:
+                            kept_oriented=oriented;retained_bytes+=size
+                    rgb=stage.get('rgb') if kept_aligned is not None else None
+                    # Original JPEGs already belong to this exact captured
+                    # burst; only bounded actual RGB tensors are retained.
+                    if rgb is not None:
+                        reserve=kept_aligned.width*kept_aligned.height*4*(len(observations)-index-1)
+                        if retained_bytes+len(rgb)+reserve<=MAX_PENDING_ALIGNED_BYTES:retained_bytes+=len(rgb)
+                        else:rgb=None
+                    pipeline_inputs.append(PipelineInput(index,o.sequence,o.image,kept_oriented,kept_aligned,rgb))
                     if index==len(observations)-1:
                         raw={r["id"]:w["raw_class"] if type(w["raw_class"]) is int and 0<=w["raw_class"]<=9 else None
                              for r,w in zip(config["digits"],evidence["wheels"])}
                         diagnostic=DiagnosticPair(o.image,_diagnostic_overlay(o.image,aligned,config,
                               "R3 "+reason,raw_digits=raw))
                 if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
-                return frames,diagnostic,tuple(crop_inputs)
+                return frames,diagnostic,tuple(crop_inputs),tuple(pipeline_inputs)
         async with self.vision_slots if self.vision_slots is not None else nullcontext():
             async with self.image_slots if self.image_slots is not None else nullcontext():
-                frames,diagnostic,crop_inputs=await _blocking(process)
+                frames,diagnostic,crop_inputs,pipeline_inputs=await _blocking(process)
         completed=self.sample()
         clock_current=lambda:self._sample is prepared.clock_provider and self._sample_epoch==prepared.clock_epoch
         clock_ok=(_clock_continuous((prepared.started,*(o.sample for o in observations),completed))
@@ -881,23 +900,28 @@ class AcquisitionRuntime:
         else:
             burst=make_burst(fence,adapter.identity,adapter.spec.geometry_fingerprint,prepared.started,
                              completed,observations,frames)
-            seed=previous.burst if type(previous) is R3Pending and previous.lease() else None
-            decision,used=pair_decision(burst,seed,fence.layout,policy,adapter.identity)
+            direct=adapter.identity.policy_id==R3_SINGLE_POLICY_ID
+            seed=None if direct else previous.burst if type(previous) is R3Pending and previous.lease() else None
+            if direct:
+                decision=direct_decision(burst,fence.layout,policy,adapter.identity);used=False
+            else:
+                decision,used=pair_decision(burst,seed,fence.layout,policy,adapter.identity)
             if decision is None:
                 decision=Decision(Status.REJECTED,Reason.INVALID_ATTEMPT,fence.snapshot.watermark)
             if decision.status in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):
                 provenance=adapter.identity
-                proof={"current":burst,"previous":seed if used else None}
+                proof={"current":burst} if direct else {"current":burst,"previous":seed if used else None}
                 commit=_CompositeLease(runtime_lease,model_lease,prepared.clock_lease,checks=(clock_current,))
-                if used:
-                    commit=_CompositeLease(commit,checks=(previous.lease,))
+                if decision.status==Status.ACCEPTED:
+                    if used:commit=_CompositeLease(commit,checks=(previous.lease,))
                     accepted_digests=digests
                     clock_mono=math.floor(observations[-1].sample.monotonic*1000)
                 else:bound=R3Pending(burst,commit)
         result=_Evaluated(decision,completed,diagnostic,adapter_lease=commit,provenance=provenance,
                         accepted_digests=accepted_digests,clock_monotonic_ms=clock_mono,
                         learning_clock_qualified=clock_ok,learning_policy=policy,
-                        r3_proof=proof,r3_frames=tuple(frames),r3_spec=adapter.spec,r3_crop_inputs=crop_inputs)
+                        r3_proof=proof,r3_frames=tuple(frames),r3_spec=adapter.spec,r3_crop_inputs=crop_inputs,
+                        r3_pipeline_inputs=pipeline_inputs)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             return Evaluation("provisional",decision.reason.value,result,bound,
@@ -939,8 +963,8 @@ class AcquisitionRuntime:
             _DIGIT_DETAIL_RESERVE.release()
             self._digit_detail_idle.set()
 
-    def _schedule_r3_sheets(self,prepared,diagnostic,crop_inputs,completed_at_ms):
-        if (not crop_inputs or self._digit_detail_stop.is_set()
+    def _schedule_r3_sheets(self,prepared,diagnostic,crop_inputs,completed_at_ms,pipeline_inputs=()):
+        if (not (crop_inputs or pipeline_inputs) or self._digit_detail_stop.is_set()
                 or not _DIGIT_DETAIL_RESERVE.acquire(blocking=False)):return
         self._digit_detail_idle.clear()
         deadline=time.monotonic()+_DIGIT_DETAIL_BUDGET_SECONDS
@@ -949,7 +973,7 @@ class AcquisitionRuntime:
             try:
                 config=prepared.config;values=[]
                 for index,digest,aligned in crop_inputs:
-                    if not current():return
+                    if not current():break
                     sheet=capture_aligned_sheet(aligned,config,deadline)
                     if sheet is not None:values.append((index,digest,sheet))
                 if values:
@@ -961,6 +985,27 @@ class AcquisitionRuntime:
                         if self.readings.append_r3_sheets(prepared.fence,diagnostic,tuple(values),completed_at_ms=completed_at_ms,
                             deadline=deadline,allowed=current):break
                         if retry<2:time.sleep(.035)
+                # Preserve the already committed crop evidence first. The
+                # pipeline montage receives its own short bounded budget in
+                # the SAME optional worker; it is never on the readout path.
+                if pipeline_inputs and not self._digit_detail_stop.is_set():
+                    from .r3_pipeline import build_pipeline,BUDGET_SECONDS
+                    pipe_deadline=time.monotonic()+BUDGET_SECONDS
+                    permitted=lambda:not self._digit_detail_stop.is_set() and time.monotonic()<pipe_deadline
+                    sheets={index:sheet for index,_,sheet in values};montages=[]
+                    for item in pipeline_inputs:
+                        if not permitted():break
+                        # Fair per-frame time slice so an oversized first
+                        # image cannot monopolize the two-frame budget.
+                        frame_deadline=min(pipe_deadline,time.monotonic()+.8)
+                        montage=build_pipeline(item,sheets.get(item.index),frame_deadline)
+                        if montage is not None:montages.append(montage)
+                    if montages:
+                        for retry in range(3):
+                            if not permitted():break
+                            if self.readings.append_r3_pipeline(prepared.fence,diagnostic,tuple(montages),completed_at_ms=completed_at_ms,
+                                deadline=pipe_deadline,allowed=permitted):break
+                            if retry<2:time.sleep(.035)
             except Exception:pass
             finally:
                 _DIGIT_DETAIL_RESERVE.release();self._digit_detail_idle.set()
@@ -1000,9 +1045,15 @@ class AcquisitionRuntime:
         def current():return not self._learning_stop.is_set() and time.monotonic()<deadline
         def work():
             try:
-                if current():self.learning.collect_burst(prepared.fence,prepared.config,prepared.learning_token,observations,
-                    started=prepared.started,completed=completed,policy=policy if policy is not None else prepared.policy,
-                    clock_qualified=clock_qualified,deadline=deadline,allowed=current,pending=pending)
+                # Optional evidence/overview writes may briefly race with the
+                # learning transaction. Retry only inside the original one-second
+                # detached budget; validation/dedup/slot fences are rechecked.
+                for retry in range(3):
+                    if not current():break
+                    if self.learning.collect_burst(prepared.fence,prepared.config,prepared.learning_token,observations,
+                        started=prepared.started,completed=completed,policy=policy if policy is not None else prepared.policy,
+                        clock_qualified=clock_qualified,deadline=deadline,allowed=current,pending=pending):break
+                    if retry<2 and current():time.sleep(.035)
             except Exception:pass
             finally:
                 _LEARNING_RESERVE.release();self._learning_idle.set()
@@ -1147,7 +1198,7 @@ class AcquisitionRuntime:
                     appended=await _blocking(self.readings.append_v3_shadow,prepared.fence,diagnostic,list(evaluation.r3_frames),
                         completed_at_ms=completed.utc_ms,deadline=time.monotonic()+1,allowed=lambda:True,
                         threshold_ppm=850000,r3_spec=evaluation.r3_spec,profile=TARGET_6_7_PROFILE)
-                    if appended:self._schedule_r3_sheets(prepared,diagnostic,evaluation.r3_crop_inputs,completed.utc_ms)
+                    if appended:self._schedule_r3_sheets(prepared,diagnostic,evaluation.r3_crop_inputs,completed.utc_ms,evaluation.r3_pipeline_inputs)
                 except Exception:pass
             if digit_pending:
                 self._schedule_digit_evidence(prepared,diagnostic,digit_pending,accepted_digests,completed.utc_ms)

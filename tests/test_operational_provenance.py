@@ -219,7 +219,7 @@ class OperationalStoreTests(unittest.TestCase):
         series=self.readings.reading_series(METER)
         self.assertEqual(len(series["points"]),2)
         self.assertEqual(series["points"][-1],{"observed_at_ms":evidence.frames[0].time_ms,
-                                               "total_m3":dto["last_accepted"]["total_m3"]})
+                                               "raw_m3":dto["last_accepted"]["raw_m3"],"break_before":False})
         # Publication rechecks original complete index, proof hash and actual
         # scores. Optional diagnostic pruning cannot invalidate the proof.
         def allowed_output():
@@ -250,7 +250,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertNotIn("partial_corroboration",dto["last_accepted"])
         self.assertNotIn("partial_corroboration",dto["latest_attempt"])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],22)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],23)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM reading_last_center_evidence").fetchone()[0],0)
 
     def test_context_writer_rederives_bound_proof_and_mqtt_revalidates(self):
@@ -320,7 +320,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),old)
         self.assertNotIn("roller_corroboration",self.readings.overview(METER)["last_accepted"])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],22)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],23)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM reading_roller_evidence").fetchone()[0],0)
 
     def test_v9_migration_does_not_invent_clock_anchor_for_old_v1_events(self):
@@ -384,7 +384,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],22)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],23)
             self.assertEqual(tuple(db.execute("SELECT duration_ms,model_score_ppm FROM reading_attempts").fetchone()),(None,None))
 
     def test_exact_registry_and_confirmed_physical_scope(self):
@@ -411,7 +411,7 @@ class OperationalStoreTests(unittest.TestCase):
         self.assertEqual(self.readings.last_accepted(METER),event)
         self.assertEqual(self.readings.history(METER),[event])
         with self.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],22)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],23)
             self.assertEqual(tuple(db.execute("SELECT provenance,accepted_digests FROM last_accepted").fetchone()),(None,None))
 
     def test_provenance_required_raw_gates_static_burst_and_accepted_pair(self):
@@ -578,7 +578,7 @@ class OperationalStoreTests(unittest.TestCase):
             self.assertEqual(runtime.tick().status,"ready")
             installation=self.settings.private_snapshot().installation_id
             water=f"water_meter_reader/{installation}/{METER}/water"
-            self.assertIn((water,f"{event.total_ml//1_000_000}.{event.total_ml%1_000_000:06d}"),transport.messages)
+            self.assertIn((water,f"{event.raw_ml//1_000_000}.{event.raw_ml%1_000_000:06d}"),transport.messages)
             prior=len(transport.messages)
             model_ready=False;runtime.tick();self.assertEqual(len(transport.messages),prior)
             model_ready=True

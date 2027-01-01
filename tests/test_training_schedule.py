@@ -135,4 +135,4 @@ class TrainingCollectionTests(unittest.TestCase):
         self.assertEqual(after['examples'],before['examples']);self.assertEqual(after['revision'],before['revision'])
         self.assertTrue(after['enabled']);self.assertEqual(after['schedule_cron'],DEFAULT_CRON)
         self.assertEqual(after['schedule_timezone'],'local')
-        with self.store.connect() as db:self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],22)
+        with self.store.connect() as db:self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],23)

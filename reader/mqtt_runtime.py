@@ -95,8 +95,16 @@ def publication_snapshot(settings_store:MqttSettingsStore,
                                                   (meter_id,last.observation_id)).fetchone())==last))
                         if (last is not None and last.acquisition_revision==acquisition and
                             last.calibration_revision==context.layout.calibration_revision and provenance_ok):
-                            event=AcceptedObservation(last.capture_sequence,last.total_ml,
-                                                      _EPOCH+timedelta(milliseconds=last.observed_at_ms))
+                            # A lower physical display may follow only an
+                            # explicitly confirmed current manual baseline.
+                            # Never derive a reset from a low OCR candidate.
+                            reset=db.execute("""SELECT observed_at_ms FROM reading_resumes
+                                WHERE meter_id=? AND manual_event_id=? AND source_revision=?
+                                AND calibration_revision=? ORDER BY id DESC LIMIT 1""",
+                                (meter_id,context.manual_event_id,context.source_revision,context.layout.calibration_revision)).fetchone()
+                            reset_at=(_EPOCH+timedelta(milliseconds=reset["observed_at_ms"]) if reset is not None else None)
+                            event=AcceptedObservation(last.capture_sequence,last.raw_ml,
+                                                      _EPOCH+timedelta(milliseconds=last.observed_at_ms),reset_at)
                             allowed=True
                             status="accepted";quality="unknown" if operational_identity is not None else "good"
                             recent=db.execute("""SELECT status,consecutive_failures,completed_at_ms

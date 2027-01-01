@@ -1,7 +1,8 @@
-"""Explicit geometry-bound R3 primary, two independent complete bursts.
+"""Explicit geometry-bound R3 primary, two independent complete captures.
 
-No V2 model, score or centre enters the proof. Only this exact package family
-and profile may be selected; persisted proofs are independently rederived.
+No V2 model, score or centre enters the proof. The direct and historical dual
+burst policies have distinct identities and proof shapes; both rederive native
+optical, clock and physical checks from the same exact R3 artifact profile.
 """
 from dataclasses import asdict, dataclass
 import json
@@ -12,26 +13,28 @@ from threading import RLock
 from .consensus import (Attempt, Frame, RegionEvidence, Policy, Snapshot, Confirmed,
                         Watermark, Decision, Status, Reason, evaluate_burst)
 from .operational_identity import (approved_r3_identity, is_r3_primary_identity,
-    R3_PRIMARY_POLICY_ID, R3_PRIMARY_THRESHOLDS, operational_layout_supported)
+    R3_PRIMARY_POLICY_ID, R3_SINGLE_POLICY_ID, R3_PRIMARY_POLICY_IDS, R3_PRIMARY_THRESHOLDS, operational_layout_supported)
 from .v3_shadow import PACKAGE_DIR,TARGET_6_7_PROFILE,validate_frame_list,wheel_thresholds
 from .v3_shadow_r3 import QUALITY_THRESHOLD_PPM,load_spec,load_artifacts,R3Worker,input_pixels
 from .scheduler import GuardedLease
 
 PRIMARY_ENV="WMR_R3_PRIMARY"
+MODE_ENV="WMR_R3_PRIMARY_MODE"
 MIN_INTERVAL_MS=120000
 MAX_INTERVAL_MS=300000
 CONFIRM_DELAY_SECONDS=125
 MAX_PROOF_BYTES=32768
 
 
-def policy_for(layout,max_flow,frame_count):
-    if frame_count!=2 or len(layout.regions)!=8 or layout.capacity_ml is not None:
+def policy_for(layout,max_flow,frame_count,policy_id=R3_PRIMARY_POLICY_ID):
+    if (frame_count!=2 or len(layout.regions)!=8 or layout.capacity_ml is not None
+            or policy_id not in R3_PRIMARY_POLICY_IDS):
         raise ValueError("R3 primary requires eight non-wrap rollers and two observations")
     if R3_PRIMARY_THRESHOLDS!=wheel_thresholds(850000,TARGET_6_7_PROFILE,r3=True):
         raise ValueError("Incompatible R3 profile")
     return Policy(max_flow,frame_count,900000,900000,1000,120000,120000,86400000,
                   max(1,layout.resolution_ml*10),300000,max(1,layout.resolution_ml*2),
-                  R3_PRIMARY_POLICY_ID)
+                  policy_id)
 
 
 def canonical(proof):
@@ -45,7 +48,7 @@ def read_proof(value):
         if not isinstance(value,str) or len(value)>MAX_PROOF_BYTES:return None
         doc=json.loads(value)
         return doc if type(doc) is dict and canonical(doc)==value else None
-    except (ValueError,TypeError,OverflowError):return None
+    except (ValueError,TypeError,OverflowError,RecursionError):return None
 
 
 def prompt_free_clock_time(sample):
@@ -90,10 +93,11 @@ def single_burst(b,layout,policy,identity):
     """Native consensus rederived from the complete R3 evidence; no stored digit guessing."""
     try:
         from .model_package import canonical_sha
-        if not is_r3_primary_identity(identity) or type(b) is not dict or set(b)!={
+        if (not is_r3_primary_identity(identity) or policy.adapter_policy_id!=identity.policy_id
+                or type(b) is not dict or set(b)!={
             "observation_id","identity","geometry_fingerprint","reference_digest","generation",
             "source_revision","geometry_revision","manual_event_id","clock_session","snapshot",
-            "started","completed","frames"}:return None
+            "started","completed","frames"}):return None
         if (b["identity"]!=identity.serialized or not canonical_sha(b["geometry_fingerprint"])
                 or not canonical_sha(b["reference_digest"]) or not isinstance(b["clock_session"],str)
                 or not 1<=len(b["clock_session"])<=100
@@ -133,12 +137,25 @@ def digests_of(burst):
     return tuple(f["optical"]["capture_digest"] for f in burst["frames"])
 
 
+def direct_decision(current,layout,policy,identity):
+    """One *complete* agreeing two-image burst. Never fuse or guess a digit."""
+    if not is_r3_primary_identity(identity) or identity.policy_id!=R3_SINGLE_POLICY_ID:return None
+    now=single_burst(current,layout,policy,identity)
+    if now is None:return None
+    if now.status!=Status.ACCEPTED:
+        # Long-gap/flow/clock/optical failures remain failures, not an automatic
+        # confirmation or a source for an inferred incomplete measurement.
+        return Decision(Status.REJECTED,now.reason,now.watermark)
+    return now
+
+
 def pair_decision(current,previous,layout,policy,identity):
     """Return native decision with second-burst fence, plus whether prior was used.
 
     The first qualifying burst is never a reading. A new complete burst after a
     too-short/too-long interval seeds a new pair; a contradicting one rejects.
     """
+    if not is_r3_primary_identity(identity) or identity.policy_id!=R3_PRIMARY_POLICY_ID:return None,False
     now=single_burst(current,layout,policy,identity)
     if now is None:return None,False
     if now.status!=Status.ACCEPTED:
@@ -188,7 +205,8 @@ class R3Pending:
 
 class R3PrimaryVision:
     def __init__(self,spec,identity,worker):
-        if approved_r3_identity(spec)!=identity:raise ValueError("Unreviewed R3 package")
+        if (not is_r3_primary_identity(identity) or approved_r3_identity(spec,identity.policy_id)!=identity):
+            raise ValueError("Unreviewed R3 package")
         self.spec=spec;self.identity=identity;self.worker=worker;self._lock=RLock()
 
     @property
@@ -207,7 +225,7 @@ class R3PrimaryVision:
     def close(self):
         with self._lock:self.worker.close()
 
-    def observe(self,reference,obs,config,fence,deadline,sequence):
+    def observe(self,reference,obs,config,fence,deadline,sequence,*,pipeline_input=None):
         from .phase_runtime import align_window_observation,PhaseVision
         from .images import verify_jpeg
         from .attempt_timing import profile_stage
@@ -216,12 +234,16 @@ class R3PrimaryVision:
             PhaseVision._check_fence(reference,config,fence)
             if verify_jpeg(obs.data)!=obs or not self.is_supported(config):
                 raise AttemptFailure("configuration_review_required",retryable=False)
-            result,aligned,_=align_window_observation(reference,obs,config)
+            if pipeline_input is None:result,aligned,_=align_window_observation(reference,obs,config)
+            else:result,aligned,_=align_window_observation(reference,obs,config,
+                on_oriented=lambda image:pipeline_input.update(oriented=image))
         base={"sequence":sequence,"capture_digest":obs.digest}
         if not result.accepted or aligned is None:
             return {**base,"reason":"alignment_failed","wheels":[]},None,result.reason
         with profile_stage("recognition"):
-            wheels=self.worker.infer(input_pixels(aligned,config),deadline)
+            pixels=input_pixels(aligned,config)
+            wheels=self.worker.infer(pixels,deadline)
+            if pipeline_input is not None:pipeline_input.update(rgb=pixels)
         return {**base,"reason":"complete" if all(w["candidate"] is not None for w in wheels) else "incomplete",
                 "wheels":[{"exponent":r["exponent"],**w} for r,w in zip(config["digits"],wheels)]},aligned,result.reason
 
@@ -231,9 +253,12 @@ def configured_primary():
     if (os.environ.get(PRIMARY_ENV)!="1" or os.environ.get("WMR_V3_SHADOW_MODEL")!="r3"
             or os.environ.get("WMR_V3_SHADOW_THRESHOLD_PPM")!="850000"
             or os.environ.get("WMR_V3_SHADOW_PROFILE")!=TARGET_6_7_PROFILE):return None
+    mode=os.environ.get(MODE_ENV,"single")
+    if mode not in ("single","dual"):return None
+    policy_id=R3_SINGLE_POLICY_ID if mode=="single" else R3_PRIMARY_POLICY_ID
     try:
         spec=load_spec(PACKAGE_DIR,os.environ.get("WMR_V3_SHADOW_MANIFEST_SHA256",""))
-        identity=approved_r3_identity(spec)
+        identity=approved_r3_identity(spec,policy_id)
         if identity is None:return None
         worker=R3Worker(spec,load_artifacts(PACKAGE_DIR,spec),threshold_ppm=850000,profile=TARGET_6_7_PROFILE)
         return R3PrimaryVision(spec,identity,worker)
