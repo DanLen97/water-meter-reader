@@ -1045,9 +1045,15 @@ class AcquisitionRuntime:
         def current():return not self._learning_stop.is_set() and time.monotonic()<deadline
         def work():
             try:
-                if current():self.learning.collect_burst(prepared.fence,prepared.config,prepared.learning_token,observations,
-                    started=prepared.started,completed=completed,policy=policy if policy is not None else prepared.policy,
-                    clock_qualified=clock_qualified,deadline=deadline,allowed=current,pending=pending)
+                # Optional evidence/overview writes may briefly race with the
+                # learning transaction. Retry only inside the original one-second
+                # detached budget; validation/dedup/slot fences are rechecked.
+                for retry in range(3):
+                    if not current():break
+                    if self.learning.collect_burst(prepared.fence,prepared.config,prepared.learning_token,observations,
+                        started=prepared.started,completed=completed,policy=policy if policy is not None else prepared.policy,
+                        clock_qualified=clock_qualified,deadline=deadline,allowed=current,pending=pending):break
+                    if retry<2 and current():time.sleep(.035)
             except Exception:pass
             finally:
                 _LEARNING_RESERVE.release();self._learning_idle.set()
