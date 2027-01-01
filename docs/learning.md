@@ -29,6 +29,9 @@ RGB comparison signature is computed from each actual configured roller of the
 same last frame, not from the OCR result or full camera image. Only images with
 very similar **every** roller and local pixel block, the exact capture geometry
 and acquisition identity, and the same attempt status/reason are suppressed.
+The absolute RGB comparison uses a per-roller/channel mean of at most 3.25,
+local 4x4 pixel block/channel mean of at most 8 and maximum pixel/channel
+change of at most 35 (all from 0 to 255); no OCR confidence is consulted.
 A changed digit/transition, significant illumination or local reflection remains
 a distinct sample. No labels are inferred or transferred to another image, and
 ordinary diagnostics are not filtered. Unavailable/mismatched alignment or

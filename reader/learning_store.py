@@ -294,7 +294,7 @@ def visually_near_duplicate(a,b):
     diff=np.abs(np.frombuffer(a,dtype=np.uint8).astype(np.int16)-np.frombuffer(b,dtype=np.uint8).astype(np.int16)).reshape(shape)
     # Per wheel/channel and each 4x4 pixel block. The strongest channel
     # matters for red digits, and a single bright specular region is kept.
-    if int(diff.max())>35 or np.any(diff.mean(axis=(1,2))>3):return False
+    if int(diff.max())>35 or np.any(diff.mean(axis=(1,2))>3.25):return False
     blocks=diff.reshape(8,8,4,4,4,3).mean(axis=(2,4))
     return bool(np.all(blocks<=8))
 

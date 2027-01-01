@@ -57,6 +57,18 @@ class LearningVisualTests(unittest.TestCase):
         self.assertFalse(visually_near_duplicate(a.tobytes(),None))
         self.assertFalse(visually_near_duplicate(a.tobytes()[:-1],a.tobytes()[:-1]))
 
+    def test_mean_tolerance_boundary_keeps_local_and_pixel_guards(self):
+        base=np.full((8,32,16,3),170,np.uint8)
+        near=base+3
+        near[:,::2,::2,:]+=1  # exactly 3.25 per roller/channel
+        self.assertTrue(visually_near_duplicate(base.tobytes(),near.tobytes()))
+        near[7,0,1,1]+=1  # a single channel of one roller exceeds 3.25
+        self.assertFalse(visually_near_duplicate(base.tobytes(),near.tobytes()))
+        local=base.copy();local[7,:4,:4,0]+=9
+        self.assertFalse(visually_near_duplicate(base.tobytes(),local.tobytes()))
+        pixel=base.copy();pixel[7,0,0,0]+=36
+        self.assertFalse(visually_near_duplicate(base.tobytes(),pixel.tobytes()))
+
     def test_same_wheels_new_jpeg_collapses_review_queue_not_measurement_history(self):
         first=self.recorded();self.assertTrue(self.append(first));second=self.recorded()
         self.assertNotEqual(first[2].digest,second[2].digest)

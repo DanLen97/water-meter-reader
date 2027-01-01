@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.1 (experimental)
+
+- Allow a slightly larger per-roller RGB mean difference for near-duplicate training images; local and pixel guards stay unchanged.
+
 ## 0.3.0 (experimental)
 
 - Filter near-identical training images conservatively, retaining changed digit regions and lighting.
