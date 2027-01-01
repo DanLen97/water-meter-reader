@@ -18,7 +18,7 @@ from dataclasses import dataclass, replace
 from contextlib import nullcontext, contextmanager, ExitStack
 from typing import Callable
 
-from PIL import Image, ImageDraw, ImageOps
+from PIL import Image, ImageDraw
 
 from .attempt_timing import AttemptStageTimer, attempt_profile, profile_stage
 from .camera import CameraError, CameraPolicy, fetch_jpeg
@@ -33,7 +33,7 @@ from .vision import align_observation
 from .phase_runtime import PhaseVision, align_window_observation
 from .window_model import WindowDiagnosticObservation
 from .digit_evidence import (CapturedDigitEvidence, PendingDigitEvidence,
-                             MAX_PENDING_ALIGNED_BYTES, capture_digit_evidence)
+                             MAX_PENDING_ALIGNED_BYTES, capture_digit_evidence,capture_aligned_sheet)
 from .window_operational import operational_model_supported, operational_regions,observed_digits,last_center_observations,LastCenterObservation,roller_observations,RollerObservation,roller_bounds
 from .physics_context import Context as PhysicsContext,Capture as ContextCapture,Digit as ContextDigit,operational_limits,native_attempt,context_proof
 from .last_center import LastCenterContext,Capture as LastCenterCapture,last_center_proof,native_attempt as last_center_attempt
@@ -155,6 +155,7 @@ class _Evaluated:
     r3_proof: dict | None = None
     r3_frames: tuple = ()
     r3_spec: object = None
+    r3_crop_inputs: tuple = ()
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -176,11 +177,13 @@ async def _blocking(fn, *args, **kwargs):
 
 def _diagnostic_overlay(observation: VerifiedJpeg, aligned: Image.Image | None, config: dict, reason: str,
                         *, raw_digits: dict[str, int | None] | None = None, v2_observation: bool = False) -> VerifiedJpeg:
-    # If alignment is unavailable, the raw orientation is shown without ROI
-    # boxes. Do not depict an invented registration or inferred reading.
+    # The original always remains a separate retained image. A failed
+    # alignment must never be displayed in the recognition view as raw pixels.
     if aligned is None:
-        with Image.open(io.BytesIO(observation.data)) as raw:
-            preview=ImageOps.exif_transpose(raw).convert("RGB")
+        preview=Image.new("RGB",(640,360),(28,33,36))
+        draw=ImageDraw.Draw(preview)
+        draw.text((22,144),"No aligned recognition image",fill="white")
+        draw.text((22,170),"Ausrichtung nicht verfuegbar. Originalbild separat ansehen.",fill="white")
     else:
         preview=aligned.copy()
     preview.thumbnail((1024,1024),Image.Resampling.LANCZOS)
@@ -531,7 +534,7 @@ class AcquisitionRuntime:
                 raise AttemptFailure("snapshot_stale",retryable=False)
             return _Prepared(fence,json.dumps(config,sort_keys=True,separators=(",",":")),_policy(config,fence),started,
                              AttemptStageTimer(self.clock.now),sample_provider,sample_epoch,clock_lease,
-                             self.learning.opt_in(context.plan.meter_id))
+                             self.learning.opt_in(context.plan.meter_id,started.utc_ms))
         value=await _blocking(reserve)
         return PreparedAttempt(context.plan.generation,value)
 
@@ -843,20 +846,27 @@ class AcquisitionRuntime:
                     if snapshot is None or snapshot[1]!=fence.geometry_revision:
                         raise AttemptFailure("snapshot_stale",retryable=False)
                     reference=snapshot[0]
-                frames=[];diagnostic=None
+                frames=[];diagnostic=None;crop_inputs=[];aligned_bytes=0
                 for index,o in enumerate(observations):
                     evidence,aligned,reason=adapter.observe(reference,o.image,config,fence,deadline,o.sequence)
                     frames.append(evidence)
+                    # No rendering or encoding in the mandatory recognition loop.
+                    # Preserve only exact aligned RGB references under the same
+                    # cap as V2, for a later bounded optional worker.
+                    if aligned is not None and evidence['reason'] in ('complete','incomplete'):
+                        size=aligned.width*aligned.height*4
+                        if aligned_bytes+size<=MAX_PENDING_ALIGNED_BYTES:
+                            crop_inputs.append((index,evidence['capture_digest'],aligned));aligned_bytes+=size
                     if index==len(observations)-1:
                         raw={r["id"]:w["raw_class"] if type(w["raw_class"]) is int and 0<=w["raw_class"]<=9 else None
                              for r,w in zip(config["digits"],evidence["wheels"])}
                         diagnostic=DiagnosticPair(o.image,_diagnostic_overlay(o.image,aligned,config,
                               "R3 "+reason,raw_digits=raw))
                 if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
-                return frames,diagnostic
+                return frames,diagnostic,tuple(crop_inputs)
         async with self.vision_slots if self.vision_slots is not None else nullcontext():
             async with self.image_slots if self.image_slots is not None else nullcontext():
-                frames,diagnostic=await _blocking(process)
+                frames,diagnostic,crop_inputs=await _blocking(process)
         completed=self.sample()
         clock_current=lambda:self._sample is prepared.clock_provider and self._sample_epoch==prepared.clock_epoch
         clock_ok=(_clock_continuous((prepared.started,*(o.sample for o in observations),completed))
@@ -887,7 +897,7 @@ class AcquisitionRuntime:
         result=_Evaluated(decision,completed,diagnostic,adapter_lease=commit,provenance=provenance,
                         accepted_digests=accepted_digests,clock_monotonic_ms=clock_mono,
                         learning_clock_qualified=clock_ok,learning_policy=policy,
-                        r3_proof=proof,r3_frames=tuple(frames),r3_spec=adapter.spec)
+                        r3_proof=proof,r3_frames=tuple(frames),r3_spec=adapter.spec,r3_crop_inputs=crop_inputs)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             return Evaluation("provisional",decision.reason.value,result,bound,
@@ -928,6 +938,35 @@ class AcquisitionRuntime:
         except Exception:
             _DIGIT_DETAIL_RESERVE.release()
             self._digit_detail_idle.set()
+
+    def _schedule_r3_sheets(self,prepared,diagnostic,crop_inputs,completed_at_ms):
+        if (not crop_inputs or self._digit_detail_stop.is_set()
+                or not _DIGIT_DETAIL_RESERVE.acquire(blocking=False)):return
+        self._digit_detail_idle.clear()
+        deadline=time.monotonic()+_DIGIT_DETAIL_BUDGET_SECONDS
+        def current():return not self._digit_detail_stop.is_set() and time.monotonic()<deadline
+        def work():
+            try:
+                config=prepared.config;values=[]
+                for index,digest,aligned in crop_inputs:
+                    if not current():return
+                    sheet=capture_aligned_sheet(aligned,config,deadline)
+                    if sheet is not None:values.append((index,digest,sheet))
+                if values:
+                    # A concurrent mandatory transaction/overview may briefly
+                    # hold SQLite's writer/read lock. Retry only from this
+                    # optional worker, never the acquisition coroutine.
+                    for retry in range(3):
+                        if not current():break
+                        if self.readings.append_r3_sheets(prepared.fence,diagnostic,tuple(values),completed_at_ms=completed_at_ms,
+                            deadline=deadline,allowed=current):break
+                        if retry<2:time.sleep(.035)
+            except Exception:pass
+            finally:
+                _DIGIT_DETAIL_RESERVE.release();self._digit_detail_idle.set()
+        try:threading.Thread(target=work,name="wmr-r3-crop-sheets",daemon=True).start()
+        except Exception:
+            _DIGIT_DETAIL_RESERVE.release();self._digit_detail_idle.set()
 
     def stop_learning(self):
         self._learning_stop.set()
@@ -1105,9 +1144,10 @@ class AcquisitionRuntime:
             if isinstance(evaluation,_Evaluated) and evaluation.r3_frames and evaluation.r3_spec is not None:
                 from .v3_shadow import TARGET_6_7_PROFILE
                 try:
-                    await _blocking(self.readings.append_v3_shadow,prepared.fence,diagnostic,list(evaluation.r3_frames),
+                    appended=await _blocking(self.readings.append_v3_shadow,prepared.fence,diagnostic,list(evaluation.r3_frames),
                         completed_at_ms=completed.utc_ms,deadline=time.monotonic()+1,allowed=lambda:True,
                         threshold_ppm=850000,r3_spec=evaluation.r3_spec,profile=TARGET_6_7_PROFILE)
+                    if appended:self._schedule_r3_sheets(prepared,diagnostic,evaluation.r3_crop_inputs,completed.utc_ms)
                 except Exception:pass
             if digit_pending:
                 self._schedule_digit_evidence(prepared,diagnostic,digit_pending,accepted_digests,completed.utc_ms)

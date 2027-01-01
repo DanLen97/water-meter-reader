@@ -467,3 +467,32 @@ test('chart-only deadline releases a stalled adapter and preserves truthful Hist
     setDelay(0);await refresh.click();await chart.locator('.reading-chart-announcement').getByText(/1234\.567 m/).waitFor({state:'attached'});assert.equal(await chart.locator('.reading-chart-status').innerText(),'');assert(requests.every(r=>r.method==='GET'));
   });
 });
+
+
+test('failed alignment keeps original separate and never shows it as recognition',async()=>{
+  const attempt={...hint,reason:'unresolved_region',recognition_image_unavailable:true,optical_hint_m3:null};
+  await withPanel({reading:snapshot(attempt,attempt)},async(page,requests)=>{
+    await page.getByText('No reliably aligned recognition image is available.',{exact:false}).waitFor();
+    assert.equal(await page.getByRole('img',{name:'Recognition overlay'}).count(),0);
+    assert.equal(requests.filter(x=>x.path.endsWith('/diagnostic/overlay')).length,0);
+    await page.getByRole('button',{name:'Original',exact:true}).click();
+    await page.getByRole('img',{name:'Original image'}).waitFor();
+    assert.equal(requests.filter(x=>x.path.endsWith('/diagnostic/original')).length,1);
+  });
+});
+
+test('history timing segments total 100 percent and collapse from bottom of card',async()=>{
+  const attempt={...hint,duration_ms:1000,stage_timings_ms:{camera:200,preparation:300,recognition:100,unmeasured:400}};
+  await withPanel({history:true,historyData:{meter_id:meter,readings:[],attempts:[attempt,failed]}},async(page)=>{
+    const row=page.locator('.history-row').filter({hasText:'12.345678 m³'});
+    await row.locator(':scope > summary').click();
+    const widths=await row.locator('.history-timing-part').evaluateAll(parts=>parts.map(p=>p.style.width));
+    assert.deepEqual(widths,['20%','30%','10%','40%']);
+    assert.equal(await row.getByRole('img',{name:/Breakdown of total duration:/}).count(),1);
+    assert(await row.getByText('Camera 200 ms',{exact:true}).isVisible());
+    assert(await row.getByRole('button',{name:'Collapse details'}).isVisible());
+    await row.getByRole('button',{name:'Collapse details'}).click();
+    assert.equal(await row.getAttribute('open'),null);
+    assert.equal(await page.locator('.history-row').count(),2);
+  });
+});

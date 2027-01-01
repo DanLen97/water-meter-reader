@@ -17,6 +17,9 @@ METER=fixture.METER
 
 class LearningVisualTests(unittest.TestCase):
     def setUp(self):
+        # This suite exercises the independent optional storage seam, not cron.
+        sampling=patch('reader.learning_store.LearningStore._available_slot',new=staticmethod(lambda cron,zone,watermark,start,**kwargs:max(start,0 if watermark is None else watermark+1)))
+        sampling.start();self.addCleanup(sampling.stop)
         self.fixture=fixture.OperationalStoreTests('runTest');self.fixture.setUp();self.addCleanup(self.fixture.doCleanups)
         self.learning=LearningStore(self.fixture.store)
         self.token=self.learning.configure(METER,0,True)['revision']
@@ -134,5 +137,5 @@ class LearningVisualTests(unittest.TestCase):
         self.assertEqual(self.learning.snapshot(METER),before)
         self.assertEqual(self.learning.image(METER,e['id']),record[2])
         with self.fixture.store.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],21)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],22)
             self.assertIsNone(db.execute('SELECT visual_signature_v1 FROM learning_examples').fetchone()[0])

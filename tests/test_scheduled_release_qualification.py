@@ -65,6 +65,9 @@ class ScriptedWindow(SyntheticSession):
 
 class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
     async def test_real_http_exact_policy_writer_mqtt_recovery_and_no_chaining(self):
+        # This suite exercises the independent optional storage seam, not cron.
+        sampling=patch('reader.learning_store.LearningStore._available_slot',new=staticmethod(lambda cron,zone,watermark,start,**kwargs:max(start,0 if watermark is None else watermark+1)))
+        sampling.start();self.addCleanup(sampling.stop)
         with tempfile.TemporaryDirectory() as tmp, fixture() as broker:
             database = Path(tmp)/"synthetic.sqlite3"
             clock = VirtualUtcClock()

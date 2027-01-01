@@ -93,3 +93,9 @@ test('complete capture group fields are additive, bounded and exact decimal sequ
   // Deletion need not retain the first position of a historical group.
   const retained={...snapshot,examples:[second]};assert.deepEqual(parseLearningStatus(retained,meter,{examples:true}),retained);
 });
+
+test('learning status schedule is bounded and complete',()=>{
+  const schedule={schedule_cron:'*/30 4-21 * * *',schedule_timezone:'Europe/Vienna',schedule_next_local:'2027-01-02T04:00+01:00'};
+  assert.deepEqual(parseLearningStatus({...snapshot,...schedule},meter,{examples:true}),{...snapshot,...schedule});
+  for(const bad of [{schedule_cron:'0 6 * * *'},{...schedule,schedule_timezone:'../etc/passwd'},{...schedule,schedule_next_local:'junk'},{...schedule,schedule_cron:'<script>'}])assert.throws(()=>parseLearningStatus({...snapshot,...bad},meter));
+});

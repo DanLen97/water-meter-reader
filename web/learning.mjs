@@ -95,6 +95,13 @@ export function parseLearningStatus(v,meterId,{examples=false}={}){
   if(!integer(u.max_meter_count,MAX_ROWS)||u.max_meter_count<1||!integer(u.meter_count,u.max_meter_count)||!integer(u.max_total_image_bytes,MAX_BYTES)||u.max_total_image_bytes<1||!integer(u.total_image_bytes,u.max_total_image_bytes)||typeof u.full!=='boolean'||v.pending_count>u.meter_count)invalid();
   const result={meter_id:meterId,enabled:v.enabled,revision:v.revision,pending_count:v.pending_count,
     usage:{meter_count:u.meter_count,max_meter_count:u.max_meter_count,total_image_bytes:u.total_image_bytes,max_total_image_bytes:u.max_total_image_bytes,full:u.full}};
+  const fields=['schedule_cron','schedule_timezone','schedule_next_local'];
+  if(fields.some(k=>Object.hasOwn(v,k))){
+    if(!fields.every(k=>Object.hasOwn(v,k))||typeof v.schedule_cron!=='string'||v.schedule_cron.length>128||!/^[-0-9*,/]+(?: [-0-9*,/]+){4}$/.test(v.schedule_cron)||
+       typeof v.schedule_timezone!=='string'||v.schedule_timezone.length>64||! /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(v.schedule_timezone)||
+       !(v.schedule_next_local===null||typeof v.schedule_next_local==='string'&&/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}[+-]\d{2}:\d{2}$/.test(v.schedule_next_local)&&Number.isFinite(Date.parse(v.schedule_next_local))))invalid();
+    Object.assign(result,Object.fromEntries(fields.map(k=>[k,v[k]])));
+  }
   if(examples){
     if(!Array.isArray(v.examples)||v.examples.length!==u.meter_count||v.examples.length>MAX_ROWS)invalid();
     result.examples=v.examples.map(parseLearningExample);validateBursts(result.examples);
@@ -255,19 +262,54 @@ export function learningSettings({meters,language,resourceUrl,isCurrent,onOpenMe
     const toggle=el('input');toggle.type='checkbox';toggle.disabled=true;
     const label=el('label',undefined,'learning-toggle');label.append(toggle,el('span',t('Trainingsdaten erfassen','Training data collection enabled')));toggle.setAttribute('aria-label',t('Trainingsdaten erfassen: ','Training data collection enabled: ')+meter.name);
     const open=btn(t('Trainingsbilder ansehen','View training images'),()=>onOpenMeter(meter.id),'quiet');
-    row.append(name,label,summary,notice,open);list.append(row);
-    let status=null,busy=false,epoch=0;
-    const paint=()=>{if(!status){toggle.disabled=true;summary.textContent=t('Status nicht verfügbar.','Status unavailable.');return;}
-      toggle.checked=status.enabled;toggle.disabled=busy;summary.textContent=usageLabel(language,status)+(status.usage.full?' · '+t('Grenze erreicht','Limit reached'):'');};
-    const refresh=async()=>{if(busy||!active())return;const turn=epoch;try{const next=parseLearningStatus(await bounded(meterPath(meter.id)+'/status',{resourceUrl,signal:controller.signal}),meter.id);if(active()&&!busy&&turn===epoch){status=next;paint();}}
-      catch{if(active()&&!busy&&turn===epoch){status=null;paint();}}};
-    toggle.addEventListener('change',async()=>{
-      if(!active()||busy||!status)return;const desired=toggle.checked,previous=status;++epoch;busy=true;toggle.disabled=true;notice.textContent=t('Wird gespeichert…','Saving…');
-      try{const next=parseLearningStatus(await bounded(meterPath(meter.id),{resourceUrl,method:'PATCH',data:{expected_revision:previous.revision,enabled:desired},signal:controller.signal}),meter.id);
-        if(next.enabled!==desired||next.revision<=previous.revision)invalid();if(active()){status=next;notice.textContent=t('Gespeichert.','Saved.');}}
-      catch(error){if(active()){status=null;toggle.checked=previous.enabled;notice.textContent=errorText(language,error);}}
-      finally{busy=false;if(active()){paint();if(!status)await refresh();}}
-    });
+    const schedule=el('div',undefined,'learning-schedule');
+    const cron=el('input');cron.type='text';cron.maxLength=128;cron.autocomplete='off';cron.spellcheck=false;cron.disabled=true;
+    cron.setAttribute('aria-label',t('Cron-Zeitplan: ','Cron schedule: ')+meter.name);
+    const cronLabel=el('label');cronLabel.append(el('span',t('Cron-Zeitplan (5 Felder)','Cron schedule (5 fields)')),cron);
+    const zone=el('input');zone.type='text';zone.maxLength=64;zone.autocomplete='off';zone.spellcheck=false;zone.disabled=true;
+    zone.setAttribute('aria-label',t('Zeitzone: ','Timezone: ')+meter.name);
+    const zoneLabel=el('label');zoneLabel.append(el('span',t('Zeitzone','Timezone')),zone);
+    let status=null,busy=false,epoch=0,dirty=false;
+    const nextNote=el('p',undefined,'muted small');
+    const help=el('p',t('Minute Stunde Tag Monat Wochentag (0/7 = Sonntag). Beispiel: */30 4-21 * * * = alle 30 Minuten von 04:00 bis vor 22:00. Je Termin wird höchstens eine Aufnahmegruppe aus laufenden Messungen gespeichert, maximal 30 Minuten nach dem Termin. Keine zusätzlichen Aufnahmen; gleiche Bilder bleiben gefiltert.','Minute hour day month weekday (0/7 = Sunday). Example: */30 4-21 * * * = every 30 minutes from 04:00 until 22:00. At most one capture group from regular measurements is saved per occurrence, up to 30 minutes after it. No extra captures; duplicates remain filtered.'),'muted small');
+    const exampleZone=Intl.DateTimeFormat().resolvedOptions().timeZone||'UTC';
+    const zoneHelp=el('p',t('local = Server-Zeitzone, oder gültige IANA-Zeitzone wie ','local = server timezone, or a valid IANA timezone like ')+exampleZone+'.','muted small');
+    const save=btn(t('Zeitplan speichern','Save schedule'),()=>persist(status?.enabled,true),'primary');save.disabled=true;
+    const revert=btn(t('Änderungen verwerfen','Discard changes'),()=>{dirty=false;paint();},'quiet');revert.disabled=true;
+    const actions=el('div',undefined,'learning-schedule-actions');actions.append(save,revert);
+    schedule.append(cronLabel,zoneLabel,help,zoneHelp,nextNote,actions);
+    row.append(name,label,schedule,summary,notice,open);list.append(row);
+    const paint=()=>{
+      if(!status){toggle.disabled=true;cron.disabled=true;zone.disabled=true;save.disabled=true;revert.disabled=true;summary.textContent=t('Status nicht verfügbar.','Status unavailable.');return;}
+      toggle.checked=status.enabled;toggle.disabled=busy||dirty;
+      if(!dirty){cron.value=status.schedule_cron??'*/30 4-21 * * *';zone.value=status.schedule_timezone??'local';}
+      cron.disabled=busy;zone.disabled=busy;save.disabled=busy||!dirty;revert.disabled=busy||!dirty;
+      nextNote.textContent=dirty?t('Speichere, um den nächsten Cron-Termin anzuzeigen.','Save to display the next cron occurrence.'):
+        status.schedule_next_local?t('Nächster Cron-Termin: ','Next cron occurrence: ')+status.schedule_next_local.replace('T',' ')+
+          (status.enabled?'':' · '+t('Erfassung deaktiviert','Collection disabled')):
+          t('Kein nächster Cron-Termin verfügbar.','No next cron occurrence available.');
+      summary.textContent=usageLabel(language,status)+(status.usage.full?' · '+t('Grenze erreicht','Limit reached'):'');
+    };
+    const edit=()=>{if(!status||busy)return;dirty=cron.value!==(status.schedule_cron??'*/30 4-21 * * *')||zone.value!==(status.schedule_timezone??'local');++epoch;paint();};
+    cron.addEventListener('input',edit);zone.addEventListener('input',edit);
+    const refresh=async()=>{if(busy||dirty||!active())return;const turn=epoch;try{const next=parseLearningStatus(await bounded(meterPath(meter.id)+'/status',{resourceUrl,signal:controller.signal}),meter.id);if(active()&&!busy&&!dirty&&turn===epoch){status=next;paint();}}
+      catch{if(active()&&!busy&&!dirty&&turn===epoch){status=null;paint();}}};
+    async function persist(desired,includeSchedule){
+      if(!active()||busy||!status||(includeSchedule&&!dirty))return;
+      const previous=status,requestedCron=cron.value.trim().replace(/ +/g,' '),requestedZone=zone.value.trim();
+      if(includeSchedule&&(!/^[-0-9*,/]+(?: [-0-9*,/]+){4}$/.test(requestedCron)||! /^[A-Za-z0-9_+-]+(?:\/[A-Za-z0-9_+-]+)*$/.test(requestedZone))){notice.textContent=t('Ungültiger Cron-Zeitplan oder Zeitzone.','Invalid cron schedule or timezone.');return;}
+      ++epoch;busy=true;paint();toggle.checked=desired;notice.textContent=t('Wird gespeichert…','Saving…');
+      const data={expected_revision:previous.revision,enabled:desired,...(includeSchedule?{schedule_cron:requestedCron,schedule_timezone:requestedZone}:{})};
+      try{const next=parseLearningStatus(await bounded(meterPath(meter.id),{resourceUrl,method:'PATCH',data,signal:controller.signal}),meter.id);
+        if(next.enabled!==desired||next.revision<previous.revision||(!includeSchedule&&next.revision<=previous.revision)||
+          (includeSchedule&&(next.schedule_cron!==requestedCron||next.schedule_timezone!==requestedZone)))invalid();
+        if(active()){status=next;dirty=false;notice.textContent=t('Gespeichert.','Saved.');}}
+      catch(error){if(active()){
+        if(includeSchedule&&error?.status===422)notice.textContent=t('Ungültiger Cron-Zeitplan oder Zeitzone. Prüfe Zahlenbereiche und Zeitzonenname.','Invalid cron schedule or timezone. Check numeric ranges and timezone name.');
+        else{status=null;dirty=false;toggle.checked=previous.enabled;notice.textContent=errorText(language,error);}
+      }}finally{busy=false;if(active()){paint();if(!status)await refresh();}}
+    }
+    toggle.addEventListener('change',()=>persist(toggle.checked,false));
     return {refresh};
   });
   async function refresh(){if(!active()||loading)return;loading=true;

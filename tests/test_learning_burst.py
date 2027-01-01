@@ -22,6 +22,9 @@ from test_reading_store import POLICY
 
 class BurstStoreTests(unittest.TestCase):
     def setUp(self):
+        # This suite exercises the independent optional storage seam, not cron.
+        sampling=patch('reader.learning_store.LearningStore._available_slot',new=staticmethod(lambda cron,zone,watermark,start,**kwargs:max(start,0 if watermark is None else watermark+1)))
+        sampling.start();self.addCleanup(sampling.stop)
         f=fixture.OperationalStoreTests('runTest');f.setUp();self.addCleanup(f.doCleanups)
         self.f=f;self.serial=0;self.learning=LearningStore(f.store);self.token=self.learning.configure(fixture.METER,0,True)['revision']
 
@@ -168,7 +171,7 @@ class BurstStoreTests(unittest.TestCase):
         f.store.initialize();self.assertEqual(self.learning.snapshot(fixture.METER),before)
         self.assertEqual(self.learning.image(fixture.METER,eid),images[-1])
         with f.store.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],21)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],22)
             self.assertEqual(db.execute('SELECT count(*) FROM learning_bursts').fetchone()[0],0)
             self.assertIsNone(db.execute('SELECT burst_index FROM learning_examples').fetchone()[0])
 

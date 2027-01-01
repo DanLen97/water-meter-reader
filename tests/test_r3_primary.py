@@ -130,6 +130,76 @@ class R3PrimaryTests(unittest.TestCase):
         decision,used=pair_decision(replay,b,f2.layout,policy_for(f2.layout,360000000,2),self.identity)
         self.assertFalse(used);self.assertEqual(decision.reason,Reason.REPLAY)
 
+    def test_r3_crop_sheet_identity_budget_and_pruning(self):
+        import time
+        from reader.digit_evidence import capture_aligned_sheet
+        from reader.vision import oriented_image
+        from reader.reading_store import Retention
+        from fastapi.testclient import TestClient
+        from reader.app import create_app
+        f,b,t,d=self.prepared(100000);self.assertTrue(self.commit(f,b,t,d)[0])
+        frames=[x['optical'] for x in b['frames']]
+        self.assertTrue(self.readings.append_v3_shadow(f,d,frames,completed_at_ms=t.utc_ms,
+            deadline=time.monotonic()+2,allowed=lambda:True,threshold_ppm=850000,r3_spec=self.spec,profile='target-6-7-70'))
+        aligned=oriented_image(JPEG,self.cfg['orientation'])
+        sheet=capture_aligned_sheet(aligned,self.cfg,time.monotonic()+3)
+        self.assertIsNotNone(sheet)
+        kw=dict(completed_at_ms=t.utc_ms,deadline=time.monotonic()+4)
+        self.assertNotIn('visual_artifacts',self.readings.v3_shadow(METER,f.observation_id))
+        self.assertFalse(self.readings.append_r3_sheets(f,d,((0,'f'*64,sheet),),**kw))
+        self.assertFalse(self.readings.append_r3_sheets(f,d,((2,frames[0]['capture_digest'],sheet),),**kw))
+        tiny=ReadingStore(self.store,Retention(diagnostic_count=1,diagnostic_total_bytes=1),operational_identity=self.identity,r3_spec=self.spec)
+        self.assertFalse(tiny.append_r3_sheets(f,d,((0,frames[0]['capture_digest'],sheet),),**kw))
+        self.assertTrue(self.readings.append_r3_sheets(f,d,((0,frames[0]['capture_digest'],sheet),),**kw))
+        self.assertFalse(self.readings.append_r3_sheets(f,d,((1,frames[1]['capture_digest'],sheet),),**kw))
+        view=self.readings.v3_shadow(METER,f.observation_id)
+        self.assertEqual(view['visual_artifacts'],{'schema':'wmr-v3-visual-artifacts-v1','frames':[{
+            'frame_index':0,'sequence':frames[0]['sequence'],'capture_digest':frames[0]['capture_digest'],
+            'stage':'aligned_region_contact_sheet','width':640,'height':96,'media_type':'image/jpeg'}]})
+        self.assertEqual(self.readings.r3_sheet(METER,f.observation_id,0),sheet)
+        other='cccccccc-cccc-4ccc-8ccc-cccccccccccc'
+        self.assertIsNone(self.readings.r3_sheet(other,f.observation_id,0))
+        self.assertIsNone(self.readings.r3_sheet(METER,f.observation_id,1))
+        with TestClient(create_app(self.store.path,start_scheduler=False),base_url='http://localhost') as client:
+            path=f'/api/v1/meters/{METER}/attempts/{f.observation_id}/v3-shadow'
+            self.assertEqual(client.get(path).json()['visual_artifacts'],view['visual_artifacts'])
+            response=client.get(path+'/0/sheet');self.assertEqual(response.status_code,200)
+            self.assertEqual(response.content,sheet.data);self.assertEqual(response.headers['content-type'],'image/jpeg')
+            self.assertEqual(client.get(path+'/1/sheet').status_code,404)
+            self.assertEqual(client.get(path.replace(METER,other)+'/0/sheet').status_code,404)
+        # A v21 migration is additive. Dropping the optional new table in a
+        # v21 fixture must not invalidate prior readings or reconstruct crops.
+        with self.store.connect() as db:
+            db.execute('DROP TABLE reading_r3_sheets');db.execute('PRAGMA user_version=21')
+        self.store.initialize()
+        self.assertNotIn('visual_artifacts',self.readings.v3_shadow(METER,f.observation_id))
+        self.assertIsNone(self.readings.r3_sheet(METER,f.observation_id,0))
+        self.assertTrue(self.readings.append_r3_sheets(f,d,((0,frames[0]['capture_digest'],sheet),),**kw))
+        tiny.apply_retention()
+        with self.store.connect() as db:
+            self.assertEqual(db.execute('SELECT COUNT(*) FROM reading_r3_sheets').fetchone()[0],0)
+        self.assertIsNone(self.readings.v3_shadow(METER,f.observation_id))
+        self.assertEqual(self.readings.history_snapshot(METER)['attempts'][0]['status'],'provisional')
+
+    def test_historical_failed_last_registration_is_explicitly_unavailable(self):
+        import time
+        def fail_alignment(frames):frames[-1].update(reason='alignment_failed',wheels=[])
+        f,b,t,d=self.prepared(100000,alter=fail_alignment)
+        ok,decision=self.commit(f,b,t,d);self.assertTrue(ok);self.assertEqual(decision.status,Status.REJECTED)
+        frames=[x['optical'] for x in b['frames']]
+        self.assertTrue(self.readings.append_v3_shadow(f,d,frames,completed_at_ms=t.utc_ms,
+            deadline=time.monotonic()+2,allowed=lambda:True,threshold_ppm=850000,r3_spec=self.spec,profile='target-6-7-70'))
+        self.assertTrue(self.readings.overview(METER)['latest_attempt']['recognition_image_unavailable'])
+        self.assertIsNone(self.readings.r3_sheet(METER,f.observation_id,1))
+
+    def test_failed_registration_overlay_never_displays_unaligned_original(self):
+        from reader.scheduler_runtime import _diagnostic_overlay
+        overlay=_diagnostic_overlay(JPEG,None,self.cfg,'synthetic_alignment_failure')
+        with Image.open(io.BytesIO(overlay.data)) as result:
+            self.assertEqual(result.size,(640,360))
+            self.assertEqual(result.getpixel((600,300)),(28,33,36))
+        self.assertNotEqual(overlay.digest,JPEG.digest)
+
     def test_primary_mode_requires_explicit_compatible_profile(self):
         from unittest.mock import patch
         from reader.r3_primary import configured_primary
@@ -195,6 +265,12 @@ class R3SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertIsNone(readings.last_accepted(METER))
                 self.assertFalse(any(m.publication_allowed for m in publication_snapshot(settings,lambda _:True,operational_identity=identity)[1].meters))
                 self.assertEqual(readings.v3_shadow(METER,first["observation_id"])["frames"][0]["reason"],"complete")
+                self.assertTrue(await asyncio.to_thread(runtime._digit_detail_idle.wait,5))
+                visual=readings.v3_shadow(METER,first['observation_id'])['visual_artifacts']['frames']
+                self.assertEqual([a['capture_digest'] for a in visual],[x.digest for x in images[1:3]])
+                for i in range(2):
+                    retained=readings.r3_sheet(METER,first['observation_id'],i)
+                    self.assertIsNotNone(retained);self.assertEqual((retained.width,retained.height),(640,96))
                 clock.advance(124);self.assertEqual(runtime.scheduler.dispatch_due(),0)
                 clock.advance(2);self.assertEqual(runtime.scheduler.dispatch_due(),1)
                 await runtime.scheduler.wait_idle()
@@ -207,3 +283,4 @@ class R3SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 runtime.stop_learning();runtime.stop_v3_shadow();runtime.stop_digit_evidence()
                 await runtime.scheduler.close()
                 await asyncio.to_thread(runtime._learning_idle.wait,5)
+                await asyncio.to_thread(runtime._digit_detail_idle.wait,5)

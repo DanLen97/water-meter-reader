@@ -33,7 +33,7 @@ class ReadingApiTests(unittest.TestCase):
             self.assertEqual(client.get(path+"/history?limit=101").status_code,422)
             self.assertEqual(client.get(path+"/history?limit=1&limit=2").status_code,422)
         with closing(sqlite3.connect(self.db)) as db, db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],21)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],22)
             # Simulate the real v4 layout with new tables absent.
             for table in ("reading_diagnostics","reading_attempts","accepted_history","last_accepted",
                           "reading_resumes","reading_state"):
@@ -69,7 +69,7 @@ class ReadingApiTests(unittest.TestCase):
             self.assertEqual(client.get(diagnostic).content,JPEG.data)
             self.assertEqual(client.get(diagnostic.replace("original","overlay")).content,JPEG.data)
         with fixture.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],21)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],22)
             self.assertIsNone(db.execute("SELECT optical_hint_ml FROM reading_diagnostics").fetchone()[0])
 
 
@@ -99,7 +99,7 @@ class ReadingApiTests(unittest.TestCase):
             self.assertEqual(client.get(path+"/reading").json()["latest_attempt"],new["attempts"][0])
             self.assertEqual(new["readings"],old["readings"])
         with fixture.store.connect() as db:
-            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],21)
+            self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],22)
             self.assertEqual(db.execute("SELECT COUNT(*) FROM reading_bootstrap_evidence").fetchone()[0],0)
             self.assertEqual(tuple(db.execute("SELECT camera_duration_ms,preparation_duration_ms,recognition_duration_ms FROM reading_attempts WHERE observation_id=?",(fence.observation_id,)).fetchone()),(None,None,None))
 

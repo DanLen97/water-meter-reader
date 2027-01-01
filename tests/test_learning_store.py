@@ -18,6 +18,9 @@ import test_reading_store
 
 class LearningStoreTests(unittest.TestCase):
     def setUp(self):
+        # This suite exercises the independent optional storage seam, not cron.
+        sampling=patch('reader.learning_store.LearningStore._available_slot',new=staticmethod(lambda cron,zone,watermark,start,**kwargs:max(start,0 if watermark is None else watermark+1)))
+        sampling.start();self.addCleanup(sampling.stop)
         fixture=test_reading_store.ReadingStoreTests("test_initial_manual_baseline_not_accepted_restart_rejection_and_progression")
         fixture.setUp();self.addCleanup(fixture.doCleanups)
         self.fixture=fixture;self.store=fixture.store
@@ -228,7 +231,7 @@ class LearningStoreTests(unittest.TestCase):
         self.assertEqual(self.fixture.readings.overview(METER),old)
         self.assertFalse(self.learning.snapshot(METER)["enabled"])
         self.assertEqual(self.learning.snapshot(METER)["examples"],[])
-        with self.store.connect() as db:self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],21)
+        with self.store.connect() as db:self.assertEqual(db.execute("PRAGMA user_version").fetchone()[0],22)
 
     def test_bulk_cleanup_exact_confirmed_snapshot_and_setting_cas(self):
         token=self.learning.configure(METER,0,True)["revision"]

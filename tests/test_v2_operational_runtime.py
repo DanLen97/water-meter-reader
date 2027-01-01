@@ -134,6 +134,9 @@ class CommittingStore(ObservedStore):
 
 class OperationalRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        # This suite exercises the independent optional storage seam, not cron.
+        sampling=patch('reader.learning_store.LearningStore._available_slot',new=staticmethod(lambda cron,zone,watermark,start,**kwargs:max(start,0 if watermark is None else watermark+1)))
+        sampling.start();self.addCleanup(sampling.stop)
         tmp=tempfile.TemporaryDirectory();self.addCleanup(tmp.cleanup)
         self.store=Store(Path(tmp.name)/'synthetic.sqlite3');self.store.initialize()
         self.store.create_source(SOURCE,'Synthetic','http://192.168.10.2/image',None,None)

@@ -384,6 +384,17 @@ def create_v3_shadow_table(db):
         metadata TEXT NOT NULL CHECK(typeof(metadata)='text' AND length(CAST(metadata AS BLOB)) BETWEEN 1 AND 16384))""")
 
 
+def create_r3_sheet_table(db):
+    """Optional, bounded aligned visual crops; cascade with V3 diagnostics."""
+    db.execute("""CREATE TABLE IF NOT EXISTS reading_r3_sheets(
+        observation_id TEXT NOT NULL REFERENCES reading_v3_shadow(observation_id) ON DELETE CASCADE,
+        frame_index INTEGER NOT NULL CHECK(typeof(frame_index)='integer' AND frame_index BETWEEN 0 AND 9),
+        capture_digest TEXT NOT NULL CHECK(length(capture_digest)=64),
+        sheet BLOB NOT NULL CHECK(typeof(sheet)='blob' AND length(sheet) BETWEEN 1 AND 65536),
+        size_bytes INTEGER NOT NULL CHECK(size_bytes=length(sheet)+64),
+        PRIMARY KEY(observation_id,frame_index))""")
+
+
 def create_fallback_pilot_table(db):
     """Diagnostic-only retention follows the existing shadow row's lifetime."""
     db.execute("""CREATE TABLE IF NOT EXISTS reading_fallback_pilot(
@@ -994,6 +1005,7 @@ class ReadingStore:
             create_roller_evidence_table(db)
             create_bootstrap_evidence_table(db)
             create_r3_primary_table(db)
+            create_r3_sheet_table(db)
 
     def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None,clock_session=None,bootstrap_start=None)->AttemptFence:
         """Reserve never-reused capture sequences and snapshot current eligibility.
@@ -1361,7 +1373,8 @@ class ReadingStore:
                 # Optional append never evicts another existing diagnostic to
                 # make room. Mandatory retention still counts every child.
                 total=db.execute("""SELECT (SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics)
-                                          +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)""").fetchone()[0]
+                                          +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)
+                                          +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)""").fetchone()[0]
                 if total+sum(item[-1] for item in rows)>self.retention.diagnostic_total_bytes or not current():return False
                 db.executemany("""INSERT INTO reading_digit_evidence(observation_id,frame_index,metadata,sheet,size_bytes)
                                 VALUES(?,?,?,?,?)""",rows)
@@ -1547,12 +1560,100 @@ class ReadingStore:
         except Exception:
             return None
 
+    def append_r3_sheets(self,fence,diagnostic,sheets,*,completed_at_ms,deadline,allowed=lambda:True):
+        """Attach optional visual crops to exact, already retained R3 frames.
+
+        No scores, operational proof, reading or learning metadata are modified.
+        A busy writer, changed calibration, pruned record or exhausted existing
+        diagnostic byte budget leaves the previously committed evidence intact.
+        """
+        def current():return time.monotonic()<deadline and allowed()
+        try:
+            if (not is_r3_primary_identity(self._operational_identity) or not current()
+                    or type(sheets) is not tuple or not 1<=len(sheets)<=2
+                    or not self.retention.diagnostic_count or not isinstance(fence,AttemptFence)
+                    or not isinstance(diagnostic,DiagnosticPair)):return False
+            indices=set();values=[]
+            for index,digest,sheet in sheets:
+                if (not _integer(index,0,1) or index in indices or type(digest) is not str
+                        or not re.fullmatch(r"[a-f0-9]{64}",digest) or type(sheet) is not VerifiedJpeg
+                        or verified_sheet(sheet.data)!=sheet):return False
+                indices.add(index);values.append((index,digest,sheet.data,len(sheet.data)+64))
+            meter_id=fence.snapshot.meter_id;observation_id=fence.observation_id
+            with self.store.optional_write(deadline,current) as db:
+                if db is None:return False
+                context=_context(db,meter_id,fence.generation,fence.layout.capacity_ml,require_enabled=False)
+                if (not context.operational_layout or context.layout!=fence.layout
+                        or context.acquisition_revision!=fence.snapshot.acquisition_revision
+                        or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
+                        or context.manual_event_id!=fence.manual_event_id or context.geometry_revision!=fence.geometry_revision):return False
+                row=db.execute("""SELECT s.metadata,a.completed_at_ms FROM reading_attempts a
+                    JOIN reading_diagnostics d USING(observation_id) JOIN reading_v3_shadow s USING(observation_id)
+                    WHERE a.meter_id=? AND a.observation_id=? AND d.original=? AND d.overlay=?""",
+                    (meter_id,observation_id,diagnostic.original.data,diagnostic.overlay.data)).fetchone()
+                if row is None or row['completed_at_ms']!=completed_at_ms or not current():return False
+                metadata=json.loads(row['metadata']);frames=metadata['frames']
+                if (metadata['schema']!='wmr-v3-target-r3-shadow-v1' or len(frames)!=2
+                        or metadata['meter_id']!=meter_id or metadata['observation_id']!=observation_id
+                        or any(metadata.get(k)!=v for k,v in self._r3_spec.metadata().items())
+                        or metadata['reference_digest']!=fence.reference_digest
+                        or metadata['calibration_revision']!=fence.snapshot.calibration_revision
+                        or metadata['acquisition_revision']!=fence.snapshot.acquisition_revision
+                        or metadata['geometry_revision']!=fence.geometry_revision):return False
+                for index,digest,_,_ in values:
+                    frame=frames[index]
+                    if (frame['reason'] not in ('complete','incomplete') or len(frame['wheels'])!=8
+                            or frame['sequence']!=fence.first_sequence+index or frame['capture_digest']!=digest):return False
+                if db.execute('SELECT 1 FROM reading_r3_sheets WHERE observation_id=?',(observation_id,)).fetchone():return False
+                total=db.execute("""SELECT (SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics)
+                    +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)
+                    +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)""").fetchone()[0]
+                if total+sum(value[-1] for value in values)>self.retention.diagnostic_total_bytes or not current():return False
+                db.executemany('INSERT INTO reading_r3_sheets VALUES(?,?,?,?,?)',[(observation_id,*value) for value in values])
+                if not current():db.rollback();return False
+                db.commit();return True
+        except Exception:return False
+
+    @staticmethod
+    def _r3_sheet_indexes(db,observation_id,metadata):
+        if metadata.get('schema')!='wmr-v3-target-r3-shadow-v1':return []
+        frames=metadata.get('frames')
+        if type(frames) is not list:return []
+        rows=db.execute("""SELECT frame_index,capture_digest FROM reading_r3_sheets
+            WHERE observation_id=? ORDER BY frame_index""",(observation_id,)).fetchall()
+        return [r['frame_index'] for r in rows if 0<=r['frame_index']<len(frames)
+                and frames[r['frame_index']].get('capture_digest')==r['capture_digest']
+                and frames[r['frame_index']].get('reason') in ('complete','incomplete')]
+
+    def r3_sheet(self,meter_id,observation_id,frame_index):
+        if not _integer(frame_index,0,MAX_FRAMES-1):return None
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            row=db.execute("""SELECT s.metadata FROM reading_v3_shadow s JOIN reading_attempts a USING(observation_id)
+                WHERE a.meter_id=? AND s.observation_id=?""",(meter_id,observation_id)).fetchone()
+            if row is None:return None
+            try:
+                metadata=json.loads(row['metadata'])
+                if (metadata.get('meter_id')!=meter_id or metadata.get('observation_id')!=observation_id
+                        or frame_index not in self._r3_sheet_indexes(db,observation_id,metadata)):return None
+            except (TypeError,ValueError,AttributeError):return None
+            image=db.execute("""SELECT sheet FROM reading_r3_sheets WHERE observation_id=? AND frame_index=?
+                AND length(sheet) BETWEEN 1 AND ?""",(observation_id,frame_index,MAX_SHEET_BYTES)).fetchone()
+            return verified_sheet(image['sheet']) if image else None
+
     def v3_shadow(self,meter_id,observation_id):
         with self.store.connect() as db:
             row=db.execute("""SELECT s.metadata FROM reading_v3_shadow s JOIN reading_attempts a USING(observation_id)
                 WHERE a.meter_id=? AND s.observation_id=?""",(meter_id,observation_id)).fetchone()
             if row is None:return None
             result=json.loads(row['metadata'])
+            try:
+                indexes=self._r3_sheet_indexes(db,observation_id,result)
+                if indexes:result['visual_artifacts']={'schema':'wmr-v3-visual-artifacts-v1','frames':[
+                    {'frame_index':index,'sequence':result['frames'][index]['sequence'],
+                     'capture_digest':result['frames'][index]['capture_digest'],'stage':'aligned_region_contact_sheet',
+                     'width':640,'height':96,'media_type':'image/jpeg'} for index in indexes]}
+            except (TypeError,ValueError,AttributeError):pass
             pilot=db.execute('SELECT metadata FROM reading_fallback_pilot WHERE observation_id=?',(observation_id,)).fetchone()
             if pilot is not None:
                 # Malformed optional metadata must not conceal the ordinary
@@ -1607,11 +1708,14 @@ class ReadingStore:
     def _prune_global(self,db):
         limits=self.retention
         total=db.execute("""SELECT (SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics)
-                                  +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)""").fetchone()[0]
+                                  +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)
+                                  +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)""").fetchone()[0]
         if total>limits.diagnostic_total_bytes:
             rows=db.execute("""SELECT d.observation_id,d.size_bytes+
                               COALESCE((SELECT SUM(e.size_bytes) FROM reading_digit_evidence e
-                                        WHERE e.observation_id=d.observation_id),0) AS size_bytes
+                                        WHERE e.observation_id=d.observation_id),0)+
+                              COALESCE((SELECT SUM(s.size_bytes) FROM reading_r3_sheets s
+                                        WHERE s.observation_id=d.observation_id),0) AS size_bytes
                               FROM reading_diagnostics d JOIN reading_attempts a USING(observation_id)
                               ORDER BY a.rowid""").fetchall()
             for row in rows:
@@ -1651,6 +1755,11 @@ class ReadingStore:
         return db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,b.proof AS bootstrap_proof,b.proof_sha256 AS bootstrap_sha256,(d.observation_id IS NOT NULL) AS has_diagnostic,
                     EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence,
                     EXISTS(SELECT 1 FROM reading_v3_shadow s WHERE s.observation_id=a.observation_id) AS has_v3_shadow,
+                    (EXISTS(SELECT 1 FROM reading_v3_shadow s WHERE s.observation_id=a.observation_id
+                        AND CASE WHEN json_valid(s.metadata) THEN json_extract(s.metadata,'$.frames[#-1].reason') END='alignment_failed')
+                      OR EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id
+                        AND e.frame_index=(SELECT MAX(e2.frame_index) FROM reading_digit_evidence e2 WHERE e2.observation_id=a.observation_id)
+                        AND CASE WHEN json_valid(e.metadata) THEN json_extract(e.metadata,'$.frame.aligned') END=0)) AS recognition_image_unavailable,
                     EXISTS(SELECT 1 FROM reading_fallback_pilot p WHERE p.observation_id=a.observation_id) AS has_fallback_pilot
                     FROM reading_attempts a LEFT JOIN reading_diagnostics d USING(observation_id)
                     LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
@@ -1668,6 +1777,7 @@ class ReadingStore:
                 "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"]),
                 "has_digit_evidence":bool(row["has_diagnostic"] and row["has_digit_evidence"])}
         if "has_v3_shadow" in row.keys() and row["has_v3_shadow"]:result["has_v3_shadow"]=True
+        if row['has_diagnostic'] and row['recognition_image_unavailable']:result['recognition_image_unavailable']=True
         if "has_fallback_pilot" in row.keys() and row["has_fallback_pilot"]:result["has_fallback_pilot"]=True
         measured=normalize_stages({stage:row[name] for stage,name in _STAGE_COLUMNS.items() if row[name] is not None},row["duration_ms"])
         if measured:

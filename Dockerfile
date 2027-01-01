@@ -24,7 +24,7 @@ COPY reader/ reader/
 COPY web/ web/
 
 # The bundled UI, container label and HAOS app manifest share one release identity.
-ARG BUILD_VERSION=0.8.0
+ARG BUILD_VERSION=0.9.0
 RUN python -c "import pathlib, sys; expected = 'const APP_VERSION = ' + repr(sys.argv[1]) + ';'; assert expected in pathlib.Path('web/app.js').read_text(encoding='utf-8').splitlines()" "$BUILD_VERSION"
 LABEL org.opencontainers.image.version="${BUILD_VERSION}"
 

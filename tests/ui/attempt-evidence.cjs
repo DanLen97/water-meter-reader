@@ -34,7 +34,7 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
       res.writeHead(metadataStatus,{'Content-Type':'application/json'});
       return res.end(JSON.stringify(metadata));
     }
-    if(local.startsWith(base+'/')&&local.endsWith('/sheet')&&req.method==='GET'){
+    if((local.startsWith(base+'/')||local.startsWith(base.replace('/digit-evidence','/v3-shadow')+'/'))&&local.endsWith('/sheet')&&req.method==='GET'){
       res.writeHead(200,{'Content-Type':'image/jpeg'});
       return res.end(invalidSheet?Buffer.from('not a jpeg'):sheet);
     }
@@ -385,4 +385,35 @@ test('independent R3 agreement remains optical-only even with V2 centre rejectio
    assert.equal(await page.locator('.history-status').filter({hasText:language==='de'?'Erfolgreich':'Accepted'}).count(),0);
   });
  }
+});
+
+
+test('R3 crops are shown per exact retained frame, lazy, and malformed or missing images remain unavailable',async()=>{
+  const {pilotShadow}=require('../fallback-pilot-fixture.cjs');
+  for(const [language,width,mode] of [['de',360,'valid'],['en',1200,'forged'],['en',360,'invalid-image']]){
+    const shadow=pilotShadow(meter,observation,other,'rejected');
+    shadow.visual_artifacts={schema:'wmr-v3-visual-artifacts-v1',frames:shadow.frames.map((f,i)=>({frame_index:i,
+      sequence:f.sequence,capture_digest:f.capture_digest,stage:'aligned_region_contact_sheet',width:640,height:96,media_type:'image/jpeg'}))};
+    if(mode==='forged')shadow.visual_artifacts.frames[0].capture_digest='f'.repeat(64);
+    await withPage({language,width,mode:'incomplete',shadow,invalidSheet:mode==='invalid-image'},async({page,requests,base})=>{
+      const row=page.locator('.history-row').first();await row.waitFor();await row.locator(':scope > summary').click();
+      const disclosure=row.locator('.v3-shadow-disclosure'),sheetBase=base.replace('/digit-evidence','/v3-shadow');
+      assert.equal(requests.filter(r=>r.path.startsWith(sheetBase+'/')).length,0);
+      await disclosure.locator('summary').click();
+      await disclosure.locator('.digit-evidence-card').last().waitFor();
+      if(mode==='valid'){
+        await disclosure.locator('.digit-evidence-crop img').last().waitFor();
+        assert.equal(await disclosure.locator('.digit-evidence-crop img').count(),16);
+        assert.equal(await disclosure.locator('.digit-evidence-crop img').nth(7).evaluate(img=>img.style.left),'-700%');
+        assert.deepEqual(requests.filter(r=>r.path.startsWith(sheetBase+'/')).map(x=>x.path),[sheetBase+'/0/sheet',sheetBase+'/1/sheet']);
+      }else{
+        await disclosure.getByText('Crop unavailable.',{exact:true}).last().waitFor();
+        assert.equal(await disclosure.locator('.digit-evidence-crop img').count(),0);
+        assert.equal(await disclosure.locator('.digit-evidence-card').count(),16);
+        if(mode==='forged')assert.equal(requests.filter(r=>r.path.startsWith(sheetBase+'/')).length,0);
+      }
+      await row.getByRole('button',{name:language==='de'?'Details zuklappen':'Collapse details'}).click();
+      assert.equal(await row.getAttribute('open'),null);
+    });
+  }
 });

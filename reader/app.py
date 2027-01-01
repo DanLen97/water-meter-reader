@@ -683,9 +683,13 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     async def configure_learning(meter_id:str,request:Request):
         check_meter_id(meter_id)
         body=await json_body(request)
-        if type(body) is not dict or set(body)!={"expected_revision","enabled"}:
+        base={"expected_revision","enabled"};schedule={"schedule_cron","schedule_timezone"}
+        if type(body) is not dict or set(body) not in (base,base|schedule):
             raise HTTPException(422,"Expected revision and explicit enabled setting required")
-        result=await learning_call(learning.configure,meter_id,body["expected_revision"],body["enabled"])
+        if schedule<=set(body) and any(type(body[key]) is not str for key in schedule):
+            raise HTTPException(422,"Explicit training schedule and timezone required")
+        result=await learning_call(learning.configure,meter_id,body["expected_revision"],body["enabled"],
+                                   body.get("schedule_cron"),body.get("schedule_timezone"))
         if result is None:raise HTTPException(404,"Meter not found")
         return result
 
@@ -770,6 +774,17 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         from .v3_shadow_r3 import burst_diagnostic
         summary=burst_diagnostic(result)
         return {**result,'r3_burst_diagnostic':summary} if summary is not None else result
+
+    @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/v3-shadow/{frame_index}/sheet")
+    async def get_r3_sheet(meter_id:str,observation_id:str,frame_index:str,request:Request):
+        check_meter_id(meter_id)
+        if not valid_id(observation_id) or frame_index not in tuple(str(i) for i in range(10)):
+            raise HTTPException(404,"R3 crop sheet not found")
+        await claim_image_slot(request)
+        image=await run_in_threadpool(readings.r3_sheet,meter_id,observation_id,int(frame_index))
+        if image is None:
+            raise HTTPException(404,"R3 crop sheet not found")
+        return Response(image.data,media_type="image/jpeg",headers=image.headers)
 
     @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/digit-evidence")
     async def get_digit_evidence(meter_id:str,observation_id:str):
