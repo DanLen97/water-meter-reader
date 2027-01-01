@@ -237,8 +237,12 @@ class Store:
                 from .learning_store import migrate_learning_bursts
                 migrate_learning_bursts(db)
                 version = 19
-                db.execute("PRAGMA user_version = 19")
-            elif version != 19:
+            if version == 19:
+                from .reading_store import create_fallback_pilot_table
+                create_fallback_pilot_table(db)
+                version = 20
+                db.execute("PRAGMA user_version = 20")
+            elif version != 20:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):

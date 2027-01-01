@@ -1,7 +1,9 @@
 import {test} from 'node:test';
+import pilotFixture from './fallback-pilot-fixture.cjs';
+const {pilotShadow}=pilotFixture;
 import assert from 'node:assert/strict';
 import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
-import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold,shadowThresholds} from '../web/reading-history.mjs';
+import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold,shadowThresholds,fallbackPilot,pilotReasonText} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const accepted={observation_id:observation,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
@@ -266,4 +268,25 @@ test('R3 targeted threshold profile is exact, old uniform evidence remains unifo
  assert.equal(shadowEvidence(profiled,meter,observation),profiled);assert.deepEqual(shadowThresholds(profiled),thresholds);
  for(const invalid of [{...profiled,threshold_profile:'unknown'},{...profiled,wheel_thresholds_ppm:Array(8).fill(700000)},{...profiled,threshold_ppm:900000},{...v,threshold_profile:profile},{...v,wheel_thresholds_ppm:thresholds},{...profiled,schema:'wmr-v3-calibrated-wheel-shadow-v1'}])assert.throws(()=>shadowEvidence(invalid,meter,observation));
  const bad=wheels.map((w,i)=>i===4?{...w,score_ppm:730000}:w);assert.throws(()=>shadowEvidence({...profiled,frames:[{...f,wheels:bad}]},meter,observation));
+});
+
+test('fallback pilot is separate local-only evidence, cross-bound and never an accepted reading',()=>{
+ const v=pilotShadow(meter,observation,rejected.observation_id);
+ assert.equal(fallbackPilot(shadowEvidence(v,meter,observation)).status,'qualified');
+ assert.equal(fallbackPilot(pilotShadow(meter,observation,rejected.observation_id,'provisional')).status,'provisional');
+ assert.equal(fallbackPilot(pilotShadow(meter,observation,rejected.observation_id,'rejected')).status,'rejected');
+ assert.equal(fallbackPilot({...v,fallback_pilot:undefined}),null);
+ for(const modify of [
+   p=>p.local_only=false,p=>p.raw_ml='1',p=>p.captures[1].digest=p.captures[0].digest,
+   p=>p.captures[2].monotonic_ms=p.captures[1].monotonic_ms+1000,
+   p=>p.captures[2].utc_ms=p.captures[1].utc_ms+119999,p=>p.captures[0].clock_verified=false,
+   p=>p.captures[0].v2_scores_ppm[5]=900000,p=>p.captures[0].r3_quality_ppm[0]=960000,
+   p=>p.provenance.r3.manifest_sha256='0'.repeat(64),p=>p.reason='first_burst',
+ ]){
+   const bad=structuredClone(v);modify(bad.fallback_pilot);assert.throws(()=>fallbackPilot(bad));
+ }
+ const event=attemptEvent({...rejected,reason:'unresolved_region',has_v3_shadow:true,has_fallback_pilot:true});
+ assert.equal(event.has_fallback_pilot,true);assert.equal(event.status,'rejected');
+ assert.equal(attemptEvent({...event,has_v3_shadow:false}).has_fallback_pilot,undefined);
+ assert.equal(pilotReasonText('model_conflict','de'),'Modelle widersprechen sich');
 });

@@ -86,7 +86,7 @@ export function attemptEvent(value){
     integer(value.bootstrap_weak_score_ppm,899999)&&value.bootstrap_weak_score_ppm>=850000&&integer(value.bootstrap_strong_score_ppm,1000000)&&value.bootstrap_strong_score_ppm>=950000&&integer(value.bootstrap_capture_index,1);
   const bootstrapProof=validBootstrap?{manual_bootstrap:true,bootstrap_weak_score_ppm:value.bootstrap_weak_score_ppm,bootstrap_strong_score_ppm:value.bootstrap_strong_score_ppm,bootstrap_capture_index:value.bootstrap_capture_index}:{};
   const model_score_ppm=value.manual_bootstrap!==true&&value.roller_corroboration!==true&&value.partial_corroboration!==true&&!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
-  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,stage_timings_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(roller_corroboration?{roller_corroboration:true,...(rollerProof??{})}:{}),...bootstrapProof,...(value.has_v3_shadow===true&&has_diagnostic?{has_v3_shadow:true}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
+  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,stage_timings_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(roller_corroboration?{roller_corroboration:true,...(rollerProof??{})}:{}),...bootstrapProof,...(value.has_v3_shadow===true&&has_diagnostic?{has_v3_shadow:true}:{}),...(value.has_fallback_pilot===true&&value.has_v3_shadow===true&&has_diagnostic&&status==='rejected'?{has_fallback_pilot:true}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
 }
 // A V3 optical result can never be converted into a confirmed volume.
 export function shadowEvidence(v,meter,observation){
@@ -124,6 +124,97 @@ export function shadowEvidence(v,meter,observation){
   }
   return v;
 }
+// Local pilot data is separate from all confirmed reading DTOs.
+const PILOT_REASONS={
+  first_burst:['Erste vollständige Bildserie','First complete burst'],
+  context_changed:['Neuer Kontext; weitere Bildserie erforderlich','New context; another burst required'],
+  interval_too_short:['Zeitabstand zu kurz','Interval too short'],
+  interval_too_long:['Zeitabstand zu lang','Interval too long'],
+  two_bursts:['Zwei zeitlich getrennte Bildserien stimmen überein','Two separately timed bursts agree'],
+  clock_or_identity:['Zeitbasis oder Identität nicht bestätigt','Clock or identity not qualified'],
+  independent_anchor_required:['Unabhängiger V2-Ausgangswert erforderlich','Independent V2 anchor required'],
+  incomplete_or_unsupported:['Unvollständige oder nicht unterstützte Bildserie','Incomplete or unsupported burst'],
+  capture_envelope:['Aufnahmedaten nicht gültig','Invalid capture envelope'],
+  capture_or_alignment:['Aufnahme oder Ausrichtung nicht gültig','Invalid capture or alignment'],
+  v2_missing_regions:['V2-Walzen nicht eindeutig erkannt','V2 rollers not uniquely detected'],
+  r3_quality_or_class:['R3-Qualitätsprüfung oder Rohklasse nicht gültig','R3 quality or class invalid'],
+  r3_score:['R3-Rohscore zu niedrig','R3 raw score too low'],
+  v2_score:['V2-Rohscore zu niedrig','V2 raw score too low'],
+  v2_wheel6_score:['V2-Walze 6 außerhalb des Pilotbereichs','V2 roller 6 outside pilot range'],
+  model_conflict:['Modelle widersprechen sich','Models disagree'],
+  capture_replay:['Wiederholte Aufnahme','Repeated capture'],
+  burst_disagreement:['Aufnahmen widersprechen sich','Captures disagree'],
+  wheel6_no_agreement:['Walze 6 ohne V2/R3-Übereinstimmung','Roller 6 lacks V2/R3 agreement'],
+  wheel8_no_support:['Walze 8 ohne ausreichenden R3-Score','Roller 8 lacks sufficient R3 score'],
+  backward_or_overflow:['Rückwärtslauf oder Überlauf','Backward movement or overflow'],
+  prefix_changed:['100-Liter-Präfix geändert','100-litre prefix changed'],
+  clock_discontinuity:['Zeitbasis unterbrochen','Clock discontinuity'],
+  long_gap:['Zeitabstand zum V2-Ausgangswert zu groß','Gap from V2 anchor too long'],
+  flow_limit:['Maximaler Durchfluss überschritten','Maximum flow exceeded'],
+  intervening_disagreement:['Bildserien widersprechen sich','Bursts disagree'],
+};
+export function fallbackPilot(v){
+  const p=v.fallback_pilot;
+  if(p===undefined)return null;
+  if(!object(p)||p.policy!=='local-v2-r3-two-burst-pilot-v1'||p.local_only!==true||
+     v.schema!=='wmr-v3-target-r3-shadow-v1'||v.threshold_profile!=='target-6-7-70'||v.threshold_ppm!==850000||
+     !Object.hasOwn(PILOT_REASONS,p.reason)||!['provisional','qualified','rejected'].includes(p.status))throw new Error('invalid pilot');
+  if(p.status==='rejected'){
+    if(Object.keys(p).length!==4||['first_burst','context_changed','interval_too_short','interval_too_long','two_bursts'].includes(p.reason))throw new Error('invalid rejected pilot');
+    return {...p};
+  }
+  if(p.status==='qualified'?p.reason!=='two_bursts':!['first_burst','context_changed','interval_too_short','interval_too_long'].includes(p.reason))throw new Error('invalid pilot status');
+  const count=p.status==='qualified'?4:2;
+  if(typeof p.raw_ml!=='string'||!/^(0|[1-9][0-9]{0,18})$/.test(p.raw_ml)||BigInt(p.raw_ml)>9223372036854775807n||
+     !Array.isArray(p.captures)||p.captures.length!==count||!Array.isArray(p.observation_ids)||p.observation_ids.length!==count/2||
+     !p.observation_ids.every(id=>idPattern.test(id))||p.observation_ids.at(-1)!==v.observation_id||
+     new Set(p.observation_ids).size!==count/2||!object(p.provenance)||
+     p.provenance.reference_digest!==v.reference_digest||p.provenance.acquisition_revision!==v.acquisition_revision||
+     p.provenance.calibration_revision!==v.calibration_revision||p.provenance.geometry_revision!==v.geometry_revision||
+     p.provenance.profile!==v.threshold_profile||p.provenance.threshold_ppm!==v.threshold_ppm||
+     p.provenance.r3?.manifest_sha256!==v.manifest_sha256||p.provenance.r3?.model_sha256!==v.model_sha256||
+     p.provenance.r3?.quality_model_sha256!==v.quality_model_sha256||p.provenance.policy!==p.policy||
+     p.provenance.v2?.policy_id!=='own-window-rollover-v2-static-burst-v1'||!Array.isArray(p.burst_contexts)||p.burst_contexts.length!==count/2||
+     p.burst_contexts.some(c=>!object(c)||c.clock_qualified!==true))throw new Error('invalid pilot evidence');
+  const digits=p.captures[0]?.classes;
+  if(!Array.isArray(digits)||digits.length!==8||!digits.every(n=>integer(n,9))||
+     BigInt(digits.join(''))*1000n!==BigInt(p.raw_ml))throw new Error('invalid pilot reading');
+  for(const [i,c] of p.captures.entries()){
+    if(!object(c)||typeof c.sequence!=='string'||!/^[1-9][0-9]{0,18}$/.test(c.sequence)||
+       c.capture_id!==p.observation_ids[Math.floor(i/2)]+':'+c.sequence||!token(c.digest)||
+       !integer(c.utc_ms)||!integer(c.monotonic_ms)||c.clock_verified!==true||
+       !Array.isArray(c.classes)||c.classes.join(',')!==digits.join(',')||
+       (i>0&&(BigInt(c.sequence)!==BigInt(p.captures[i-1].sequence)+1n||c.utc_ms<=p.captures[i-1].utc_ms||
+       c.monotonic_ms<=p.captures[i-1].monotonic_ms)))throw new Error('invalid pilot capture');
+    const rawScores=c.r3_scores_ppm,qualities=c.r3_quality_ppm,v2Scores=c.v2_scores_ppm,v2Classes=c.v2_classes,centres=c.center_indices;
+    if(![rawScores,qualities,v2Scores,v2Classes,centres].every(a=>Array.isArray(a)&&a.length===8)||
+       !rawScores.every((n,i)=>integer(n,1000000)&&(i<6?n>=850000:i===6?n>500000:true))||
+       !qualities.every(n=>integer(n,1000000)&&n>=970000)||
+       !v2Scores.every((n,i)=>integer(n,1000000)&&(i===5?n>500000&&n<900000:n>=900000))||
+       !v2Classes.every((n,i)=>integer(n,9)&&(i===5||n===digits[i]))||
+       !centres.every(n=>integer(n,95))||new Set(centres).size!==8)throw new Error('invalid pilot optical evidence');
+  }
+  for(let i=0;i<count;i+=2){
+    const pair=p.captures.slice(i,i+2);
+    if(!pair.some(c=>c.v2_classes[5]===digits[5])||!pair.some(c=>c.r3_scores_ppm[7]>500000))throw new Error('invalid pilot complementary evidence');
+  }
+  if(new Set(p.captures.map(c=>c.digest)).size!==count||v.frames.length!==2||
+     p.captures.slice(-2).some((c,i)=>c.digest!==v.frames[i].capture_digest||BigInt(c.sequence)!==BigInt(v.frames[i].sequence)||
+       v.frames[i].wheels.length!==8||v.frames[i].wheels.some((w,j)=>w.raw_class!==c.classes[j]||w.score_ppm!==c.r3_scores_ppm[j]||w.quality_known_ppm!==c.r3_quality_ppm[j])))throw new Error('invalid pilot binding');
+  if(count===4){
+    const a=p.captures[1],b=p.captures[2],utc=b.utc_ms-a.utc_ms,mono=b.monotonic_ms-a.monotonic_ms;
+    if(Math.min(utc,mono)<120000||Math.max(utc,mono)>300000||Math.abs(utc-mono)>251)throw new Error('invalid pilot interval');
+  }
+  return p;
+}
+export function pilotReasonText(reason,language='en'){
+  return Object.hasOwn(PILOT_REASONS,reason)?PILOT_REASONS[reason][language==='de'?0:1]:'';
+}
+function pilotVolume(rawMl){
+  const digits=rawMl.padStart(7,'0'),fraction=digits.slice(-6).replace(/0+$/,'');
+  return digits.slice(0,-6)+(fraction?'.'+fraction:'');
+}
+
 // Legacy comparisons predate the optional threshold and always used 90/100.
 export function shadowThreshold(v){
   const value=Object.hasOwn(v,'threshold_ppm')?v.threshold_ppm:900000;
@@ -463,6 +554,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     const disclosure=node('details',undefined,'digit-evidence-disclosure v3-shadow-disclosure');
     disclosure.append(node('summary',t('V3 Einzelwalzen – Vergleich (nicht bestätigt)','V3 individual rollers – comparison (unconfirmed)')));
     const body=node('div',undefined,'digit-evidence-body');disclosure.append(body);
+    if(attempt.has_fallback_pilot)disclosure.querySelector('summary').append(node('span',t(' · Lokaler Pilot',' · Local pilot'),'small'));
     let controller=null;
     function close(){controller?.abort();controller=null;body.replaceChildren();}
     disclosure.addEventListener('toggle',async event=>{
@@ -479,6 +571,20 @@ export function readingPanel({meterId,language='en',history=false,request,resour
         const r3=v.schema==='wmr-v3-target-r3-shadow-v1',profile=v.threshold_profile==='target-6-7-70',thresholds=shadowThresholds(v);
         const note=node('p',t('Nur optischer Vergleich desselben Bildes. V2 entscheidet weiterhin über Messwert und Home Assistant. V3 hat keinen Mittenscore; optische Schwelle ','Optical comparison of the same image only. V2 still determines readings and Home Assistant output. V3 has no centre score; optical threshold ')+shadowThreshold(v)/10000+'/100.'+(profile?t(' Walzen 6 und 7: 70/100.',' Rollers 6 and 7: 70/100.') : ''),'muted small');
         const nodes=[note];
+        if(v.fallback_pilot!==undefined){
+          try{
+            const p=fallbackPilot(v),panel=node('section',undefined,'history-detail');
+            const title=p.status==='qualified'?t('Pilot-Kandidat: zeitlich qualifiziert','Pilot candidate: temporally qualified'):
+              p.status==='provisional'?t('Pilot-Kandidat: vorläufig','Pilot candidate: provisional'):t('Pilot: abgelehnt','Pilot: rejected');
+            panel.append(node('h4',title),node('p',t('Nur lokale Diagnose – kein bestätigter Messwert, keine Weitergabe an Home Assistant.','Local diagnostic only – not a confirmed reading, no Home Assistant output.'),'muted small'));
+            if(p.raw_ml!==undefined)panel.append(node('p',volumeText(pilotVolume(p.raw_ml),language)));
+            panel.append(node('p',pilotReasonText(p.reason,language),'small'));
+            if(p.captures)for(const [i,c] of p.captures.entries())
+              panel.append(node('p',t('Bildserie ','Burst ')+(Math.floor(i/2)+1)+' · '+t('Aufnahme ','Capture ')+(i%2+1)+' · '+timestampText(c.utc_ms,language)+' · '+t('Sequenz ','Sequence ')+c.sequence,'small'));
+            nodes.push(panel);
+          }catch{nodes.push(node('p',t('Pilot-Diagnose nicht verfügbar.','Pilot diagnostic unavailable.'),'muted small'));}
+        }
+
         if(r3)nodes.push(node('p',t('V3 R3 · unabhängige Qualitätsprüfung: 97/100','V3 R3 · independent quality check: 97/100'),'muted small'));
         for(const [index,f] of v.frames.entries()){
           const box=node('section',undefined,'history-detail');
