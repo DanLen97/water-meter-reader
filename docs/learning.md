@@ -67,8 +67,15 @@ cumulative accepted total or consumed volume. The value is an exact nonnegative
 decimal within the captured display range and on its captured resolution lattice.
 Marking uncertain clears the label. Settings and each example have independent
 revision/CAS checks. Example deletion requires confirmation and revision;
-bulk deletion, if used, is exact selected confirmed IDs and revisions atomically,
-not an implicit "delete everything exported" command.
+the **Delete all photos** action explicitly confirms all retained training images
+for the selected meter (confirmed, pending, uncertain), regardless of the list
+filter. The dialog displays the total and counts by status and warns that pending
+and uncertain images are not included in the ZIP export. The complete set of IDs
+and revisions is compared atomically with the database; added, deleted, or
+relabeled examples cause a conflict without deleting anything. New examples may
+still be collected after deletion if collection is enabled. No measurement
+history, settings, or other meter's photos are deleted. The legacy confirmed-only
+API stays available for explicitly selected confirmed IDs and revisions.
 
 For review, a transient compact JPEG preview crops the padded digit/dial union
 using the captured calibration snapshot on the original's EXIF-upright and
@@ -110,7 +117,8 @@ authoritative refreshed snapshot, the next pending example opens automatically.
 - PATCH /api/v1/meters/{id}/learning — expected_revision and enabled
 - PATCH /api/v1/meters/{id}/learning/examples/{example_id}/label — expected_revision, confirmed/uncertain status, raw label_m3 or null
 - DELETE /api/v1/meters/{id}/learning/examples/{example_id} — expected_revision and confirm_delete true
-- POST /api/v1/meters/{id}/learning/delete-confirmed — confirm_delete true and exact list examples [{id,expected_revision}]
+- POST /api/v1/meters/{id}/learning/delete-all — confirm_delete true and the complete current list examples [{id,expected_revision}], including all statuses; stale or incomplete lists yield 409
+- POST /api/v1/meters/{id}/learning/delete-confirmed — legacy confirmed-only exact list examples [{id,expected_revision}], confirm_delete true
 - GET /api/v1/meters/{id}/learning/examples/{example_id}/image — same-meter original JPEG
 - GET /api/v1/meters/{id}/learning/examples/{example_id}/preview — captured geometry crop, or 404 for original fallback
 - GET /api/v1/meters/{id}/learning/export — confirmed originals and manifest ZIP
