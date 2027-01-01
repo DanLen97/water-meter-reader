@@ -368,3 +368,21 @@ test('local fallback pilot is clearly separated from V2, shows both burst times 
    assert.equal(await page.locator('.history-status').filter({hasText:language==='de'?'Erfolgreich':'Accepted'}).count(),0);
  });
 });
+
+test('independent R3 agreement remains optical-only even with V2 centre rejection',async()=>{
+ const {pilotShadow}=require('../fallback-pilot-fixture.cjs');
+ for(const language of ['de','en']){
+  const shadow=pilotShadow(meter,observation,other,'rejected');shadow.fallback_pilot.reason='v2_missing_regions';
+  await withPage({language,width:language==='de'?360:1200,mode:'incomplete',shadow},async({page})=>{
+   const row=page.locator('.history-row').first();await row.waitFor();await row.locator(':scope > summary').click();
+   const disclosure=row.locator('.v3-shadow-disclosure');await disclosure.locator('summary').click();
+   const summary=disclosure.locator('.r3-burst-diagnostic');await summary.waitFor();
+   assert(await summary.getByText(language==='de'?'R3 Bildserie – unabhängig von V2':'R3 burst – independent of V2',{exact:true}).isVisible());
+   assert(await summary.getByText(language==='de'?'Rohziffern stimmen überein; optische Prüfungen nicht vollständig bestanden':'Raw digits agree; some optical checks failed',{exact:false}).isVisible());
+   assert(await summary.getByText(language==='de'?'Unter Rohscore-Schwelle, Walzen: 7, 8':'Below raw-score threshold, rollers: 7, 8',{exact:true}).isVisible());
+   assert(await disclosure.getByText(language==='de'?'V2-Walzen nicht eindeutig erkannt':'V2 rollers not uniquely detected',{exact:true}).isVisible());
+   assert.equal(await row.locator(':scope > summary').getByText(/00001[,.]234/).count(),0);
+   assert.equal(await page.locator('.history-status').filter({hasText:language==='de'?'Erfolgreich':'Accepted'}).count(),0);
+  });
+ }
+});

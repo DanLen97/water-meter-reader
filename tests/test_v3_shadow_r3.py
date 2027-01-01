@@ -151,8 +151,41 @@ class R3Tests(unittest.TestCase):
         self.assertEqual(data['frames'],frames);self.assertEqual(f.readings.last_accepted(fixture.METER),accepted)
         with TestClient(create_app(f.store.path,start_scheduler=False),base_url='http://localhost') as client:
             route=f'/api/v1/meters/{fixture.METER}/attempts/{fence.observation_id}/v3-shadow'
-            self.assertEqual(client.get(route).json(),data)
+            self.assertNotIn('r3_burst_diagnostic',data)
+            self.assertEqual(client.get(route).json(),{**data,'r3_burst_diagnostic':r3.burst_diagnostic(data)})
             self.assertEqual(client.get(route.replace(fixture.METER,fixture.SOURCE)).status_code,404)
+
+    def test_readonly_burst_summary_abstains_conservatively(self):
+        spec=self.spec()
+        wheels=[{'exponent':4-i,'candidate':i,'raw_class':i,'score_ppm':950000,
+                 'quality_known_ppm':990000,'reason':'visible_digit'} for i in range(8)]
+        evidence={**spec.metadata(),'reference_digest':spec.reference_digest,
+                  'calibration_revision':'d'*64,'acquisition_revision':'e'*64,
+                  'threshold_ppm':850000,'threshold_profile':TARGET_6_7_PROFILE,
+                  'wheel_thresholds_ppm':list(wheel_thresholds(850000,TARGET_6_7_PROFILE,r3=True)),
+                  'frames':[{'sequence':i+1,'capture_digest':str(i+1)*64,'reason':'complete',
+                            'wheels':json.loads(json.dumps(wheels))} for i in range(2)]}
+        def edit(mutate):
+            value=json.loads(json.dumps(evidence));mutate(value);return r3.burst_diagnostic(value)
+        self.assertEqual(r3.burst_diagnostic(evidence)['status'],'profile_agreement')
+        self.assertEqual(edit(lambda v:v['frames'][1].update(capture_digest='1'*64))['status'],'repeated_capture')
+        self.assertEqual(edit(lambda v:v['frames'].pop())['status'],'insufficient_evidence')
+        self.assertEqual(edit(lambda v:v['frames'][1].update(reason='alignment_failed',wheels=[]))['status'],'insufficient_evidence')
+        self.assertEqual(edit(lambda v:v['frames'][1]['wheels'][0].update(candidate=9,raw_class=9))['status'],'disagreement')
+        def weak(v):
+            f=v['frames'][0];f['reason']='incomplete'
+            f['wheels'][6].update(candidate=None,score_ppm=699999,reason='below_threshold')
+            f['wheels'][7].update(candidate=None,quality_known_ppm=969999,reason='quality_rejected')
+        result=edit(weak);self.assertEqual(result['status'],'raw_agreement_only')
+        self.assertEqual(result['below_score_wheels'],[7]);self.assertEqual(result['below_quality_wheels'],[8])
+        self.assertEqual(result['raw_digits'],'01234567');self.assertEqual(result['min_quality_ppm'],969999)
+        def unknown(v):
+            f=v['frames'][0];f['reason']='incomplete';f['wheels'][7].update(raw_class=10,candidate=None,reason='unknown_class')
+        self.assertEqual(edit(unknown)['status'],'insufficient_evidence')
+        for change in (lambda v:v.update(schema='legacy'),lambda v:v['frames'][0]['wheels'][0].pop('quality_known_ppm'),
+                       lambda v:v['frames'][0]['wheels'][0].update(exponent=100),lambda v:v.update(quality_threshold_ppm=950000),
+                       lambda v:v['frames'][1].update(sequence=1),lambda v:v['frames'][1]['wheels'][0].update(score_ppm=700000)):
+            self.assertIsNone(edit(change))
 
     def test_mismatching_target_never_loads_onnx_or_changes_v2(self):
         f=self.fixture;fence,decision,done=f.decision();images=f.burst(fence)

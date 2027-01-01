@@ -191,15 +191,21 @@ def frame_evidence(item, config, worker, deadline, *, pixel_builder=input_pixels
 
 
 def validate_frames(frames, fence, threshold_ppm=DEFAULT_THRESHOLD_PPM, *, quality_threshold_ppm=None,profile=UNIFORM_PROFILE):
+    return validate_frame_list(frames,fence.first_sequence,fence.last_sequence,
+        [r.weight_ml for r in fence.layout.regions],threshold_ppm,
+        quality_threshold_ppm=quality_threshold_ppm,profile=profile)
+
+
+def validate_frame_list(frames,first_sequence,last_sequence,weights,threshold_ppm=DEFAULT_THRESHOLD_PPM,*,quality_threshold_ppm=None,profile=UNIFORM_PROFILE):
     if (quality_threshold_ppm is not None and (type(quality_threshold_ppm) is not int or quality_threshold_ppm!=970000)):return False
     try:thresholds=wheel_thresholds(threshold_ppm,profile,r3=quality_threshold_ppm is not None)
     except ValueError:return False
-    if not isinstance(frames,list) or not 1<=len(frames)<=10 or len(frames)!=fence.last_sequence-fence.first_sequence+1:
+    if not isinstance(frames,list) or not 1<=len(frames)<=10 or len(frames)!=last_sequence-first_sequence+1:
         return False
-    exponents=[r.weight_ml for r in fence.layout.regions]
+    exponents=weights
     for i,frame in enumerate(frames):
         if (type(frame) is not dict or set(frame)!={'sequence','capture_digest','reason','wheels'}
-                or type(frame['sequence']) is not int or frame['sequence']!=fence.first_sequence+i
+                or type(frame['sequence']) is not int or frame['sequence']!=first_sequence+i
                 or not canonical_sha(frame['capture_digest']) or type(frame['wheels']) is not list):return False
         reason=frame['reason'];wheels=frame['wheels']
         if reason in ('alignment_failed','image_not_retained'):

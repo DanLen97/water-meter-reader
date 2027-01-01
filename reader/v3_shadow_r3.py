@@ -178,6 +178,58 @@ def optical_candidates(p,known,threshold_ppm=DEFAULT_THRESHOLD_PPM,*,profile=UNI
     return out
 
 
+
+BURST_DIAGNOSTIC_POLICY='local-r3-burst-optical-v1'
+
+
+def burst_diagnostic(evidence):
+    """Read-only summary of one retained R3 burst; never an operational reading.
+
+    Derives only from the same bounded, verified R3 frame evidence. It does
+    not consult V2 classes/centres, anchor, clock, carry or pilot outcome.
+    Distinct JPEGs do not imply independent errors or a qualified capture.
+    """
+    from .v3_shadow import validate_frame_list
+    try:
+        if (type(evidence) is not dict or evidence.get('schema')!=EVIDENCE_SCHEMA
+                or evidence.get('model_id')!=MODEL_ID or evidence.get('recipe_id')!=RECIPE_ID
+                or evidence.get('quality_threshold_ppm')!=QUALITY_THRESHOLD_PPM
+                or not all(canonical_sha(evidence.get(key)) for key in
+                           ('manifest_sha256','model_sha256','quality_model_sha256','reference_digest',
+                            'calibration_revision','acquisition_revision'))):
+            return None
+        threshold=evidence['threshold_ppm']
+        profile=evidence.get('threshold_profile',UNIFORM_PROFILE)
+        thresholds=wheel_thresholds(threshold,profile,r3=True)
+        if ('threshold_profile' in evidence)!=('wheel_thresholds_ppm' in evidence):return None
+        if 'wheel_thresholds_ppm' in evidence and evidence['wheel_thresholds_ppm']!=list(thresholds):return None
+        frames=evidence['frames']
+        if type(frames) is not list or not 1<=len(frames)<=10:return None
+        first=frames[0]['sequence'];last=frames[-1]['sequence']
+        if type(first) is not int or type(last) is not int or first<1:return None
+        wheels=next((f['wheels'] for f in frames if f['wheels']),[])
+        exponents=[w['exponent'] for w in wheels]
+        if exponents and (len(exponents)!=8 or not all(type(e) is int and -6<=e<=12 for e in exponents)
+                          or any(a-b!=1 for a,b in zip(exponents,exponents[1:]))):return None
+        if not validate_frame_list(frames,first,last,[10**(e+6) for e in exponents],threshold,
+                                   quality_threshold_ppm=QUALITY_THRESHOLD_PPM,profile=profile):return None
+        base={'policy':BURST_DIAGNOSTIC_POLICY,'local_only':True,'frame_count':len(frames)}
+        if len({f['capture_digest'] for f in frames})!=len(frames):return {**base,'status':'repeated_capture'}
+        if len(frames)<2 or any(len(f['wheels'])!=8 or any(type(w['raw_class']) is not int
+                      or not 0<=w['raw_class']<=9 for w in f['wheels']) for f in frames):
+            return {**base,'status':'insufficient_evidence'}
+        digits=[''.join(str(w['raw_class']) for w in f['wheels']) for f in frames]
+        if len(set(digits))!=1:return {**base,'status':'disagreement'}
+        low_score=sorted({i+1 for f in frames for i,w in enumerate(f['wheels']) if w['score_ppm']<thresholds[i]})
+        low_quality=sorted({i+1 for f in frames for i,w in enumerate(f['wheels']) if w['quality_known_ppm']<QUALITY_THRESHOLD_PPM})
+        return {**base,'status':'raw_agreement_only' if low_score or low_quality else 'profile_agreement',
+                'raw_digits':digits[0],'min_score_ppm':min(w['score_ppm'] for f in frames for w in f['wheels']),
+                'min_quality_ppm':min(w['quality_known_ppm'] for f in frames for w in f['wheels']),
+                'below_score_wheels':low_score,'below_quality_wheels':low_quality}
+    except (TypeError,ValueError,KeyError,AttributeError,OverflowError):
+        return None
+
+
 def worker_main():
     try:
         _restrict_resources()
