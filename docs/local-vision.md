@@ -49,7 +49,7 @@ masks, ambiguity/glare/overlap thresholds and scalar correlation reductions.
 Only the bilinear interpolation is performed over a bounded array of at most
 448 samples using NumPy float64 in the original operation order. It retains
 Python-float values and the original reductions, candidate ordering and
-tie-breaking; no new model input transformation or cache is introduced.
+tie-breaking; this interpolation optimization itself does not change model inputs.
 
 Run the paired scalar-oracle benchmark:
 
@@ -73,3 +73,72 @@ reference or an independent recognition evaluation.
 These are CPU-only local measurements, not Home Assistant host results.
 Target-host p50/p95, CPU and peak RSS and hardware qualification remain
 to be measured; the camera, scheduler and trained model are unchanged.
+
+### Repeated-reference preparation (#75)
+
+A later paired profile found two additional costs in the phase/window paths:
+repeated reference decode and orientation, and a full-canvas bicubic warp
+even when the verified transform is the literal identity. Keep a single
+process-local entry containing at most 448 immutable static sample tuples
+and their scalar statistics; neither the original JPEG, oriented image,
+observation pixels nor scored transform candidates are retained by the cache.
+The key contains exact reference digest and dimensions, orientation and
+source footprint, complete normalized confirmed geometry, context masks,
+window-vs-phase plan, meter identity and configuration/source/geometry
+revisions. Confirmed geometry and context bounds are recomputed and the
+incoming JPEG length and SHA-256 are checked **on every hit**. A different
+key evicts the entry, and concurrent misses may independently compute the same
+bounded preparation without sharing mutable pixels. The reference cache
+never replaces alignment checks or the scheduler's existing revision/commit
+fences. A successful registration still checks all transformed context corners.
+
+For a verified transform with exactly zero rotation and zero displacement,
+the aligned RGB output is the already-oriented observation itself. The
+literal identity bicubic warp is pixel-identical (including image edges);
+every nonidentity transform still executes the original full-canvas Pillow
+bicubic affine. No threshold, sampling positions, candidate order,
+correlation reductions, model preprocessing or model input is changed.
+
+Run the paired benchmark with synthetic 1600×1200 JPEGs (rotated and upright,
+stationary, shifted, glare and over-limit motion):
+
+```sh
+PYTHONPATH=. python3 tests/preparation_performance.py
+# Separate fresh processes for illustrative peak working-set measurements:
+PYTHONPATH=. python3 tests/preparation_performance.py --method uncached
+PYTHONPATH=. python3 tests/preparation_performance.py --method cached
+```
+
+Local Windows CPU-only results (Python 3.12, NumPy 2.2.6, Pillow 13.0.0),
+48 paired observations; 32 accepted in both paths and every
+alignment result, plan and full aligned RGB image exactly equal. The
+uncached oracle uses the full reference decode/orientation and original
+resample. Nearest-rank p95, milliseconds:
+
+| Subphase | Uncached p50 / p95 | Optimized p50 / p95 |
+| --- | ---: | ---: |
+| Reference + observation orientation | 159.67 / 339.01 | 85.30 / 327.60 |
+| Static reference sampling | 17.73 / 27.12 | 0.00 / 20.97 |
+| Observation registration | 150.60 / 198.24 | 151.11 / 177.61 |
+| Final full warp | 131.56 / 215.15 | 0.00 / 199.61 |
+| Total wall | 420.90 / 714.25 | 291.91 / 560.76 |
+| Process CPU | 414.06 / 718.75 | 296.88 / 546.88 |
+
+Subphases exclude acquisition and inference; per-column medians need not
+sum to the aggregate. A warm static reference and stationary camera benefit
+most; cold references or nonidentity observations still perform necessary
+preparation. Separate process peak working sets were approximately
+120.0 MiB uncached and 108.8 MiB cached, including imports and synthetic
+fixtures, **not** whole-service resource usage.
+
+A separate local experiment on 12 owner-confirmed private **training**
+photographs, using the exact retained reference JPEG (SHA verified against
+the confirmed configuration, not a proxy), gave 12/12 accepted and identical
+alignment results, context plans and full RGB bytes. Six had a literal
+identity transform. Orientation and alignment wall p50/p95
+956.68/1317.86 → 523.53/953.33 ms, CPU p50/p95
+906.25/1234.38 → 523.44/937.50 ms. No private images, labels, reference
+bytes or test paths are bundled with this report. These are local preparation
+measurements, not model accuracy, hardware qualification, live-camera or
+Home Assistant target-host measurements. Keep #75 open until the target is
+measured with representative real workload and resource limits.

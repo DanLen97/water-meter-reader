@@ -9,6 +9,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field, replace
 import io
+import hashlib
+import json
 import math
 import re
 from threading import RLock
@@ -17,12 +19,12 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageOps
 
-from .alignment import AlignmentResult, align_reference
+from .alignment import AlignmentResult, align_reference, _prepare_alignment_reference, _PreparedAlignmentReference
 from .attempt_timing import profile_stage
 from .calibration import CalibrationError, NORMALIZED, OrientationFrame
 from .consensus import Decision, Policy, Provisional, Reason, RegionEvidence, Status
 from .dial_calibration import CalibratedDialEvidence, recognize_calibrated_dials
-from .images import ImageError, VerifiedJpeg, verify_jpeg
+from .images import ImageError, VerifiedJpeg, verify_jpeg, MAX_IMAGE_BYTES
 from .phase_carry import PhaseAttempt, PhaseFrame, PhaseResolution, WheelObservation, resolve_phase_burst
 from .reading_store import AttemptFence
 from .region_crop import confirmed_geometry
@@ -145,6 +147,83 @@ def _mask(frame,box):
     return x,y,r-x,b-y
 
 
+class _ReferenceAlignmentCache:
+    """Single process-local entry of immutable static samples, not image pixels.
+
+    Only used after exact current configuration/geometry validation and JPEG
+    digest verification. A changing reference, orientation, geometry, meter,
+    generation, source or context plan cannot hit an earlier entry. The lock
+    covers only lookup/replacement, not expensive image preparation; two
+    concurrent misses may independently prepare bounded samples.
+    """
+    def __init__(self):
+        self._lock=RLock()
+        self._entry=None
+
+    def get(self,key):
+        with self._lock:
+            if self._entry is not None and self._entry[0]==key:
+                return self._entry[1]
+            self._entry=None
+            return None
+
+    def put(self,key,value):
+        if type(value) is not _PreparedAlignmentReference:
+            return
+        with self._lock:
+            self._entry=(key,value)
+
+
+_REFERENCE_ALIGNMENT_CACHE=_ReferenceAlignmentCache()
+
+
+def _reference_alignment_key(reference,configuration,frame,geometry,plan_builder,masks):
+    # Confirmed geometry is normalized by confirmed_geometry, including IDs,
+    # exponents and dial centers/direction. Include revisions, meter and source
+    # identity as well, even when the effective static mask stays the same.
+    # Only ordinary bounded scalar identity fields enter the cache.
+    meter,source=configuration.get("id"),configuration.get("source_id")
+    revisions=tuple(configuration.get(k) for k in (
+        "revision","source_revision","geometry_revision","confirmed_geometry_revision"))
+    if (any(v is not None and (type(v) is not str or len(v)>64) for v in (meter,source))
+            or any(v is not None and (type(v) is not int or not 0<=v<=2**63-1) for v in revisions)):
+        return None
+    orientation=configuration["orientation"]
+    return (meter,source,revisions,reference.digest,reference.width,reference.height,
+            orientation["quarter_turns"],orientation["fine_millidegrees"],frame,
+            json.dumps(geometry,sort_keys=True,separators=(",",":")),plan_builder,masks)
+
+
+def _cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks):
+    # Unlike a SHA-keyed lookup alone, every hit still validates the supplied
+    # immutable JPEG bytes against their declared identity. A forged digest
+    # never turns into a previously verified reference.
+    if (len(reference.data)>MAX_IMAGE_BYTES or hashlib.sha256(reference.data).hexdigest()!=reference.digest):
+        raise ImageError("image_invalid","Reference image identity mismatch",422)
+    key=(_reference_alignment_key(reference,configuration,frame,geometry,plan_builder,masks)
+         if type(reference) is VerifiedJpeg and type(reference.data) is bytes
+         and type(reference.digest) is str and type(reference.width) is int and type(reference.height) is int else None)
+    prepared=_REFERENCE_ALIGNMENT_CACHE.get(key) if key is not None else None
+    if prepared is None:
+        upright_ref=oriented_image(reference,configuration["orientation"])
+        prepared=_prepare_alignment_reference(upright_ref,masks,
+            lambda x,y,margin:_inside(frame,x,y,margin))
+        if key is not None:
+            _REFERENCE_ALIGNMENT_CACHE.put(key,prepared)
+    return prepared
+
+
+def _resample_aligned(upright_obs,c,s,ox,oy):
+    # Pillow's RGB bicubic affine identity samples every exact original pixel.
+    # Avoid a redundant full-canvas resample only for the literal identity;
+    # every nonzero displacement/rotation uses the original implementation.
+    if c==1 and s==0 and ox==0 and oy==0:
+        return upright_obs
+    return upright_obs.transform(upright_obs.size,Image.Transform.AFFINE,
+                                (c,-s,ox,s,c,oy),resample=Image.Resampling.BICUBIC,
+                                fillcolor=(0,0,0))
+
+
 def align_phase_observation(reference:VerifiedJpeg,observation:VerifiedJpeg,configuration:dict):
     """Align actual doubled wheel contexts and dials, never canvas padding."""
     return _align_context_observation(reference,observation,configuration,_plan)
@@ -167,11 +246,14 @@ def _align_context_observation(reference,observation,configuration,plan_builder)
         plan,reason=plan_builder(frame,geometry)
         if plan is None:
             return AlignmentResult(False,reason),None,None
-        upright_ref=oriented_image(reference,configuration["orientation"])
+        masks=tuple(_mask(frame,p.context) for p in plan)
+        prepared=_cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks)
         upright_obs=oriented_image(observation,configuration["orientation"])
     except (CalibrationError,ImageError,KeyError,AttributeError,TypeError):
         return AlignmentResult(False,"invalid_reference"),None,None
-    result=align_reference(upright_ref,upright_obs,variable_rects=tuple(_mask(frame,p.context) for p in plan),
+    if isinstance(prepared,AlignmentResult):
+        return prepared,None,None
+    result=align_reference(prepared,upright_obs,variable_rects=masks,
                            source_contains=lambda x,y,margin:_inside(frame,x,y,margin))
     if not result.accepted:
         return result,None,None
@@ -188,9 +270,7 @@ def _align_context_observation(reference,observation,configuration,plan_builder)
     for item in plan:
         if not all(_inside(frame,c*x-s*y+ox,s*x+c*y+oy,6) for x,y in _corners(item.context)):
             return AlignmentResult(False,"context_outside_observation" if item.wheel else "dial_outside_observation"),None,None
-    aligned=upright_obs.transform(upright_ref.size,Image.Transform.AFFINE,
-                                (c,-s,ox,s,c,oy),resample=Image.Resampling.BICUBIC,
-                                fillcolor=(0,0,0))
+    aligned=_resample_aligned(upright_obs,c,s,ox,oy)
     return result,aligned,plan
 
 
