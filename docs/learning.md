@@ -24,6 +24,18 @@ mandatory writer, and rendering, recognition and the scheduler stay independent.
 The queue retains difficult/rejected/provisional/failed/context-assisted
 attempts and up to 40 distinct normal accepted cumulative totals per meter.
 Exact original SHA-256 and attempt identities are deduplicated per meter.
+For new images with verified aligned eight-roller geometry, a private, fixed
+RGB comparison signature is computed from each actual configured roller of the
+same last frame, not from the OCR result or full camera image. Only images with
+very similar **every** roller and local pixel block, the exact capture geometry
+and acquisition identity, and the same attempt status/reason are suppressed.
+A changed digit/transition, significant illumination or local reflection remains
+a distinct sample. No labels are inferred or transferred to another image, and
+ordinary diagnostics are not filtered. Unavailable/mismatched alignment or
+unsupported geometry leaves existing collection behavior unchanged. The new
+schema v18 metadata is additive, not exported, never backfilled; existing
+pending/confirmed photos and labels remain untouched. Fixed signatures use at
+most 6 MiB total; at that cap, new images continue without a signature.
 The learning queue is capped at 200 examples per meter and 64 MiB total original
 JPEG bytes across meters; full or insufficient budget skips a new example, with
 no silent eviction, even if the existing examples are pending. Existing ordinary

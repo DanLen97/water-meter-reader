@@ -229,8 +229,12 @@ class Store:
                 from .reading_store import create_v3_shadow_table
                 create_v3_shadow_table(db)
                 version = 17
-                db.execute("PRAGMA user_version = 17")
-            elif version != 17:
+            if version == 17:
+                from .learning_store import migrate_learning_visual_signature
+                migrate_learning_visual_signature(db)
+                version = 18
+                db.execute("PRAGMA user_version = 18")
+            elif version != 18:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):
