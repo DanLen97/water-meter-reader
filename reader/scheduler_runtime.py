@@ -834,11 +834,15 @@ class AcquisitionRuntime:
         if (not isinstance(observation,_Observation) or observation.image!=diagnostic.original
                 or not _LEARNING_RESERVE.acquire(blocking=False)):
             return
-        # Do not keep another large aligned frame for the learning worker.
-        # Only the last exact V2 pending observation's bounded raw metadata.
+        # Reuse at most one existing, bounded aligned RGB reference for the
+        # optional near-duplicate comparison. No large copy or extra capture.
+        from .learning_store import MAX_VISUAL_SOURCE_BYTES
         pending=digit_pending[-1] if digit_pending else None
         if type(pending) is PendingDigitEvidence and pending.sequence==observation.sequence and pending.capture_digest==observation.image.digest:
-            pending=replace(pending,aligned_image=None)
+            image=pending.aligned_image
+            if image is not None and (not isinstance(image,Image.Image) or image.width*image.height*4>MAX_VISUAL_SOURCE_BYTES):
+                pending=replace(pending,aligned_image=None)
+            del image
         else:pending=None
         self._learning_idle.clear()
         deadline=time.monotonic()+_LEARNING_BUDGET_SECONDS

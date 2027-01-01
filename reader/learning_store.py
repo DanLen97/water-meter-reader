@@ -27,6 +27,13 @@ MAX_TIMESTAMP = 8_640_000_000_000_000
 MAX_PREVIEW_SIZE = (1200,720)
 MAX_PREVIEW_BYTES = 1024*1024
 MAX_DISPLAY_CHARS = 20
+# One bounded RGB comparison tile per calibrated roller. The fixed v1 recipe
+# preserves absolute brightness and chroma; no OCR or normalization is used.
+VISUAL_TILE = (16,32)
+VISUAL_SIGNATURE_BYTES = 8 * 16 * 32 * 3
+MAX_VISUAL_SIGNATURES = 512  # at most 6 MiB of private metadata globally
+MAX_VISUAL_SOURCE_BYTES = 16 * 1024 * 1024  # one existing aligned frame, no copy
+
 HASH = re.compile(r"[a-f0-9]{64}\Z")
 UUID = re.compile(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}\Z")
 # Only stable application reasons, not arbitrary adapter exception strings.
@@ -237,6 +244,69 @@ def migrate_learning_display(db):
         except Exception:mask=None
         if mask is not None:
             db.execute("UPDATE learning_examples SET suggested_display=? WHERE id=?",(mask,row["id"]))
+
+
+def learning_visual_signature(document, config, fence, pending, original, sequence):
+    """Derived only from the actual same, verified aligned last capture.
+
+    No alignment rerun, image fetch or label inference. An unsupported,
+    unavailable, or oversized frame does not participate in near deduplication.
+    """
+    from .digit_evidence import PendingDigitEvidence
+    from .region_crop import confirmed_geometry, crop_region
+    places=_roller_places(document)
+    if (places is None or type(pending) is not PendingDigitEvidence or pending.aligned is not True
+            or pending.alignment_reason!="aligned" or pending.capture_digest!=original.digest
+            or pending.sequence!=sequence or sequence!=fence.last_sequence
+            or tuple((r.id,r.weight_ml,r.kind) for r in fence.layout.regions)!=
+                tuple((rid,10**(exponent+6),"roller") for rid,exponent in places)):
+        return None
+    image=pending.aligned_image
+    if (not isinstance(image,Image.Image) or image.mode!="RGB" or
+            image.width*image.height*4>MAX_VISUAL_SOURCE_BYTES):return None
+    try:
+        frame,geometry=confirmed_geometry(config)
+        chunks=[]
+        for region in geometry["digits"]:
+            crop,_,_=crop_region(image,frame,region["rect"])
+            # Very tiny regions cannot preserve detailed roller changes.
+            if crop.width<16 or crop.height<32:return None
+            chunks.append(crop.resize(VISUAL_TILE,Image.Resampling.LANCZOS).tobytes())
+        signature=b"".join(chunks)
+        return signature if len(signature)==VISUAL_SIGNATURE_BYTES else None
+    except Exception:
+        return None
+
+
+def visually_near_duplicate(a,b):
+    """Conservative per-roller *and* local-block similarity, absolute RGB.
+
+    A small mean over the entire strip could hide a changed last digit.
+    Localized motion, new reflections, exposure or colour changes must not
+    get lost in the seven unchanged rollers. Missing/malformed evidence
+    is incomparable, never a match. Thresholds are deliberately tight.
+    """
+    if (type(a) is not bytes or type(b) is not bytes or
+            len(a)!=VISUAL_SIGNATURE_BYTES or len(b)!=VISUAL_SIGNATURE_BYTES):return False
+    if a==b:return True
+    import numpy as np
+    shape=(8,32,16,3)
+    diff=np.abs(np.frombuffer(a,dtype=np.uint8).astype(np.int16)-np.frombuffer(b,dtype=np.uint8).astype(np.int16)).reshape(shape)
+    # Per wheel/channel and each 4x4 pixel block. The strongest channel
+    # matters for red digits, and a single bright specular region is kept.
+    if int(diff.max())>35 or np.any(diff.mean(axis=(1,2))>3):return False
+    blocks=diff.reshape(8,8,4,4,4,3).mean(axis=(2,4))
+    return bool(np.all(blocks<=8))
+
+
+def migrate_learning_visual_signature(db):
+    """Optional additive metadata; never backfill, regroup or delete old rows."""
+    if "visual_signature_v1" not in {r[1] for r in db.execute("PRAGMA table_info(learning_examples)")}:
+        db.execute(f"""ALTER TABLE learning_examples ADD COLUMN visual_signature_v1 BLOB
+            CHECK(visual_signature_v1 IS NULL OR (typeof(visual_signature_v1)='blob' AND length(visual_signature_v1)={VISUAL_SIGNATURE_BYTES}))""")
+    db.execute("""CREATE INDEX IF NOT EXISTS learning_visual_v1 ON learning_examples(
+        meter_id,calibration_revision,acquisition_revision,attempt_status,attempt_reason)
+        WHERE visual_signature_v1 IS NOT NULL""")
 
 
 def render_learning_preview(original,document):
@@ -510,6 +580,11 @@ class LearningStore:
                     or not current()):return False
             try:display=_captured_mask(document,fence,pending,original,sequence)
             except Exception:display=None
+            # Only the existing bounded aligned last frame may be used. No
+            # original JPEG re-alignment or decoding for the comparison.
+            try:visual=learning_visual_signature(document,config,fence,pending,original,sequence)
+            except Exception:visual=None
+            pending=None
             if not current():return False
             meter=fence.snapshot.meter_id
             with self.store.optional_write(deadline,current) as db:
@@ -565,15 +640,40 @@ class LearningStore:
                         if label_value(document,format_m3(suggestion))!=suggestion:suggestion=None
                     except ValueError:suggestion=None
                 if not current():return False
+                if visual is not None:
+                    # Scope comparison to the exact geometry and acquisition,
+                    # and same outcome/reason. Accepted and difficult examples
+                    # are not collapsed across different diagnostic outcomes.
+                    # Only metadata BLOBs of known fixed size are loaded.
+                    candidates=db.execute("""SELECT visual_signature_v1 FROM learning_examples
+                        WHERE meter_id=? AND calibration_revision=? AND acquisition_revision=?
+                          AND attempt_status=? AND attempt_reason=? AND geometry=?
+                          AND visual_signature_v1 IS NOT NULL AND typeof(visual_signature_v1)='blob'
+                          AND length(visual_signature_v1)=? LIMIT ?""",
+                        (meter,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
+                         parent["status"],parent["reason"],geometry,VISUAL_SIGNATURE_BYTES,MAX_METER_COUNT))
+                    for row in candidates:
+                        if not current():return False
+                        try:
+                            if visually_near_duplicate(visual,row[0]):return False
+                        except Exception:
+                            # Comparator unavailable: do not discard a sample.
+                            visual=None
+                            break
+                    # Global independent cap. If full, collection continues
+                    # normally without adding further comparison signatures.
+                    if db.execute("SELECT count(*) FROM learning_examples WHERE visual_signature_v1 IS NOT NULL").fetchone()[0]>=MAX_VISUAL_SIGNATURES:
+                        visual=None
+                if not current():return False
                 db.execute("""INSERT INTO learning_examples(
                     id,meter_id,suggested_ml,suggested_display,resolution_ml,observation_id,attempt_status,attempt_reason,
                     attempt_completed_at_ms,capture_sequence,capture_observed_at_ms,capture_clock_verified,
-                    sha256,width,height,image,image_bytes,calibration_revision,acquisition_revision,geometry,provenance,normal_total_ml)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                    sha256,width,height,image,image_bytes,calibration_revision,acquisition_revision,geometry,provenance,normal_total_ml,visual_signature_v1)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (str(uuid4()),meter,suggestion,display,resolution,fence.observation_id,parent["status"],parent["reason"],
                      completed_at_ms,sequence,captured_at_ms,int(clock_verified),original.digest,original.width,original.height,
                      original.data,len(original.data),fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
-                     geometry,policy,normal))
+                     geometry,policy,normal,visual))
                 if not current():db.rollback();return False
                 db.commit()
                 return True

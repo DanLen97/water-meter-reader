@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.3.0 (experimental)
+
+- Filter near-identical training images conservatively, retaining changed digit regions and lighting.
+
 ## 0.2.0 (experimental)
 
 - Show the installed application version in the navigation.
