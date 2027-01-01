@@ -41,3 +41,35 @@ PYTHONPATH=. python3 tests/alignment_benchmark.py
 On an isolated Linux Python 3.12 test machine, 30 proposal scenes per condition yielded complete structural matches on 30 clear, 29 rotated and 29 clutter scenes; 0 glare and 0 impostor scenes. One blank scene produced an incorrect dial candidate, and glare/impostor layouts produced false or missing dial candidates. Median core time ranged from about 8–36 ms. These highly simplified synthetic layouts are not hardware accuracy evidence; owner review remains mandatory.
 
 For 12 scenes per alignment condition, both small and moderate perturbations matched 12/12, while excessive motion, flat, repeated, different and glare scenes each rejected 12/12. Median core times were about 8–281 ms. These finite fixtures do not establish exhaustive failure detection or real-meter performance.
+
+### Alignment performance (#75)
+
+The registration search uses the same bounded candidate grid, refinement,
+masks, ambiguity/glare/overlap thresholds and scalar correlation reductions.
+Only the bilinear interpolation is performed over a bounded array of at most
+448 samples using NumPy float64 in the original operation order. It retains
+Python-float values and the original reductions, candidate ordering and
+tie-breaking; no new model input transformation or cache is introduced.
+
+Run the paired scalar-oracle benchmark:
+
+```sh
+PYTHONPATH=. python3 tests/alignment_performance.py
+```
+
+A local Windows run using Python 3.12, NumPy 2.2.6 and Pillow 13.0.0 on
+44 synthetic pairs (small and larger transforms, blur, glare, repeated
+texture, wrong camera and flat texture) gave exact equality of every
+alignment result, with 11 accepted. Wall p50/p95 fell from 372.95/400.81 ms
+to 133.42/145.15 ms; process CPU p50/p95 fell from 375.00/406.25 ms to
+140.62/156.25 ms. A separate local experiment with 12 owner-confirmed
+1600×1200 training photographs and a training-only reference proxy produced
+identical accepted transforms, crop plans and aligned RGB image bytes on
+all 12; median end-to-end orientation and registration decreased from
+806.16 to 602.32 ms (p95 854.57 to 641.22 ms, nearest-rank).
+The latter uses a private training reference proxy, not the live installed
+reference or an independent recognition evaluation.
+
+These are CPU-only local measurements, not Home Assistant host results.
+Target-host p50/p95, CPU and peak RSS and hardware qualification remain
+to be measured; the camera, scheduler and trained model are unchanged.

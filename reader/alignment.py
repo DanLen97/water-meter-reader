@@ -16,6 +16,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 from PIL import Image,ImageFilter
+import numpy as np
 
 _NORMAL=1_000_000
 
@@ -33,6 +34,21 @@ class AlignmentResult:
 
 def _reject(reason: str, samples: int=0) -> AlignmentResult:
     return AlignmentResult(False,reason,static_samples=samples)
+
+def _bilinear_samples(b: np.ndarray, w: int, h: int, coordinates: np.ndarray,
+                      dx: float, dy: float) -> list[float] | None:
+    """Vectorize the bounded scalar sampler without changing its arithmetic.
+
+    Keep float64 and the original operation order. Return Python floats so the
+    downstream correlation/glare reductions and tie-breaking remain unchanged.
+    """
+    xs,ys=coordinates
+    x=xs+dx;y=ys+dy
+    if not (np.all((0<=x)&(x<w-1)) and np.all((0<=y)&(y<h-1))):
+        return None
+    xx=x.astype(np.intp); yy=y.astype(np.intp);fx=x-xx;fy=y-yy;j=yy*w+xx
+    return ((1-fy)*((1-fx)*b[j]+fx*b[j+1])+fy*((1-fx)*b[j+w]+fx*b[j+w+1])).tolist()
+
 
 def align_reference(reference: Image.Image, observation: Image.Image, *,
                     variable_rects: tuple[tuple[int,int,int,int],...],
@@ -64,7 +80,7 @@ def align_reference(reference: Image.Image, observation: Image.Image, *,
     sx,sy=w0/w,h0/h
     ref=reference.resize((w,h),Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.GaussianBlur(.35))
     obs=observation.resize((w,h),Image.Resampling.BILINEAR).convert("L").filter(ImageFilter.GaussianBlur(.35))
-    a=ref.tobytes();b=obs.tobytes()
+    a=ref.tobytes();b=np.frombuffer(obs.tobytes(),dtype=np.uint8)
     # Broad sentinel search has greater bounds than the actual accepted motion.
     # Margin excludes variable patches even for every search candidate.
     span=max(4,math.ceil(min(w,h)*.04/2)*2)
@@ -113,20 +129,16 @@ def align_reference(reference: Image.Image, observation: Image.Image, *,
         if angle not in rotated:
             c,s=math.cos(math.radians(angle)),math.sin(math.radians(angle))
             # Euclidean in full-resolution pixel axes despite rounded resize.
-            rotated[angle]=[(cx+c*(x-cx)-s*(y-cy)*sy/sx,
-                             cy+s*(x-cx)*sx/sy+c*(y-cy)) for x,y,_,_ in samples]
+            rotated[angle]=np.asarray([(cx+c*(x-cx)-s*(y-cy)*sy/sx,
+                             cy+s*(x-cx)*sx/sy+c*(y-cy)) for x,y,_,_ in samples],dtype=np.float64).T
         return rotated[angle]
     def score(dx: float,dy: float,angle: float):
         key=(dx,dy,angle)
         if key in cache:
             return cache[key]
-        readings=[]
-        for x,y in coords(angle):
-            x+=dx; y+=dy
-            if not (0<=x<w-1 and 0<=y<h-1):
-                cache[key]=(-1.,0.);return cache[key]
-            xx,yy=int(x),int(y);fx,fy=x-xx,y-yy;j=yy*w+xx
-            readings.append((1-fy)*((1-fx)*b[j]+fx*b[j+1])+fy*((1-fx)*b[j+w]+fx*b[j+w+1]))
+        readings=_bilinear_samples(b,w,h,coords(angle),dx,dy)
+        if readings is None:
+            cache[key]=(-1.,0.);return cache[key]
         av=sum(readings)/n
         denom=sum((v-av)**2 for v in readings)
         ncc=sum(v*(r-av) for v,r in zip(values,readings))/math.sqrt(energy*denom) if denom/n>=64 else -1.
