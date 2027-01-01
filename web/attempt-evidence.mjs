@@ -210,6 +210,11 @@ export function validatedSheet(bytes){
   return 'data:image/jpeg;base64,'+btoa(binary);
 }
 
+// Shared strict same-origin, bounded sheet reader for distinct V2 and R3 visual evidence.
+export async function fetchValidatedSheet(path,resourceUrl,signal){
+  return validatedSheet(await boundedResponse(localUrl(path,resourceUrl),'image/jpeg',MAX_SHEET,signal));
+}
+
 export async function showAttemptEvidence({target,meterId,observationId,calibrationRevision=null,acquisitionRevision=null,
   resourceUrl,language='en',expectedPolicy=null,contextRawScore=null,partialProof=null,rollerProof=null,bootstrapProof=null,attemptReason='',attemptReasonLabel='',isCurrent=()=>true,signal}){
   const de=language==='de',t=(a,b)=>de?a:b,translated=(map,key)=>Object.hasOwn(map,key)?map[key][de?0:1]:key;

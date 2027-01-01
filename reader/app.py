@@ -775,6 +775,17 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         summary=burst_diagnostic(result)
         return {**result,'r3_burst_diagnostic':summary} if summary is not None else result
 
+    @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/v3-shadow/{frame_index}/sheet")
+    async def get_r3_sheet(meter_id:str,observation_id:str,frame_index:str,request:Request):
+        check_meter_id(meter_id)
+        if not valid_id(observation_id) or frame_index not in tuple(str(i) for i in range(10)):
+            raise HTTPException(404,"R3 crop sheet not found")
+        await claim_image_slot(request)
+        image=await run_in_threadpool(readings.r3_sheet,meter_id,observation_id,int(frame_index))
+        if image is None:
+            raise HTTPException(404,"R3 crop sheet not found")
+        return Response(image.data,media_type="image/jpeg",headers=image.headers)
+
     @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/digit-evidence")
     async def get_digit_evidence(meter_id:str,observation_id:str):
         check_meter_id(meter_id)

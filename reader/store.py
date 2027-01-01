@@ -247,7 +247,9 @@ class Store:
                 version = 21
             if version == 21:
                 from .learning_store import migrate_learning_schedule
+                from .reading_store import create_r3_sheet_table
                 migrate_learning_schedule(db)
+                create_r3_sheet_table(db)
                 version = 22
                 db.execute("PRAGMA user_version = 22")
             elif version != 22:

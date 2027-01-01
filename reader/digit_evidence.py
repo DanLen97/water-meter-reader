@@ -78,7 +78,7 @@ def _canonical(document):
     return json.dumps(document,sort_keys=True,separators=(",",":"),ensure_ascii=True,allow_nan=False)
 
 
-def _sheet(aligned,config,deadline):
+def capture_aligned_sheet(aligned,config,deadline):
     # This optional work must not induce an recording timeout near its
     # deadline. Never expand crop bounds, infer against a newer calibration,
     # run the model again or reconstruct against a different calibration.
@@ -159,7 +159,7 @@ def capture_digit_evidence(fence,config,pending,deadline):
     frame_reason=("alignment_failed" if not aligned else "complete" if pending.resolved else
                   "inference_unavailable" if all(d["reason"] in {"inference_unavailable","window_geometry_invalid","observation_unavailable"} for d in digits)
                   else "incomplete")
-    sheet=_sheet(pending.aligned_image,config,deadline)
+    sheet=capture_aligned_sheet(pending.aligned_image,config,deadline)
     document={"meter_id":fence.snapshot.meter_id,"observation_id":fence.observation_id,
               "policy_id":IDENTITY.policy_id,"model_id":IDENTITY.model_id,"model_sha256":IDENTITY.model_sha256,"manifest_sha256":IDENTITY.manifest_sha256,
               "calibration_revision":fence.snapshot.calibration_revision,"acquisition_revision":fence.snapshot.acquisition_revision,
