@@ -143,6 +143,42 @@ def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_
                                        w,h,sx,sy,span,max_rot,tuple(samples),tuple(values),energy)
 
 
+def _corroborated_identity(prepared,b,best,ncc,second):
+    """Exception only for near-identical static pixels at the literal identity.
+
+    NCC alone ignores brightness offsets and can be high for repetitive
+    texture. The normal distinct-basin margin is NOT changed. A narrowly
+    bounded alternative margin is considered only when absolute grayscale
+    residuals and independently textured spatial quadrants corroborate the
+    exact unwarped observation. A missing/ambiguous alternative is no proof.
+    """
+    if (best!=(0,0,0) or not .999<=ncc<=1.000000000001
+            or not .84<=second<=.96 or ncc-second<.04):
+        return False
+    pairs=[[] for _ in range(4)]
+    for x,y,v,q in prepared.samples:
+        observed=int(b[y*prepared.w+x])
+        # These are actual reference samples, not interpolated/padded pixels.
+        if abs(observed-v)>10:return False
+        pairs[q].append((float(v),float(observed)))
+    supported=0
+    for group in pairs:
+        if not group:continue
+        if sum(abs(v-r) for v,r in group)>6*len(group):return False
+        if len(group)<24:continue
+        # Independently corroborate the nearly identical static structure
+        # throughout all adequately sampled quadrants; never use digit pixels.
+        mean_v=sum(v for v,_ in group)/len(group)
+        mean_r=sum(r for _,r in group)/len(group)
+        energy_v=sum((v-mean_v)**2 for v,_ in group)
+        energy_r=sum((r-mean_r)**2 for _,r in group)
+        if min(energy_v,energy_r)<64*len(group):return False
+        cross=sum((v-mean_v)*(r-mean_r) for v,r in group)
+        if cross/math.sqrt(energy_v*energy_r)<.995:return False
+        supported+=1
+    return supported>=3
+
+
 def align_reference(reference: Image.Image | _PreparedAlignmentReference, observation: Image.Image, *,
                     variable_rects: tuple[tuple[int,int,int,int],...],
                     source_contains=None) -> AlignmentResult:
@@ -245,7 +281,7 @@ def align_reference(reference: Image.Image | _PreparedAlignmentReference, observ
         reason="weak_static_match"
     elif glare>.025:
         reason="possible_glare"
-    elif second>=.84 and ncc-second<.055:
+    elif second>=.84 and ncc-second<.055 and not _corroborated_identity(prepared,b,best,ncc,second):
         reason="ambiguous_static_match"
     elif math.hypot(full_dx,full_dy)>.025*min(w0,h0) or abs(angle)>2.0:
         reason="excessive_motion"
