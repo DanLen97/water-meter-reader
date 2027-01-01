@@ -149,6 +149,8 @@ class _Evaluated:
     bootstrap_context: BootstrapContext | None = None
     learning_clock_qualified: bool | None = None
     learning_policy: Policy | None = None
+    pilot_frames: tuple[Frame,...] = ()
+    pilot_lease: Callable[[],bool] | None = None
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -406,7 +408,7 @@ _V3_SHADOW_RESERVE=threading.Lock()
 class AcquisitionRuntime:
     def __init__(self,store,readings:ReadingStore,*,capture,recognize,clock:Clock|None=None,sample=system_sample,
                  image_slots:asyncio.Semaphore|None=None,vision_slots:asyncio.Semaphore|None=None,
-                 limits:SchedulerLimits|None=None,grid_wall_ns:Callable[[],int]|None=time.time_ns,v3_shadow_digest=None,v3_shadow_threshold_env=None,v3_shadow_model_env=None,v3_shadow_profile_env=None):
+                 limits:SchedulerLimits|None=None,grid_wall_ns:Callable[[],int]|None=time.time_ns,v3_shadow_digest=None,v3_shadow_threshold_env=None,v3_shadow_model_env=None,v3_shadow_profile_env=None,r3_fallback_pilot_env=None):
         self.store,self.readings,self.capture_adapter=store,readings,capture
         self._recognize_lock=threading.RLock()
         self._recognize,self._recognize_epoch=recognize,0
@@ -423,6 +425,9 @@ class AcquisitionRuntime:
         self._v3_shadow_model=configured_model(v3_shadow_model_env)
         self._v3_shadow_profile=configured_profile(v3_shadow_profile_env,self._v3_shadow_model,self._v3_shadow_threshold_ppm)
         self._v3_shadow_digest=v3_shadow_digest if (self._v3_shadow_threshold_ppm is not None and self._v3_shadow_model is not None and self._v3_shadow_profile is not None) else None
+        from .fallback_pilot import enabled as pilot_enabled
+        self._pilot_enabled=bool(self._v3_shadow_digest and pilot_enabled(r3_fallback_pilot_env,self._v3_shadow_model,self._v3_shadow_threshold_ppm,self._v3_shadow_profile))
+        self._pilot_previous={}
         self._v3_shadow_r3_spec=None
         self._v3_shadow_stop=threading.Event()
         self._v3_shadow_idle=threading.Event();self._v3_shadow_idle.set()
@@ -782,10 +787,15 @@ class AcquisitionRuntime:
         # acceptance behavior deliberately remains unchanged.
         retained=diagnostic if decision.status!=Status.ACCEPTED or provenance is not None else None
         accepted_digests=digests if decision.status==Status.ACCEPTED and provenance is not None else ()
+        pilot_lease=None
+        if (self._pilot_enabled and operational_mode and clock_ok is True
+                and decision.status==Status.REJECTED and decision.reason==Reason.REGION_UNRESOLVED):
+            pilot_lease=_CompositeLease(runtime_lease,operational_lease,prepared.clock_lease,checks=(clock_current,))
         result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests,digit_pending,
                           physics_context,math.floor(observations[decision.accepted.capture_sequence-fence.first_sequence].sample.monotonic*1000)
                           if observations and accepted_digests else None,last_center_context,roller_context,bootstrap_context,
-                          clock_ok,replace(policy,adapter_policy_id=provenance.policy_id) if provenance is not None else policy)
+                          clock_ok,replace(policy,adapter_policy_id=provenance.policy_id) if provenance is not None else policy,
+                          converted if pilot_lease is not None else (),pilot_lease)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
@@ -873,7 +883,7 @@ class AcquisitionRuntime:
         self._v3_shadow_stop.set()
         if self._v3_shadow_worker is not None:self._v3_shadow_worker.close()
 
-    def _schedule_v3_shadow(self,prepared,diagnostic,digit_pending,completed_at_ms):
+    def _schedule_v3_shadow(self,prepared,diagnostic,digit_pending,completed_at_ms,*,pilot=None):
         if (not self._v3_shadow_digest or self._v3_shadow_stop.is_set() or self._v3_shadow_failed
                 or not digit_pending):return
         from .v3_shadow import SHADOW_BUDGET_SECONDS, SHADOW_WRITE_BUDGET_SECONDS, PACKAGE_DIR, ShadowWorker, load_package, frame_evidence,input_pixels
@@ -909,9 +919,33 @@ class AcquisitionRuntime:
                 for item in digit_pending:
                     if not current():return
                     frames.append(frame_evidence(item,config,self._v3_shadow_worker,deadline,pixel_builder=pixel_builder))
-                if current():self.readings.append_v3_shadow(prepared.fence,diagnostic,frames,
+                appended=current() and self.readings.append_v3_shadow(prepared.fence,diagnostic,frames,
                     completed_at_ms=completed_at_ms,deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS),allowed=current,
                     threshold_ppm=self._v3_shadow_threshold_ppm,r3_spec=spec,profile=self._v3_shadow_profile)
+                if appended and pilot is not None and current():
+                    # Pilot failure must not disable the independent V3 comparison.
+                    try:
+                        from .fallback_pilot import inspect_burst
+                        evaluation,observations=pilot
+                        fence=prepared.fence;meter=fence.snapshot.meter_id
+                        # Keep only live optical metadata and revoke old seeds on
+                        # clock/adapter lease loss, even if identity returns (ABA).
+                        for old_meter,(old_seed,old_lease) in tuple(self._pilot_previous.items()):
+                            if (not old_lease() or (old_meter!=meter and observations[0].sample.monotonic*1000-old_seed.captures[-1]['monotonic_ms']>300_001)):
+                                self._pilot_previous.pop(old_meter,None)
+                        previous_entry=self._pilot_previous.pop(meter,None)
+                        previous=previous_entry[0] if previous_entry is not None else None
+                        cross=None
+                        if fence.context_anchor is None or fence.context_latest!=fence.context_anchor:
+                            cross=self.readings.cross_session_pilot_prior(fence,deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS),allowed=current)
+                        reason,burst=inspect_burst(prepared,evaluation,observations,frames,spec,config,deadline=deadline,cross_session_anchor=cross)
+                        next_seed=self.readings.append_fallback_pilot(fence,burst,previous,reason,
+                            decision=evaluation.decision,completed_at_ms=completed_at_ms,
+                            deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS),allowed=current,
+                            lease=evaluation.pilot_lease)
+                        if next_seed is not None and len(self._pilot_previous)<MAX_ENABLED_METERS:
+                            self._pilot_previous[meter]=(next_seed,evaluation.pilot_lease)
+                    except Exception:pass
             except Exception:
                 self._v3_shadow_failed=True
                 if self._v3_shadow_worker is not None:self._v3_shadow_worker.close()
@@ -984,7 +1018,13 @@ class AcquisitionRuntime:
                                 type(frame.payload) is _Observation and item.sequence==frame.payload.sequence
                                 and item.capture_digest==frame.payload.image.digest
                                 for item,frame in zip(digit_pending,outcome.frames)):
-                            self._schedule_v3_shadow(prepared,diagnostic,digit_pending,completed.utc_ms)
+                            kwargs={}
+                            if (self._pilot_enabled and isinstance(evaluation,_Evaluated)
+                                    and evaluation.decision.status==Status.REJECTED and evaluation.decision.reason==Reason.REGION_UNRESOLVED):
+                                from .fallback_pilot import CaptureBinding
+                                kwargs['pilot']=(evaluation,tuple(CaptureBinding(frame.payload.sequence,frame.payload.image.digest,frame.payload.sample)
+                                    for frame in outcome.frames))
+                            self._schedule_v3_shadow(prepared,diagnostic,digit_pending,completed.utc_ms,**kwargs)
                     except Exception:pass
             try:self._schedule_learning(prepared,diagnostic,outcome,completed,digit_pending,
                 clock_qualified=evaluation.learning_clock_qualified if isinstance(evaluation,_Evaluated) else None,

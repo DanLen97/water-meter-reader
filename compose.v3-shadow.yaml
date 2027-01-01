@@ -6,6 +6,7 @@ services:
       WMR_V3_SHADOW_MODEL: "${WMR_V3_SHADOW_MODEL-legacy}"
       WMR_V3_SHADOW_THRESHOLD_PPM: "${WMR_V3_SHADOW_THRESHOLD_PPM-900000}"
       WMR_V3_SHADOW_PROFILE: "${WMR_V3_SHADOW_PROFILE-uniform}"
+      WMR_R3_FALLBACK_PILOT: "${WMR_R3_FALLBACK_PILOT-0}"
     volumes:
       - type: bind
         source: "${WMR_V3_SHADOW_PACKAGE_DIR:?Set the absolute trusted local V3 shadow package path}"

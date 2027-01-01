@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0 (experimental)
+
+- Add an explicitly enabled, local-only two-burst V2/R3 fallback pilot; no changes to confirmed or Home Assistant readings.
+
 ## 0.5.0 (experimental)
 
 - Retain complete opt-in training bursts with independent labels and explicit group export.

@@ -338,6 +338,13 @@ def create_v3_shadow_table(db):
         metadata TEXT NOT NULL CHECK(typeof(metadata)='text' AND length(CAST(metadata AS BLOB)) BETWEEN 1 AND 16384))""")
 
 
+def create_fallback_pilot_table(db):
+    """Diagnostic-only retention follows the existing shadow row's lifetime."""
+    db.execute("""CREATE TABLE IF NOT EXISTS reading_fallback_pilot(
+        observation_id TEXT PRIMARY KEY REFERENCES reading_v3_shadow(observation_id) ON DELETE CASCADE,
+        metadata TEXT NOT NULL CHECK(typeof(metadata)='text' AND length(CAST(metadata AS BLOB)) BETWEEN 1 AND 16384))""")
+
+
 def create_digit_evidence_table(db):
     """v8 -> v9: attach bounded frame metadata/sheets to retained diagnostics.
 
@@ -578,6 +585,33 @@ def context_event_valid(db,event,context):
 
 def _clock_session(value):
     return type(value) is str and re.fullmatch(r"[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:[0-9]{1,19}",value) is not None
+
+
+def _cross_session_pilot_prior(db,context,state,fence):
+    """Exact persisted independent V2 event, explicitly NOT a current-clock prior.
+
+    Never used by native reading or MQTT code. A former session's monotonic
+    sample is checked for provenance but deliberately never returned.
+    """
+    if not _clock_session(fence.clock_session) or not context.operational_layout or context.layout.capacity_ml is not None:
+        return None
+    latest=_last(db,context.meter_id)
+    if (latest is None or latest.provenance!=V2_OPERATIONAL_POLICY.serialized
+            or (latest.raw_ml,latest.total_ml,latest.observed_at_ms)!=(state["raw_ml"],state["total_ml"],state["observed_at_ms"])
+            or _snapshot(context,state).confirmed!=fence.snapshot.confirmed
+            or latest.accepted_digests!=fence.accepted_digests
+            or _event(db.execute("SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?",
+                (context.meter_id,latest.observation_id)).fetchone())!=latest):
+        return None
+    prior=_physics_prior(latest,context)
+    marker=db.execute("SELECT session,monotonic_ms FROM reading_context_clock WHERE observation_id=?",
+                      (latest.observation_id,)).fetchone()
+    if (prior is None or marker is None or not _clock_session(marker["session"])
+            or marker["session"]==fence.clock_session or not _integer(marker["monotonic_ms"])
+            or prior.monotonic_ms is not None or prior.sequence>fence.snapshot.watermark.sequence
+            or prior.time_ms>fence.snapshot.watermark.observed_at_ms):
+        return None
+    return prior,marker["session"]
 
 
 def _physics_priors(db,context,row,clock_session):
@@ -1306,11 +1340,141 @@ class ReadingStore:
         except Exception:
             return False
 
+    def cross_session_pilot_prior(self,fence,*,deadline,allowed):
+        """Bounded local-only read after the native commit; no persisted seed."""
+        try:
+            if not allowed() or time.monotonic()>=deadline or self._operational_identity!=V2_OPERATIONAL_POLICY:return None
+            with self.store.connect(timeout=0) as db:
+                db.set_progress_handler(lambda:0 if allowed() and time.monotonic()<deadline else 1,1000)
+                db.execute("BEGIN")
+                context=_context(db,fence.snapshot.meter_id,fence.generation,fence.layout.capacity_ml,require_enabled=True)
+                state=_state(db,context.meter_id)
+                if (state is None or state["active_attempt_id"] is not None or state["reserved_sequence"]!=fence.last_sequence
+                        or context.layout!=fence.layout or context.source_revision!=fence.source_revision
+                        or context.reference_digest!=fence.reference_digest or context.geometry_revision!=fence.geometry_revision
+                        or context.manual_event_id!=fence.manual_event_id
+                        or context.acquisition_revision!=fence.snapshot.acquisition_revision):
+                    return None
+                prior=_cross_session_pilot_prior(db,context,state,fence)
+                if allowed() and time.monotonic()<deadline:return prior
+        except Exception:pass
+        return None
+
+    def append_fallback_pilot(self,fence,burst,previous,reason,*,decision,completed_at_ms,deadline,allowed,lease):
+        """Bounded, separate optional transaction after the native and shadow commits.
+
+        Only the live process may supply the preceding candidate. The database
+        verifies there was no intervening reservation, attempt, anchor or config
+        change; it never restores a provisional from history.
+        """
+        from .fallback_pilot import Burst, pair, document, MAX_METADATA_BYTES, MAX_TOTAL_BYTES
+        def current():return time.monotonic()<deadline and allowed()
+        try:
+            if (not current() or self._operational_identity!=V2_OPERATIONAL_POLICY
+                    or decision.status!=Status.REJECTED or decision.reason!=Reason.REGION_UNRESOLVED):
+                return None
+            meter=fence.snapshot.meter_id;observation=fence.observation_id
+            with self.store.optional_write(deadline,current) as db:
+                if db is None:return None
+                context=_context(db,meter,fence.generation,fence.layout.capacity_ml,require_enabled=True)
+                state=_state(db,meter)
+                if (state is None or state["active_attempt_id"] is not None
+                        or state["reserved_sequence"]!=fence.last_sequence
+                        or context.layout!=fence.layout or not context.operational_layout
+                        or context.acquisition_revision!=fence.snapshot.acquisition_revision
+                        or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
+                        or context.manual_event_id!=fence.manual_event_id or context.geometry_revision!=fence.geometry_revision
+                        or _snapshot(context,state).confirmed!=fence.snapshot.confirmed
+                        or _snapshot(context,state).watermark!=decision.watermark):
+                    return None
+                rows=db.execute("""SELECT a.observation_id,a.completed_at_ms,a.status,a.reason,
+                    EXISTS(SELECT 1 FROM reading_v3_shadow s WHERE s.observation_id=a.observation_id) AS shadow,
+                    EXISTS(SELECT 1 FROM reading_fallback_pilot p WHERE p.observation_id=a.observation_id) AS pilot
+                    FROM reading_attempts a WHERE meter_id=? ORDER BY a.rowid DESC LIMIT 2""",(meter,)).fetchall()
+                if (not rows or rows[0]["observation_id"]!=observation or rows[0]["completed_at_ms"]!=completed_at_ms
+                        or rows[0]["status"]!="rejected" or rows[0]["reason"]!=Reason.REGION_UNRESOLVED.value
+                        or not rows[0]["shadow"] or rows[0]["pilot"]):return None
+                if burst is not None:
+                    if (type(burst) is not Burst or burst.observation_id!=observation or burst.meter_id!=meter
+                            or burst.watermark!=(decision.watermark.sequence,decision.watermark.observed_at_ms)
+                            or burst.prior_watermark!=(fence.snapshot.watermark.sequence,fence.snapshot.watermark.observed_at_ms)
+                            or lease is None or not lease()):return None
+                    p=burst.provenance
+                    if p.get('anchor_clock_qualified') is True:
+                        latest,anchor=_physics_priors(db,context,state,fence.clock_session)
+                        if latest is None or latest!=anchor or latest!=fence.context_anchor or p.get('anchor_clock_session')!=fence.clock_session:return None
+                    elif p.get('anchor_clock_qualified') is False:
+                        cross=_cross_session_pilot_prior(db,context,state,fence)
+                        if cross is None:return None
+                        anchor,prior_session=cross
+                        if p.get('anchor_clock_session')!=prior_session or anchor.monotonic_ms is not None:return None
+                    else:return None
+                    # Tie the live proof to the already committed exact shadow payload,
+                    # not a reconstructed or later-exported comparison.
+                    from dataclasses import asdict
+                    shadow=json.loads(db.execute('SELECT metadata FROM reading_v3_shadow WHERE observation_id=?',(observation,)).fetchone()[0])
+                    if (p['anchor']!=asdict(anchor) or p['generation']!=context.generation
+                            or p['source_revision']!=context.source_revision or p['reference_digest']!=context.reference_digest
+                            or p['geometry_revision']!=context.geometry_revision or p['manual_event_id']!=context.manual_event_id
+                            or p['calibration_revision']!=context.layout.calibration_revision
+                            or p['acquisition_revision']!=context.acquisition_revision or p['clock_session']!=fence.clock_session
+                            or p['limits']['max_ml_per_hour']!=context.max_ml_per_hour or p['limits']['frame_count']!=context.frame_count
+                            or p['profile']!=shadow.get('threshold_profile') or p['threshold_ppm']!=shadow.get('threshold_ppm')
+                            or any(shadow.get(k)!=v for k,v in p['r3'].items()) or len(shadow['frames'])!=2
+                            or len(burst.captures)!=2):return None
+                    for saved,live in zip(shadow['frames'],burst.captures):
+                        if (str(saved['sequence'])!=live['sequence'] or saved['capture_digest']!=live['digest']
+                                or [w['raw_class'] for w in saved['wheels']]!=live['classes']
+                                or [w['score_ppm'] for w in saved['wheels']]!=live['r3_scores_ppm']
+                                or [w['quality_known_ppm'] for w in saved['wheels']]!=live['r3_quality_ppm']):return None
+                    if (type(previous) is not Burst or len(rows)!=2
+                            or rows[1]["observation_id"]!=previous.observation_id or not rows[1]["pilot"]):
+                        previous=None
+                    if previous is not None:
+                        stored=json.loads(db.execute('SELECT metadata FROM reading_fallback_pilot WHERE observation_id=?',(previous.observation_id,)).fetchone()[0])
+                        # Stored metadata cannot reconstitute a seed. Verify the
+                        # original live seed still matches its provisional row.
+                        if (stored.get('status')!='provisional'
+                                or stored!=json.loads(json.dumps(document('provisional',stored.get('reason'),previous)))):
+                            previous=None
+                    status,reason,next_seed=pair(burst,previous)
+                else:
+                    status,next_seed="rejected",None
+                metadata=json.dumps(document(status,reason,burst,previous),sort_keys=True,separators=(",",":"),allow_nan=False)
+                if len(metadata.encode("utf-8"))>MAX_METADATA_BYTES or not current():return None
+                total=db.execute("SELECT COALESCE(SUM(length(CAST(metadata AS BLOB))),0) FROM reading_fallback_pilot").fetchone()[0]
+                if total+len(metadata.encode("utf-8"))>MAX_TOTAL_BYTES or not current():return None
+                db.execute("INSERT INTO reading_fallback_pilot VALUES(?,?)",(observation,metadata))
+                # Revoked host/adapter lease never leaves qualified evidence.
+                if burst is not None:
+                    with lease.guard():
+                        if not current() or not lease():db.rollback();return None
+                        db.commit()
+                else:
+                    if not current():db.rollback();return None
+                    db.commit()
+                return next_seed
+        except Exception:
+            return None
+
     def v3_shadow(self,meter_id,observation_id):
         with self.store.connect() as db:
             row=db.execute("""SELECT s.metadata FROM reading_v3_shadow s JOIN reading_attempts a USING(observation_id)
                 WHERE a.meter_id=? AND s.observation_id=?""",(meter_id,observation_id)).fetchone()
-            return json.loads(row['metadata']) if row else None
+            if row is None:return None
+            result=json.loads(row['metadata'])
+            pilot=db.execute('SELECT metadata FROM reading_fallback_pilot WHERE observation_id=?',(observation_id,)).fetchone()
+            if pilot is not None:
+                # Malformed optional metadata must not conceal the ordinary
+                # independent shadow payload or fail its existing endpoint.
+                try:
+                    from .fallback_pilot import POLICY as PILOT_POLICY
+                    value=json.loads(pilot['metadata'])
+                    if (type(value) is dict and value.get('policy')==PILOT_POLICY and value.get('local_only') is True
+                            and value.get('status') in ('provisional','qualified','optical_only','rejected')):
+                        result['fallback_pilot']=value
+                except (TypeError,ValueError):pass
+            return result
 
     def apply_retention(self):
         """Apply configured bounds to existing retained rows at startup."""
@@ -1390,7 +1554,8 @@ class ReadingStore:
     def _attempt_rows(db,meter_id,limit,*,diagnostic_only=False):
         return db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,b.proof AS bootstrap_proof,b.proof_sha256 AS bootstrap_sha256,(d.observation_id IS NOT NULL) AS has_diagnostic,
                     EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence,
-                    EXISTS(SELECT 1 FROM reading_v3_shadow s WHERE s.observation_id=a.observation_id) AS has_v3_shadow
+                    EXISTS(SELECT 1 FROM reading_v3_shadow s WHERE s.observation_id=a.observation_id) AS has_v3_shadow,
+                    EXISTS(SELECT 1 FROM reading_fallback_pilot p WHERE p.observation_id=a.observation_id) AS has_fallback_pilot
                     FROM reading_attempts a LEFT JOIN reading_diagnostics d USING(observation_id)
                     LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
                     LEFT JOIN reading_roller_evidence r ON r.observation_id=a.observation_id AND r.meter_id=a.meter_id
@@ -1407,6 +1572,7 @@ class ReadingStore:
                 "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"]),
                 "has_digit_evidence":bool(row["has_diagnostic"] and row["has_digit_evidence"])}
         if "has_v3_shadow" in row.keys() and row["has_v3_shadow"]:result["has_v3_shadow"]=True
+        if "has_fallback_pilot" in row.keys() and row["has_fallback_pilot"]:result["has_fallback_pilot"]=True
         measured=normalize_stages({stage:row[name] for stage,name in _STAGE_COLUMNS.items() if row[name] is not None},row["duration_ms"])
         if measured:
             result["stage_timings_ms"]={**measured,"unmeasured":row["duration_ms"]-sum(measured.values())}

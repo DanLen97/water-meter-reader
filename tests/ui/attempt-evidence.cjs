@@ -19,7 +19,7 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
   const bootstrapPolicy='own-window-rollover-v2-static-burst-manual-bootstrap-v1';
   const event=bootstrap?{...accepted,operational_policy_id:bootstrapPolicy,manual_bootstrap:true}:roller?{...accepted,operational_policy_id:rollerPolicy,roller_corroboration:true}:partial?{...accepted,operational_policy_id:partialPolicy,partial_corroboration:true}:contextual?{...accepted,operational_policy_id:contextPolicy,context_assisted:true}:accepted;
   const historyAttempt=bootstrap?{...attempt,status:'accepted',reason:'manual_bootstrap_burst',candidate_raw_m3:null,manual_bootstrap:true,bootstrap_weak_score_ppm:885900,bootstrap_strong_score_ppm:952100,bootstrap_capture_index:1,model_score_ppm:null}:roller?{...attempt,status:'accepted',reason:'roller_corroborated_burst',candidate_raw_m3:null,roller_corroboration:true,roller_raw_score_ppm:921234,roller_last_score_ppm:970001,roller_observation_index:rollerIndex,roller_sources:[rollerIndex===0?2:1,3,3,3,3,3,3,rollerIndex===0?1:2],model_score_ppm:null,has_digit_evidence:retained}:partial?{...attempt,status:'accepted',reason:'coherent_complete_burst',partial_corroboration:true,partial_raw_score_ppm:921234,complete_last_score_ppm:970001,complete_capture_index:completeIndex,model_score_ppm:null,has_digit_evidence:retained}:contextual?{...attempt,status:'accepted',reason:'coherent_complete_burst',context_assisted:true,context_raw_score_ppm:731058,model_score_ppm:null}:acceptedReading?{...attempt,status:'accepted',reason:'coherent_complete_burst'}:{...attempt,reason:mode==='incomplete'?'unresolved_region':attempt.reason};
-  const visibleAttempt=shadow?{...historyAttempt,has_v3_shadow:true,has_diagnostic:true}:historyAttempt;
+  const visibleAttempt=shadow?{...historyAttempt,has_v3_shadow:true,has_diagnostic:true,...(shadow.fallback_pilot?{has_fallback_pilot:true}:{})}:historyAttempt;
   const server=http.createServer((req,res)=>{
     const url=new URL(req.url,'http://localhost');requests.push({path:url.pathname,method:req.method});
     if(!url.pathname.startsWith(prefix+'/')){res.writeHead(404);return res.end();}
@@ -346,5 +346,25 @@ test('target R3 profile shows actual per-wheel threshold in DE and EN',async()=>
   const cards=disclosure.locator('.digit-evidence-card');assert.equal(await cards.count(),8);
   for(let i=0;i<8;i++){const text=(language==='de'?'Optische Schwelle: ':'Optical threshold: ')+(i===5||i===6?'70':'85')+'/100';assert(await cards.nth(i).getByText(text,{exact:true}).isVisible());}
   assert.equal(await disclosure.locator('.digit-evidence-card-failed').count(),1);
+ });
+});
+
+test('local fallback pilot is clearly separated from V2, shows both burst times and never displays an accepted reading',async()=>{
+ const {pilotShadow}=require('../fallback-pilot-fixture.cjs');
+ for(const [language,status] of [['de','qualified'],['en','provisional'],['en','rejected'],['de','optical_only']])await withPage({
+   language,width:language==='de'?360:1200,mode:'incomplete',shadow:pilotShadow(meter,observation,other,status)},async({page,requests,base})=>{
+   const row=page.locator('.history-row').first();await row.waitFor();await row.locator(':scope > summary').click();
+   const disclosure=row.locator('.v3-shadow-disclosure');
+   assert.equal(requests.filter(r=>r.path===base.replace('/digit-evidence','/v3-shadow')).length,0);
+   await disclosure.locator('summary').click();
+   const title=status==='qualified'?'Pilot-Kandidat: zeitlich qualifiziert':status==='optical_only'?'Pilot-Kandidat: nur optisch übereinstimmend':status==='provisional'?'Pilot candidate: provisional':'Pilot: rejected';
+   await disclosure.getByRole('heading',{name:title,exact:true}).waitFor();
+   assert(await disclosure.getByText(language==='de'?'Nur lokale Diagnose – kein bestätigter Messwert, keine Weitergabe an Home Assistant.':'Local diagnostic only – not a confirmed reading, no Home Assistant output.',{exact:true}).isVisible());
+   if(status!=='rejected'){
+     assert(await disclosure.getByText(language==='de'?'1,234 m³':'1.234 m³',{exact:true}).isVisible());
+     assert.equal(await disclosure.getByText(language==='de'?/^Bildserie /:/^Burst /).count(),['qualified','optical_only'].includes(status)?4:2);
+   }
+   assert.equal(await row.locator(':scope > summary').getByText(/1[,.]234/).count(),0);
+   assert.equal(await page.locator('.history-status').filter({hasText:language==='de'?'Erfolgreich':'Accepted'}).count(),0);
  });
 });
