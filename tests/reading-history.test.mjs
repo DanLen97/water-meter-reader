@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
-import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold} from '../web/reading-history.mjs';
+import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold,shadowThresholds} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const accepted={observation_id:observation,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
@@ -253,4 +253,17 @@ test('R3 shadow validates both independent thresholds and exact recipe identity'
  for(const invalid of [{...v,quality_threshold_ppm:960000},{...v,threshold_ppm:900000},{...v,recipe_id:'other'},{...v,quality_model_sha256:'wrong'}, {...v,threshold_ppm:undefined}])assert.throws(()=>shadowEvidence(invalid,meter,observation));
  assert.throws(()=>shadowEvidence({...v,frames:[{...f,wheels:[{...wheels[0],quality_known_ppm:960000},...wheels.slice(1)]}]},meter,observation));
  assert.throws(()=>shadowEvidence({...v,frames:[{...f,wheels:[...wheels.slice(0,7),{...wheels[7],quality_known_ppm:980000}]}]},meter,observation));
+});
+
+
+test('R3 targeted threshold profile is exact, old uniform evidence remains uniform',()=>{
+ const profile='target-6-7-70',thresholds=[850000,850000,850000,850000,850000,700000,700000,850000];
+ const wheels=Array.from({length:8},(_,i)=>({candidate:7,raw_class:7,score_ppm:i===5||i===6?730000:870000,quality_known_ppm:990000,reason:'visible_digit',exponent:4-i}));
+ const f={sequence:5,capture_digest:'a'.repeat(64),reason:'complete',wheels};
+ const v={schema:'wmr-v3-target-r3-shadow-v1',model_id:'own-target-wheel-v3-r3-experimental',recipe_id:'reduce-target-raw-chroma-mean-t1.5-quality-cnn-v1',model_sha256:'a'.repeat(64),quality_model_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),quality_threshold_ppm:970000,threshold_ppm:850000,meter_id:meter,observation_id:observation,reference_digest:'d'.repeat(64),calibration_revision:'e'.repeat(64),acquisition_revision:'f'.repeat(64),geometry_revision:3,frames:[f]};
+ assert.deepEqual(shadowThresholds(v),Array(8).fill(850000));assert.throws(()=>shadowEvidence(v,meter,observation));
+ const profiled={...v,threshold_profile:profile,wheel_thresholds_ppm:thresholds};
+ assert.equal(shadowEvidence(profiled,meter,observation),profiled);assert.deepEqual(shadowThresholds(profiled),thresholds);
+ for(const invalid of [{...profiled,threshold_profile:'unknown'},{...profiled,wheel_thresholds_ppm:Array(8).fill(700000)},{...profiled,threshold_ppm:900000},{...v,threshold_profile:profile},{...v,wheel_thresholds_ppm:thresholds},{...profiled,schema:'wmr-v3-calibrated-wheel-shadow-v1'}])assert.throws(()=>shadowEvidence(invalid,meter,observation));
+ const bad=wheels.map((w,i)=>i===4?{...w,score_ppm:730000}:w);assert.throws(()=>shadowEvidence({...profiled,frames:[{...f,wheels:bad}]},meter,observation));
 });

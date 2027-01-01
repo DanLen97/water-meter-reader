@@ -17,7 +17,7 @@ from reader.app import create_app
 from reader.digit_evidence import PendingDigitEvidence
 from reader.reading_store import DiagnosticPair
 from reader.scheduler_runtime import AcquisitionRuntime
-from reader.v3_shadow import frame_evidence,configured_model
+from reader.v3_shadow import frame_evidence,configured_model,configured_profile,wheel_thresholds,UNIFORM_PROFILE,TARGET_6_7_PROFILE
 from reader import v3_shadow_r3 as r3
 import test_operational_provenance as fixture
 
@@ -79,6 +79,56 @@ class R3Tests(unittest.TestCase):
         raw,chroma,quality=r3.tensors(np.full((8,96,48,3),128,np.uint8))
         self.assertEqual((raw.shape,chroma.shape,quality.shape),((8,1,96,48),(8,1,96,48),(8,3,96,48)))
         self.assertTrue(all(np.isfinite(v).all() for v in (raw,chroma,quality)))
+
+    def test_target_profile_only_lowers_rollers_6_and_7(self):
+        profile=TARGET_6_7_PROFILE
+        self.assertEqual(configured_profile(None,'r3',850000),UNIFORM_PROFILE)
+        self.assertEqual(configured_profile(profile,'r3',850000),profile)
+        for model,threshold in (('legacy',850000),('r3',900000),('r3',700000),(None,850000)):
+            self.assertIsNone(configured_profile(profile,model,threshold))
+        for raw in ('','arbitrary','target-5-70',True):self.assertIsNone(configured_profile(raw,'r3',850000))
+        self.assertEqual(wheel_thresholds(850000,profile,r3=True),(850000,)*5+(700000,700000,850000))
+        with self.assertRaises(ValueError):wheel_thresholds(850000,profile,r3=False)
+        p=np.full((8,11),.027,np.float32);p[:,4]=.73
+        k=np.full(8,.99,np.float32)
+        uniform=r3.optical_candidates(p,k,850000);self.assertTrue(all(w['reason']=='below_threshold' for w in uniform))
+        result=r3.optical_candidates(p,k,850000,profile=profile)
+        self.assertEqual([w['candidate'] for w in result],[None]*5+[4,4,None])
+        k[5]=.96;p[6,:]=0;p[6,10]=1
+        result=r3.optical_candidates(p,k,850000,profile=profile)
+        self.assertEqual(result[5]['reason'],'quality_rejected');self.assertEqual(result[6]['reason'],'unknown_class')
+        self.assertIsNone(result[5]['candidate']);self.assertIsNone(result[6]['candidate'])
+        with self.assertRaises(ValueError):r3.optical_candidates(p,k,900000,profile=profile)
+
+    def test_invalid_profile_disables_only_shadow(self):
+        f=self.fixture;fence,decision,done=f.decision();images=f.burst(fence)
+        for model,threshold,profile in (('legacy','850000',TARGET_6_7_PROFILE),('r3','900000',TARGET_6_7_PROFILE),('r3','850000','invalid')):
+            worker=AcquisitionRuntime(f.store,f.readings,capture=None,recognize=None,v3_shadow_digest='a'*64,
+                v3_shadow_threshold_env=threshold,v3_shadow_model_env=model,v3_shadow_profile_env=profile)
+            self.assertIsNone(worker._v3_shadow_digest)
+            worker._schedule_v3_shadow(None,None,[object()],done)
+            self.assertTrue(worker._v3_shadow_idle.is_set());worker.stop_v3_shadow()
+        worker=AcquisitionRuntime(f.store,f.readings,capture=None,recognize=None,v3_shadow_digest='a'*64,
+            v3_shadow_threshold_env='850000',v3_shadow_model_env='r3',v3_shadow_profile_env=TARGET_6_7_PROFILE)
+        self.assertEqual(worker._v3_shadow_digest,'a'*64);self.assertEqual(worker._v3_shadow_profile,TARGET_6_7_PROFILE);worker.stop_v3_shadow()
+        self.assertTrue(f.commit(fence,decision,done,images=images));self.assertIsNotNone(f.readings.last_accepted(fixture.METER))
+
+    def test_target_profile_persisted_and_strictly_validated(self):
+        f=self.fixture;fence,decision,done=f.decision();images=f.burst(fence);diag=DiagnosticPair(images[-1],fixture.JPEG)
+        spec=self.spec();profile=TARGET_6_7_PROFILE;p=np.full((8,11),.027,np.float32);p[:,4]=.73;k=np.full(8,.99,np.float32)
+        class Worker:
+            def infer(self,pixels,deadline):return r3.optical_candidates(p,k,850000,profile=profile)
+        frames=[frame_evidence(PendingDigitEvidence(im.digest,fence.first_sequence+i,True,'accepted',Image.open(BytesIO(im.data)).convert('RGB'),(),False),
+                    f.config,Worker(),time.monotonic()+3,pixel_builder=r3.input_pixels) for i,im in enumerate(images)]
+        self.assertTrue(f.commit(fence,decision,done,images=images));accepted=f.readings.last_accepted(fixture.METER)
+        def append(candidate,chosen=profile,threshold=850000,items=frames):return f.readings.append_v3_shadow(fence,diag,items,completed_at_ms=done,
+            deadline=time.monotonic()+2,allowed=lambda:True,threshold_ppm=threshold,r3_spec=candidate,profile=chosen)
+        self.assertFalse(append(spec,UNIFORM_PROFILE));self.assertFalse(append(spec,profile,900000));self.assertFalse(append(None))
+        bad=json.loads(json.dumps(frames));bad[0]['wheels'][4]['candidate']=4;bad[0]['wheels'][4]['reason']='visible_digit'
+        self.assertFalse(append(spec,items=bad));self.assertTrue(append(spec))
+        data=f.readings.v3_shadow(fixture.METER,fence.observation_id)
+        self.assertEqual(data['threshold_profile'],profile);self.assertEqual(data['wheel_thresholds_ppm'],list(wheel_thresholds(850000,profile,r3=True)))
+        self.assertEqual(data['threshold_ppm'],850000);self.assertEqual(data['frames'],frames);self.assertEqual(accepted,f.readings.last_accepted(fixture.METER))
 
     def test_bound_persisted_r3_rejects_mismatched_target_and_bad_guard(self):
         f=self.fixture;fence,decision,done=f.decision();images=f.burst(fence);diag=DiagnosticPair(images[-1],fixture.JPEG)

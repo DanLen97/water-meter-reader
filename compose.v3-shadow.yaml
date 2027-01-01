@@ -5,6 +5,7 @@ services:
       WMR_V3_SHADOW_MANIFEST_SHA256: "${WMR_V3_SHADOW_MANIFEST_SHA256:?Set a trusted V3 shadow manifest SHA-256}"
       WMR_V3_SHADOW_MODEL: "${WMR_V3_SHADOW_MODEL-legacy}"
       WMR_V3_SHADOW_THRESHOLD_PPM: "${WMR_V3_SHADOW_THRESHOLD_PPM-900000}"
+      WMR_V3_SHADOW_PROFILE: "${WMR_V3_SHADOW_PROFILE-uniform}"
     volumes:
       - type: bind
         source: "${WMR_V3_SHADOW_PACKAGE_DIR:?Set the absolute trusted local V3 shadow package path}"

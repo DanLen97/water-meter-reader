@@ -184,17 +184,19 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                     spec=r3.R3Spec('a'*64,config['reference']['digest'],r3.geometry_fingerprint(config),'b'*64,'c'*64)
                     entered=threading.Event();release=threading.Event();shadow_calls=[]
                     class Shadow:
-                        def __init__(self, spec, _, *, threshold_ppm):self.threshold_ppm=threshold_ppm
+                        def __init__(self, spec, _, *, threshold_ppm,profile):self.threshold_ppm=threshold_ppm;self.profile=profile
                         def infer(self,pixels,deadline):
                             shadow_calls.append(len(pixels));entered.set()
                             if not release.wait(5):raise TimeoutError()
                             # Wrong optical prediction clearing 85 but not 90;
                             # independent 97 quality check still rejects one wheel.
                             probs=np.full((8,11),.013,np.float32);probs[:,7]=.87
+                            probs[5:7,:]=.027;probs[5:7,7]=.73
                             known=np.full(8,.99,np.float32);known[7]=.96
-                            return r3.optical_candidates(probs,known,self.threshold_ppm)
+                            return r3.optical_candidates(probs,known,self.threshold_ppm,profile=self.profile)
                         def close(self):release.set()
                     runtime._v3_shadow_digest='a'*64
+                    runtime._v3_shadow_profile='target-6-7-70'
                     with patch.object(r3,'load_spec',return_value=spec),patch.object(r3,'load_artifacts',return_value=(b'synthetic',b'synthetic')),patch.object(r3,'R3Worker',Shadow):
                         try:
                             first = await run([(9,None),(9,None)], 9, provenance=V2_OPERATIONAL_POLICY)
@@ -213,6 +215,10 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(shadow_calls,[r3.RGB_BYTES,r3.RGB_BYTES])
                     self.assertEqual(evidence['frames'][0]['wheels'][0]['candidate'],7)
                     self.assertEqual(evidence['threshold_ppm'],850000)
+                    self.assertEqual(evidence['threshold_profile'],'target-6-7-70')
+                    self.assertEqual(evidence['wheel_thresholds_ppm'],[850000]*5+[700000,700000,850000])
+                    self.assertEqual(evidence['frames'][0]['wheels'][5]['candidate'],7)
+                    self.assertLess(evidence['frames'][0]['wheels'][5]['score_ppm'],850000)
                     self.assertEqual(evidence['schema'],r3.EVIDENCE_SCHEMA)
                     self.assertEqual(evidence['frames'][0]['wheels'][-1]['reason'],'quality_rejected')
                     self.assertEqual(evidence['quality_threshold_ppm'],970000)

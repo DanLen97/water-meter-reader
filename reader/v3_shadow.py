@@ -18,6 +18,9 @@ MODEL_SHA = '91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308'
 MANIFEST_ENV = 'WMR_V3_SHADOW_MANIFEST_SHA256'
 THRESHOLD_ENV = 'WMR_V3_SHADOW_THRESHOLD_PPM'
 MODEL_ENV = 'WMR_V3_SHADOW_MODEL'
+PROFILE_ENV = 'WMR_V3_SHADOW_PROFILE'
+UNIFORM_PROFILE = 'uniform'
+TARGET_6_7_PROFILE = 'target-6-7-70'
 DEFAULT_THRESHOLD_PPM = 900000
 SHADOW_THRESHOLDS_PPM = (850000,900000)
 PACKAGE_DIR = Path('/opt/wmr-v3-shadow-package')
@@ -48,6 +51,22 @@ def configured_threshold_ppm(raw):
 def configured_model(raw):
     if raw is None:return 'legacy'
     return raw if type(raw) is str and raw in ('legacy','r3') else None
+
+
+def configured_profile(raw,model,threshold_ppm):
+    """Strict operator opt-in; incompatible settings disable shadow only."""
+    if raw is None or raw==UNIFORM_PROFILE:return UNIFORM_PROFILE
+    if (type(raw) is str and raw==TARGET_6_7_PROFILE and model=='r3' and threshold_ppm==850000):
+        return TARGET_6_7_PROFILE
+    return None
+
+
+def wheel_thresholds(threshold_ppm,profile=UNIFORM_PROFILE,*,r3=False):
+    if not valid_threshold_ppm(threshold_ppm):raise ValueError('Invalid shadow threshold')
+    if profile==UNIFORM_PROFILE:return (threshold_ppm,)*WHEELS
+    if profile==TARGET_6_7_PROFILE and r3 is True and threshold_ppm==850000:
+        return (850000,850000,850000,850000,850000,700000,700000,850000)
+    raise ValueError('Incompatible shadow optical profile')
 
 
 def load_package(root, digest):
@@ -171,9 +190,11 @@ def frame_evidence(item, config, worker, deadline, *, pixel_builder=input_pixels
             'wheels':[{'exponent':r['exponent'],**result} for r,result in zip(geometry['digits'],results)]}
 
 
-def validate_frames(frames, fence, threshold_ppm=DEFAULT_THRESHOLD_PPM, *, quality_threshold_ppm=None):
+def validate_frames(frames, fence, threshold_ppm=DEFAULT_THRESHOLD_PPM, *, quality_threshold_ppm=None,profile=UNIFORM_PROFILE):
     if (quality_threshold_ppm is not None and (type(quality_threshold_ppm) is not int or quality_threshold_ppm!=970000)):return False
-    if not valid_threshold_ppm(threshold_ppm) or not isinstance(frames,list) or not 1<=len(frames)<=10 or len(frames)!=fence.last_sequence-fence.first_sequence+1:
+    try:thresholds=wheel_thresholds(threshold_ppm,profile,r3=quality_threshold_ppm is not None)
+    except ValueError:return False
+    if not isinstance(frames,list) or not 1<=len(frames)<=10 or len(frames)!=fence.last_sequence-fence.first_sequence+1:
         return False
     exponents=[r.weight_ml for r in fence.layout.regions]
     for i,frame in enumerate(frames):
@@ -186,7 +207,7 @@ def validate_frames(frames, fence, threshold_ppm=DEFAULT_THRESHOLD_PPM, *, quali
             continue
         if reason not in ('complete','incomplete') or len(wheels)!=8 or len(exponents)!=8:return False
         if (reason=='complete')!=all(type(w) is dict and w.get('candidate') is not None for w in wheels):return False
-        for weight,w in zip(exponents,wheels):
+        for weight,w,threshold in zip(exponents,wheels,thresholds):
             keys={'candidate','raw_class','score_ppm','reason','exponent'}
             if quality_threshold_ppm is not None:keys.add('quality_known_ppm')
             if type(w) is not dict or set(w)!=keys:return False
@@ -196,15 +217,15 @@ def validate_frames(frames, fence, threshold_ppm=DEFAULT_THRESHOLD_PPM, *, quali
             if type(exponent) is not int or not -6<=exponent<=12 or 10**(exponent+6)!=weight:return False
             if type(score) is not int or not 0<=score<=1_000_000:return False
             if r=='visible_digit':
-                if type(candidate) is not int or not 0<=candidate<=9 or type(raw) is not int or raw!=candidate or score<threshold_ppm:return False
+                if type(candidate) is not int or not 0<=candidate<=9 or type(raw) is not int or raw!=candidate or score<threshold:return False
                 if quality_threshold_ppm is not None and known<quality_threshold_ppm:return False
             elif r=='unknown_class':
                 if candidate is not None or type(raw) is not int or raw!=10:return False
             elif r=='tied_class':
                 if candidate is not None or raw is not None:return False
             elif r=='below_threshold':
-                if candidate is not None or type(raw) is not int or not 0<=raw<=9 or score>=threshold_ppm:return False
+                if candidate is not None or type(raw) is not int or not 0<=raw<=9 or score>=threshold:return False
             elif r=='quality_rejected':
-                if quality_threshold_ppm is None or candidate is not None or type(raw) is not int or not 0<=raw<=9 or score<threshold_ppm or known>=quality_threshold_ppm:return False
+                if quality_threshold_ppm is None or candidate is not None or type(raw) is not int or not 0<=raw<=9 or score<threshold or known>=quality_threshold_ppm:return False
             else:return False
     return True

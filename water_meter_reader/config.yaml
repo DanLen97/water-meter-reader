@@ -1,5 +1,5 @@
 name: Water Meter Reader
-version: "0.3.1"
+version: "0.4.0"
 slug: water_meter_reader
 description: Local mechanical water-meter diagnostics and conservative reading validation.
 url: https://github.com/DanLen97/water-meter-reader

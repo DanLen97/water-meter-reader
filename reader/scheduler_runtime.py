@@ -404,7 +404,7 @@ _V3_SHADOW_RESERVE=threading.Lock()
 class AcquisitionRuntime:
     def __init__(self,store,readings:ReadingStore,*,capture,recognize,clock:Clock|None=None,sample=system_sample,
                  image_slots:asyncio.Semaphore|None=None,vision_slots:asyncio.Semaphore|None=None,
-                 limits:SchedulerLimits|None=None,grid_wall_ns:Callable[[],int]|None=time.time_ns,v3_shadow_digest=None,v3_shadow_threshold_env=None,v3_shadow_model_env=None):
+                 limits:SchedulerLimits|None=None,grid_wall_ns:Callable[[],int]|None=time.time_ns,v3_shadow_digest=None,v3_shadow_threshold_env=None,v3_shadow_model_env=None,v3_shadow_profile_env=None):
         self.store,self.readings,self.capture_adapter=store,readings,capture
         self._recognize_lock=threading.RLock()
         self._recognize,self._recognize_epoch=recognize,0
@@ -416,10 +416,11 @@ class AcquisitionRuntime:
         self.learning=LearningStore(store)
         self._learning_stop=threading.Event()
         self._learning_idle=threading.Event();self._learning_idle.set()
-        from .v3_shadow import configured_threshold_ppm,configured_model
+        from .v3_shadow import configured_threshold_ppm,configured_model,configured_profile
         self._v3_shadow_threshold_ppm=configured_threshold_ppm(v3_shadow_threshold_env)
         self._v3_shadow_model=configured_model(v3_shadow_model_env)
-        self._v3_shadow_digest=v3_shadow_digest if self._v3_shadow_threshold_ppm is not None and self._v3_shadow_model is not None else None
+        self._v3_shadow_profile=configured_profile(v3_shadow_profile_env,self._v3_shadow_model,self._v3_shadow_threshold_ppm)
+        self._v3_shadow_digest=v3_shadow_digest if (self._v3_shadow_threshold_ppm is not None and self._v3_shadow_model is not None and self._v3_shadow_profile is not None) else None
         self._v3_shadow_r3_spec=None
         self._v3_shadow_stop=threading.Event()
         self._v3_shadow_idle=threading.Event();self._v3_shadow_idle.set()
@@ -895,7 +896,7 @@ class AcquisitionRuntime:
                     if self._v3_shadow_worker is None:
                         artifacts=r3.load_artifacts(PACKAGE_DIR,spec)
                         if not current():return
-                        self._v3_shadow_worker=r3.R3Worker(spec,artifacts,threshold_ppm=self._v3_shadow_threshold_ppm)
+                        self._v3_shadow_worker=r3.R3Worker(spec,artifacts,threshold_ppm=self._v3_shadow_threshold_ppm,profile=self._v3_shadow_profile)
                 elif self._v3_shadow_model=='legacy' and self._v3_shadow_worker is None:
                     artifact=load_package(PACKAGE_DIR,self._v3_shadow_digest)
                     if not current():return
@@ -907,7 +908,7 @@ class AcquisitionRuntime:
                     frames.append(frame_evidence(item,config,self._v3_shadow_worker,deadline,pixel_builder=pixel_builder))
                 if current():self.readings.append_v3_shadow(prepared.fence,diagnostic,frames,
                     completed_at_ms=completed_at_ms,deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS),allowed=current,
-                    threshold_ppm=self._v3_shadow_threshold_ppm,r3_spec=spec)
+                    threshold_ppm=self._v3_shadow_threshold_ppm,r3_spec=spec,profile=self._v3_shadow_profile)
             except Exception:
                 self._v3_shadow_failed=True
                 if self._v3_shadow_worker is not None:self._v3_shadow_worker.close()

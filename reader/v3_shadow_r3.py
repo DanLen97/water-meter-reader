@@ -19,7 +19,7 @@ from PIL import Image
 from .model_package import canonical_sha, verified_local_bytes
 from .operational_identity import operational_layout_supported
 from .region_crop import confirmed_geometry, crop_region
-from .v3_shadow import canonical_crop, valid_threshold_ppm, DEFAULT_THRESHOLD_PPM, WHEELS
+from .v3_shadow import canonical_crop, wheel_thresholds, UNIFORM_PROFILE, DEFAULT_THRESHOLD_PPM, WHEELS
 from .window_worker import WindowWorker, _restrict_resources, _read_exact, _write_all
 
 PACKAGE_SCHEMA='wmr-v3-target-r3-shadow-package-v1'
@@ -160,18 +160,19 @@ def infer_sessions(digit,guard,rgb):
     return p,known.astype(np.float32)
 
 
-def optical_candidates(p,known,threshold_ppm=DEFAULT_THRESHOLD_PPM):
+def optical_candidates(p,known,threshold_ppm=DEFAULT_THRESHOLD_PPM,*,profile=UNIFORM_PROFILE):
     import numpy as np
-    if (not valid_threshold_ppm(threshold_ppm) or not isinstance(p,np.ndarray) or p.shape!=(WHEELS,11) or p.dtype!=np.float32
+    thresholds=wheel_thresholds(threshold_ppm,profile,r3=True)
+    if (not isinstance(p,np.ndarray) or p.shape!=(WHEELS,11) or p.dtype!=np.float32
             or not isinstance(known,np.ndarray) or known.shape!=(WHEELS,) or known.dtype!=np.float32
             or not np.isfinite(p).all() or not np.isfinite(known).all() or np.any(p<0) or np.any(p>1)
             or np.any(known<0) or np.any(known>1) or not np.allclose(p.sum(axis=1),1,rtol=0,atol=1e-5)):
         raise ValueError('Invalid R3 optical probabilities')
     out=[]
-    for row,k in zip(p,known):
+    for row,k,threshold in zip(p,known,thresholds):
         i=int(row.argmax());score=math.floor(float(row[i])*1_000_000);quality=math.floor(float(k)*1_000_000)
         reason=('unknown_class' if i==10 else 'tied_class' if int(np.sum(row==row[i]))>1 else
-                'below_threshold' if score<threshold_ppm else 'quality_rejected' if quality<QUALITY_THRESHOLD_PPM else 'visible_digit')
+                'below_threshold' if score<threshold else 'quality_rejected' if quality<QUALITY_THRESHOLD_PPM else 'visible_digit')
         out.append({'candidate':i if reason=='visible_digit' else None,'raw_class':i if reason!='tied_class' else None,
                     'score_ppm':score,'quality_known_ppm':quality,'reason':reason})
     return out
@@ -214,9 +215,11 @@ def worker_main():
 
 
 class R3Worker(WindowWorker):
-    def __init__(self,spec,artifacts,*,threshold_ppm=DEFAULT_THRESHOLD_PPM):
-        if type(spec) is not R3Spec or not valid_threshold_ppm(threshold_ppm):raise ValueError('Invalid R3 model settings')
+    def __init__(self,spec,artifacts,*,threshold_ppm=DEFAULT_THRESHOLD_PPM,profile=UNIFORM_PROFILE):
+        if type(spec) is not R3Spec:raise ValueError('Invalid R3 model settings')
+        wheel_thresholds(threshold_ppm,profile,r3=True)
         self.threshold_ppm=threshold_ppm
+        self.profile=profile
         digit,quality=artifacts
         if (type(digit) is not bytes or type(quality) is not bytes or len(digit)!=ARTIFACTS['digit_model.onnx']
                 or len(quality)!=ARTIFACTS['quality_cnn.onnx'] or hashlib.sha256(digit).hexdigest()!=spec.digit_sha256
@@ -230,4 +233,4 @@ class R3Worker(WindowWorker):
         if type(pixels) is not bytes or len(pixels)!=RGB_BYTES:raise ValueError('Bad R3 pixels')
         raw=self._exchange((b'I',pixels),RESULT_FLOATS*4,min(deadline,time.monotonic()+3))
         values=np.frombuffer(raw,dtype='<f4')
-        return optical_candidates(values[:WHEELS*11].reshape(WHEELS,11),values[WHEELS*11:],self.threshold_ppm)
+        return optical_candidates(values[:WHEELS*11].reshape(WHEELS,11),values[WHEELS*11:],self.threshold_ppm,profile=self.profile)

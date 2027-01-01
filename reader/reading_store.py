@@ -1252,9 +1252,9 @@ class ReadingStore:
             # attempt/reading/proof, and no private details are logged.
             return False
 
-    def append_v3_shadow(self,fence,diagnostic,frames,*,completed_at_ms,deadline,allowed,threshold_ppm=900000,r3_spec=None):
+    def append_v3_shadow(self,fence,diagnostic,frames,*,completed_at_ms,deadline,allowed,threshold_ppm=900000,r3_spec=None,profile="uniform"):
         """No mutation to V2 or its retention. Own bounded metadata only."""
-        from .v3_shadow import SCHEMA, MODEL_SHA, MAX_METADATA_BYTES, MAX_TOTAL_BYTES, SHADOW_WRITE_BUDGET_SECONDS, validate_frames
+        from .v3_shadow import SCHEMA, MODEL_SHA, MAX_METADATA_BYTES, MAX_TOTAL_BYTES, SHADOW_WRITE_BUDGET_SECONDS, validate_frames, wheel_thresholds, UNIFORM_PROFILE
         # Never retain the comparatively long native-worker startup budget
         # for the optional SQLite gate or transaction.
         deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS)
@@ -1267,7 +1267,10 @@ class ReadingStore:
                 from .v3_shadow_r3 import R3Spec,QUALITY_THRESHOLD_PPM
                 if type(r3_spec) is not R3Spec or r3_spec.reference_digest!=fence.reference_digest:return False
                 identity=r3_spec.metadata();quality_threshold=QUALITY_THRESHOLD_PPM
-            if not validate_frames(frames,fence,threshold_ppm,quality_threshold_ppm=quality_threshold) or frames[-1]['capture_digest']!=diagnostic.original.digest:return False
+            thresholds=wheel_thresholds(threshold_ppm,profile,r3=r3_spec is not None)
+            if profile!=UNIFORM_PROFILE:
+                identity={**identity,'threshold_profile':profile,'wheel_thresholds_ppm':list(thresholds)}
+            if not validate_frames(frames,fence,threshold_ppm,quality_threshold_ppm=quality_threshold,profile=profile) or frames[-1]['capture_digest']!=diagnostic.original.digest:return False
             meter_id=fence.snapshot.meter_id;observation_id=fence.observation_id
             metadata=json.dumps(dict(**identity,meter_id=meter_id,
                 observation_id=observation_id,calibration_revision=fence.snapshot.calibration_revision,

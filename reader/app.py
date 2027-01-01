@@ -270,7 +270,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                     grid_wall_ns=scheduled_grid_wall_ns,
                     v3_shadow_digest=os.environ.get("WMR_V3_SHADOW_MANIFEST_SHA256") if operational_identity is not None else None,
                     v3_shadow_threshold_env=os.environ.get("WMR_V3_SHADOW_THRESHOLD_PPM"),
-                    v3_shadow_model_env=os.environ.get("WMR_V3_SHADOW_MODEL"))
+                    v3_shadow_model_env=os.environ.get("WMR_V3_SHADOW_MODEL"),
+                    v3_shadow_profile_env=os.environ.get("WMR_V3_SHADOW_PROFILE"))
                 await refresh_runtime()
                 task=asyncio.create_task(runtime.scheduler.run())
                 reconcile_task=asyncio.create_task(reconcile_periodically())
