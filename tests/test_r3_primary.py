@@ -337,6 +337,19 @@ class R3SchedulerTests(unittest.IsolatedAsyncioTestCase):
     async def test_single_mode_real_scheduler_accepts_first_two_and_normal_interval(self):
         await self._exercise(True)
 
+    async def test_learning_retries_transient_optional_write_without_delay_to_acceptance(self):
+        from unittest.mock import patch
+        from reader.learning_store import LearningStore
+        original=LearningStore.collect_burst
+        calls=[]
+        def transient(store,*args,**kwargs):
+            calls.append(True)
+            if len(calls)==1:return False
+            return original(store,*args,**kwargs)
+        with patch.object(LearningStore,'collect_burst',transient):
+            await self._exercise(True)
+        self.assertGreaterEqual(len(calls),2)
+
     async def _exercise(self,direct):
         import asyncio
         from reader.host_clock import HostClockSampler
