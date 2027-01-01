@@ -737,6 +737,12 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         from .learning_export import export_learning
         return await run_in_threadpool(export_learning,store,meter_id)
 
+    @app.get("/api/v1/meters/{meter_id}/learning/export-bursts")
+    async def export_learning_burst_examples(meter_id: str):
+        check_meter_id(meter_id)
+        from .learning_export import export_learning_bursts
+        return await run_in_threadpool(export_learning_bursts, store, meter_id)
+
     @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/v3-shadow")
     async def get_v3_shadow(meter_id:str,observation_id:str):
         check_meter_id(meter_id)

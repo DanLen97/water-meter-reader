@@ -98,6 +98,8 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
             reference = await fetch_jpeg(source, policy)
             store.create_setup(METER, "Synthetic release", SOURCE, 0, reference,
                                {"quarter_turns": 0, "fine_millidegrees": 0}, REGIONS, [], OP)
+            from reader.learning_store import LearningStore
+            learning=LearningStore(store);learning.configure(METER,0,True)
             settings = MqttSettingsStore(database, policy=LOOPBACK_POLICY)
             settings.initialize()
             settings.patch(0, {"url": f"mqtt://127.0.0.1:{broker.server_address[1]}", "enabled": True})
@@ -212,6 +214,11 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                     evidence=readings.v3_shadow(METER,first.observation_id)
                     self.assertIsNotNone(evidence)
                     self.assertEqual(len(evidence['frames']),2)
+                    first_examples=[e for e in learning.snapshot(METER)['examples'] if e.get('observation_id')==first.observation_id]
+                    self.assertEqual(len(first_examples),2)
+                    with store.connect() as db:
+                        pinned=db.execute('SELECT shadow_metadata FROM learning_bursts WHERE observation_id=?',(first.observation_id,)).fetchone()
+                        self.assertEqual(json.loads(pinned[0]),evidence)
                     self.assertEqual(shadow_calls,[r3.RGB_BYTES,r3.RGB_BYTES])
                     self.assertEqual(evidence['frames'][0]['wheels'][0]['candidate'],7)
                     self.assertEqual(evidence['threshold_ppm'],850000)

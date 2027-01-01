@@ -9,71 +9,79 @@ acquisition separately. No training or automatic model upgrade runs on Reader.
 ## Collection and storage
 
 Only a newly recorded attempt with an existing retained original JPEG is eligible.
-One actual original (at most the last captured frame of the attempt) is retained;
-there are no additional camera requests or reconstructed images. Collection
+All actual original JPEGs already captured in that acquisition are retained
+atomically as one group, or none is retained. A failed acquisition can yield an
+explicit shorter actual prefix; expected and actual frame counts distinguish it
+from a complete group. Identical original bytes within a group remain distinct
+capture sequences, never evidence of independent measurements. No additional
+camera requests, reconstructed images, or fabricated times are used. Collection
 captures the enabled setting revision before acquisition, then independently
 checks that the same setting, configuration, acquisition/calibration identity,
-and exact original still exist after the mandatory reading transaction commits.
-A paused, re-enabled, replaced or pruned parent is not copied. The separate
-process-wide nonwaiting daemon (one reserve, one-second optional deadline, no
-queue) can skip if busy; it never gates accepted reading, next schedule or MQTT.
-The learning and digit-detail workers serialize only their optional SQLite
-write transactions through a deadline-bounded gate; neither waits for the
-mandatory writer, and rendering, recognition and the scheduler stay independent.
+and exact last original still exist after the mandatory reading transaction
+commits. A paused, re-enabled, replaced or pruned parent is not copied. The
+separate process-wide nonwaiting daemon (one reserve, one-second optional
+deadline, no queue) can skip if busy; it never gates accepted reading, next
+schedule or MQTT. Optional SQLite writes serialize through a deadline-bounded
+gate, never waiting on a busy mandatory SQLite writer.
 
-The queue retains difficult/rejected/provisional/failed/context-assisted
-attempts and up to 40 distinct normal accepted cumulative totals per meter.
-Exact original SHA-256 and attempt identities are deduplicated per meter.
-For new images with verified aligned eight-roller geometry, a private, fixed
-RGB comparison signature is computed from each actual configured roller of the
-same last frame, not from the OCR result or full camera image. Only images with
-very similar **every** roller and local pixel block, the exact capture geometry
-and acquisition identity, and the same attempt status/reason are suppressed.
-The absolute RGB comparison uses a per-roller/channel mean of at most 3.25,
-local 4x4 pixel block/channel mean of at most 8 and maximum pixel/channel
-change of at most 35 (all from 0 to 255); no OCR confidence is consulted.
-A changed digit/transition, significant illumination or local reflection remains
-a distinct sample. No labels are inferred or transferred to another image, and
-ordinary diagnostics are not filtered. Unavailable/mismatched alignment or
-unsupported geometry leaves existing collection behavior unchanged. The new
-schema v18 metadata is additive, not exported, never backfilled; existing
-pending/confirmed photos and labels remain untouched. Fixed signatures use at
-most 6 MiB total; at that cap, new images continue without a signature.
-The learning queue is capped at 200 examples per meter and 64 MiB total original
-JPEG bytes across meters; full or insufficient budget skips a new example, with
-no silent eviction, even if the existing examples are pending. Existing ordinary
-diagnostic retention remains unchanged. Learning copies survive ordinary history
-pruning; explicit example deletion or confirmed meter deletion removes them.
-A setting toggle does not delete prior learning examples. Schema v12 is additive
-and does not backfill images.
+The queue retains difficult/rejected/provisional/failed/context-assisted groups
+and up to 40 distinct normal accepted cumulative totals per meter (one normal
+representative on the last actual image per group). Exact ordered digest tuples
+are deduplicated **between** groups of matching acquisition/configuration and
+outcome, never by dropping an individual capture. For verified aligned
+eight-roller geometry, a private fixed RGB signature is computed independently
+for each actual capture from already-retained bounded aligned images. No
+extra aligned frame copies or alignment reruns are performed. Near similarity
+can suppress a group only if **every ordered frame** is comparable to the same
+position in an existing group with the same actual/expected count, geometry,
+acquisition identity and status/reason. Missing signatures, changed earlier
+frames or differing counts preserve the group. The comparator checks every
+roller and local pixel block: per-roller/channel mean at most 3.25, local 4x4
+pixel block/channel mean at most 8 and maximum pixel/channel change at most 35
+(all 0–255). No OCR confidence is consulted. Signature sets are stored only
+when complete and within the existing 512-signature (6 MiB) global cap;
+otherwise the group is retained without near deduplication. No labels are
+inferred/transferred, and ordinary diagnostics are not filtered.
 
-Only the original JPEG, exact digest/dimensions, capture sequence and actual
-host timestamp (with clock-verification flag), completed attempt time and
-bounded reason, source attempt identity, explicit acquisition/calibration hashes
-and the whitelisted captured display geometry are stored. Geometry contains
-reference digest/dimensions, orientation, digit/dial geometry and exact region
-weights/resolution; no source URL, credentials, meter name or operation state.
-The raw suggestion, when available, is from the exact complete native accepted
-last-image candidate or an existing exact-pair optical hint; it is not a label
-or an acceptance claim. Context-supported and absent-last-center evidence do
-not become automatic suggestions. Every example begins pending with no label.
+Schema v19 transactionally preserves all existing single-image examples and
+human labels, without backfilling fake groups. Each new complete or partial group
+has distinct per-capture image identity and status. Retention remains capped at
+200 images per meter and 64 MiB total original JPEG bytes across meters. A
+bounded independent metadata allowance (16 MiB including reserved shadow
+metadata) also applies. Insufficient capacity skips the **whole** new group,
+with no silent eviction. Learning copies survive ordinary history pruning;
+explicit example deletion removes that original and its raw evidence, and
+removing the final image of the group removes its parent replay metadata and
+pinned shadow. Explicit meter deletion removes associated data. A setting
+toggle does not delete prior learning examples.
 
-On eight supported V2 rollers an additional editable `suggested_display` mask
-preserves the actual last retained frame's uniquely assigned visible majority
-classes (raw score strictly above 0.5 and center presence at least 0.75).
-Missing, tied, unknown, ambiguous, invalid-offset or unassigned positions are
-represented by a question mark; no digit is borrowed from another capture,
-a prior reading or a fused/assisted accepted reading. Weak visible classes
-remain unconfirmed. This mask is not a validated raw value or human label and
-cannot be used as a partial confirmation. Existing exact per-image
-`suggested_raw_m3` semantics are unchanged. Only the displayed exact capture
-is used to produce the optical mask; the mask is retained with the learning copy after ordinary diagnostic
-pruning. Schema v14 adds this nullable field; existing pending examples can
-derive it only at upgrade from exact same-meter/observation/capture sequence
-and digest plus matching calibration/acquisition identities and captured
-place geometry in still-retained last-frame metadata. No label is changed;
-without trustworthy metadata the mask stays null. Legacy derivation is also
-skipped entirely if more than 500 candidate retained pairs are present.
+Each new group stores only the exact existing capture sequence/digest/dimensions,
+actual UTC and monotonic sample plus per-sample verification, actual attempt
+start/completion, whole-attempt clock qualification when evaluated (otherwise
+null), opaque clock session or null, bounded attempt reason/status, actual
+pre-attempt confirmed state/watermark/previous accepted digests, policy limits,
+and whitelisted acquisition/calibration identities. Missing contextual proofs
+are explicit; this is **replay-oriented evidence, not proof of a fully
+reproducible native decision**. Geometry contains reference digest/dimensions,
+orientation, digit/dial geometry and exact region weights/resolution; no source
+URL, credentials, meter name or whole operation configuration is stored. Raw V2
+optical metadata for each actual frame is retained when valid, without rendering
+or borrowing from a different frame. If an exact independent V3/R3 shadow
+result is retained, either transaction order pins it into the learning group;
+otherwise it remains null. Ordinary diagnostic expiry cannot remove a pinned
+result.
+
+The raw suggestion, when available, comes only from the exact complete native
+accepted last-image candidate or an existing exact-pair optical hint; it is not
+a label or acceptance claim. Context-supported and absent-last-center evidence
+do not become automatic suggestions. On eight supported V2 rollers an additional
+editable `suggested_display` mask preserves each exact frame's uniquely assigned
+visible majority classes (raw score strictly above 0.5 and center presence at
+least 0.75). Missing, tied, unknown, ambiguous, invalid-offset or unassigned
+positions remain question marks; no digit is borrowed from another capture or
+fused accepted reading. Weak visible classes remain unconfirmed. Every image
+begins pending with no label, and no label transfers to another capture.
+Legacy nullable optical masks are unchanged; no backfill of burst evidence.
 
 ## Review and export
 
@@ -84,8 +92,8 @@ Marking uncertain clears the label. Settings and each example have independent
 revision/CAS checks. Example deletion requires confirmation and revision;
 the **Delete all photos** action explicitly confirms all retained training images
 for the selected meter (confirmed, pending, uncertain), regardless of the list
-filter. The dialog displays the total and counts by status and warns that pending
-and uncertain images are not included in the ZIP export. The complete set of IDs
+filter. The dialog displays the total and counts by status and explains that pending and uncertain images are excluded from the confirmed-only
+ZIP but can be included via the separate explicit burst export. The complete set of IDs
 and revisions is compared atomically with the database; added, deleted, or
 relabeled examples cause a conflict without deleting anything. New examples may
 still be collected after deletion if collection is enabled. No measurement
@@ -111,12 +119,45 @@ Download never deletes, marks exported or edits examples. It contains private
 images: handle it locally and share only with explicit owner authorization.
 Training, dataset split and model publication are intentionally separate work.
 
+### Complete acquisition-burst archive (explicit, schema 2)
+
+The existing **confirmed-only** ZIP remains available without changes to its
+schema-1 manifest or confirmation rules. A separate **burst ZIP** contains every
+retained original image of newly collected acquisition bursts, **including
+unreviewed and uncertain images**. Those images have explicit `status` and
+`label_m3: null`; no label is taken from a neighboring image or accepted reading.
+Legacy single-image records without complete-burst metadata do not appear in the
+burst ZIP, but still appear in the confirmed-only archive if explicitly labeled.
+
+The private download `water-meter-learning-bursts.zip` contains original JPEGs
+under `images/<example_id>.jpg` and `manifest.jsonl`, with one schema-version-2
+record per acquisition attempt. Each record has `burst` (immutable replay
+metadata with exact captured frames and timestamps), `geometry`, `shadow` (the
+validated independent shadow result, or `null`), and `frames` (retained images,
+their individual review state and labels, image checksums, exact sequence as a
+decimal string, and validated per-image raw recognition metadata or `null`).
+`burst.expected_count`, `burst.actual_count`, `retained_count` and `missing_indices`
+distinguish a failed/incomplete acquisition from photos removed later. No new
+images, timestamps or labels are fabricated. The historical capture metadata
+identifies actual original frames even when an image was subsequently deleted;
+no JPEG or separate raw frame evidence is returned for a deleted example.
+Duplicate original bytes within one burst may represent distinct actual capture
+sequences, **not evidence of independent measurements**. Replay metadata is not
+proof of a fully reproducible native decision; missing context is explicit.
+
+This explicit archive has the same local authorization and one concurrent-export
+reserve as the confirmed-only ZIP. It is built in a private temporary file and
+validated before a response begins: bounded to 64 MiB image bytes, 12 MiB
+manifest, and 128 KiB ZIP overhead. A changed label, removed/added example, or
+late shadow result during assembly causes a retryable export failure instead of
+mixing snapshots. Download never changes the queue or measurement history.
+
 ## Training data review
 
 The German UI is named **Trainingsdaten**, the English UI **Training data**.
 For examples without a complete optical raw suggestion, the list can provide
 a separate, display-only fallback from the most recent *earlier* retained
-accepted raw reading for the same meter and capture revisions. This uses the
+accepted raw reading for the same meter and capture revisions from a strictly earlier attempt. This uses the
 raw display, not the cumulative total, never future measurements or manual
 baselines. The fallback is not persisted as optical evidence or exported as
 a label. The editor keeps known optical digits, fills unknown positions from
@@ -136,7 +177,8 @@ authoritative refreshed snapshot, the next pending example opens automatically.
 - POST /api/v1/meters/{id}/learning/delete-confirmed — legacy confirmed-only exact list examples [{id,expected_revision}], confirm_delete true
 - GET /api/v1/meters/{id}/learning/examples/{example_id}/image — same-meter original JPEG
 - GET /api/v1/meters/{id}/learning/examples/{example_id}/preview — captured geometry crop, or 404 for original fallback
-- GET /api/v1/meters/{id}/learning/export — confirmed originals and manifest ZIP
+- GET /api/v1/meters/{id}/learning/export — confirmed originals and schema-1 manifest ZIP
+- GET /api/v1/meters/{id}/learning/export-bursts — explicit schema-2 grouped acquisition ZIP, including pending and uncertain images
 
 Existing local/HA ingress access, Host and mutation protections apply; all responses
 are no-store. No example is a reading or a Home Assistant measurement.

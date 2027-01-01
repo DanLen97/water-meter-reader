@@ -1295,6 +1295,12 @@ class ReadingStore:
                 total=db.execute('SELECT COALESCE(SUM(length(CAST(metadata AS BLOB))),0) FROM reading_v3_shadow').fetchone()[0]
                 if total+len(metadata.encode('utf-8'))>MAX_TOTAL_BYTES or not current():return False
                 db.execute('INSERT INTO reading_v3_shadow(observation_id,metadata) VALUES(?,?)',(observation_id,metadata))
+                # Same transaction: pin only if an exact opt-in learning
+                # burst already exists. The collector handles reversed order.
+                try:
+                    from .learning_burst import pin_burst_shadow
+                    pin_burst_shadow(db,meter_id,observation_id,metadata)
+                except Exception:pass
                 if not current():db.rollback();return False
                 db.commit();return True
         except Exception:

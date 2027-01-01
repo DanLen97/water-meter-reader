@@ -134,5 +134,5 @@ class LearningVisualTests(unittest.TestCase):
         self.assertEqual(self.learning.snapshot(METER),before)
         self.assertEqual(self.learning.image(METER,e['id']),record[2])
         with self.fixture.store.connect() as db:
-            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],18)
+            self.assertEqual(db.execute('PRAGMA user_version').fetchone()[0],19)
             self.assertIsNone(db.execute('SELECT visual_signature_v1 FROM learning_examples').fetchone()[0])

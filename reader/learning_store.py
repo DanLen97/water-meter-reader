@@ -143,18 +143,18 @@ def _score_ppm(value):
     return math.floor(value*1_000_000) if type(value) in (float,int) and math.isfinite(value) and 0<=value<=1 else None
 
 
-def _captured_mask(document,fence,pending,original,sequence):
-    """Only original last-frame matched V2 observations, never fused evidence.
+def _captured_mask(document,fence,pending,original,sequence,*,allow_nonlast=False):
+    """Only matched same-frame V2 optical observations, never fused evidence.
 
-    The scheduler passes the tiny pending observation reference after commit,
-    without retaining its aligned pixels in the learning worker.
+    Legacy collection uses only the last frame; complete groups permit every
+    actual position independently. No aligned pixels enter the mask logic.
     """
     from .digit_evidence import PendingDigitEvidence
     from .window_model import WindowDiagnosticObservation
     places=_roller_places(document)
     if (places is None or type(pending) is not PendingDigitEvidence or pending.aligned is not True
             or pending.alignment_reason!="aligned" or pending.capture_digest!=original.digest
-            or pending.sequence!=sequence or sequence!=fence.last_sequence
+            or pending.sequence!=sequence or (not allow_nonlast and sequence!=fence.last_sequence)
             or tuple((r.id,r.weight_ml,r.kind) for r in fence.layout.regions)!=
             tuple((rid,10**(exponent+6),"roller") for rid,exponent in places)
             or type(pending.observed) is not tuple or len(pending.observed)!=8):return None
@@ -246,8 +246,8 @@ def migrate_learning_display(db):
             db.execute("UPDATE learning_examples SET suggested_display=? WHERE id=?",(mask,row["id"]))
 
 
-def learning_visual_signature(document, config, fence, pending, original, sequence):
-    """Derived only from the actual same, verified aligned last capture.
+def learning_visual_signature(document, config, fence, pending, original, sequence,*,allow_nonlast=False):
+    """Derived only from the actual same, verified aligned capture.
 
     No alignment rerun, image fetch or label inference. An unsupported,
     unavailable, or oversized frame does not participate in near deduplication.
@@ -257,7 +257,7 @@ def learning_visual_signature(document, config, fence, pending, original, sequen
     places=_roller_places(document)
     if (places is None or type(pending) is not PendingDigitEvidence or pending.aligned is not True
             or pending.alignment_reason!="aligned" or pending.capture_digest!=original.digest
-            or pending.sequence!=sequence or sequence!=fence.last_sequence
+            or pending.sequence!=sequence or (not allow_nonlast and sequence!=fence.last_sequence)
             or tuple((r.id,r.weight_ml,r.kind) for r in fence.layout.regions)!=
                 tuple((rid,10**(exponent+6),"roller") for rid,exponent in places)):
         return None
@@ -373,8 +373,71 @@ def create_learning_tables(db):
     db.execute("CREATE INDEX IF NOT EXISTS learning_normal ON learning_examples(meter_id,normal_total_ml)")
 
 
+
+def migrate_learning_bursts(db):
+    """v18 -> v19: transactionally preserve old examples/labels and image bytes."""
+    db.execute("""CREATE TABLE IF NOT EXISTS learning_bursts(
+        meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+        observation_id TEXT NOT NULL,
+        metadata TEXT NOT NULL CHECK(typeof(metadata)='text' AND length(CAST(metadata AS BLOB)) BETWEEN 1 AND 16384),
+        shadow_metadata TEXT CHECK(shadow_metadata IS NULL OR (typeof(shadow_metadata)='text' AND length(CAST(shadow_metadata AS BLOB)) BETWEEN 1 AND 16384)),
+        PRIMARY KEY(meter_id,observation_id))""")
+    if 'burst_index' not in {r[1] for r in db.execute('PRAGMA table_info(learning_examples)')}:
+        db.execute("""CREATE TABLE learning_examples_v19(
+            id TEXT PRIMARY KEY, meter_id TEXT NOT NULL REFERENCES meters(id) ON DELETE CASCADE,
+            revision INTEGER NOT NULL DEFAULT 0 CHECK(revision>=0),
+            status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','confirmed','uncertain')),
+            label_ml INTEGER CHECK(label_ml>=0),
+            suggested_ml INTEGER CHECK(suggested_ml>=0),
+            suggested_display TEXT CHECK(suggested_display IS NULL OR length(suggested_display) BETWEEN 1 AND 20),
+            resolution_ml INTEGER NOT NULL CHECK(resolution_ml>0),
+            observation_id TEXT NOT NULL, attempt_status TEXT NOT NULL CHECK(attempt_status IN ('accepted','rejected','provisional','failed')),
+            attempt_reason TEXT NOT NULL CHECK(length(attempt_reason) BETWEEN 1 AND 64),
+            attempt_completed_at_ms INTEGER NOT NULL CHECK(attempt_completed_at_ms>=0),
+            capture_sequence INTEGER NOT NULL CHECK(capture_sequence>0),
+            capture_observed_at_ms INTEGER NOT NULL CHECK(capture_observed_at_ms>=0),
+            capture_clock_verified INTEGER NOT NULL CHECK(capture_clock_verified IN (0,1)),
+            sha256 TEXT NOT NULL CHECK(length(sha256)=64), width INTEGER NOT NULL CHECK(width BETWEEN 1 AND 4096),
+            height INTEGER NOT NULL CHECK(height BETWEEN 1 AND 4096),
+            image BLOB NOT NULL, image_bytes INTEGER NOT NULL CHECK(image_bytes=length(image) AND image_bytes BETWEEN 1 AND 5242880),
+            calibration_revision TEXT NOT NULL CHECK(length(calibration_revision)=64),
+            acquisition_revision TEXT NOT NULL CHECK(length(acquisition_revision)=64),
+            geometry TEXT NOT NULL CHECK(length(geometry)<=8192),
+            provenance TEXT CHECK(provenance IS NULL OR length(provenance)<=128),
+            normal_total_ml INTEGER CHECK(normal_total_ml>=0),
+            visual_signature_v1 BLOB CHECK(visual_signature_v1 IS NULL OR (typeof(visual_signature_v1)='blob' AND length(visual_signature_v1)=12288)),
+            burst_index INTEGER, burst_expected_count INTEGER, burst_actual_count INTEGER,
+            raw_metadata TEXT CHECK(raw_metadata IS NULL OR (typeof(raw_metadata)='text' AND length(CAST(raw_metadata AS BLOB)) BETWEEN 1 AND 8192)),
+            CHECK((burst_index IS NULL AND burst_expected_count IS NULL AND burst_actual_count IS NULL AND raw_metadata IS NULL)
+               OR (typeof(burst_index)='integer' AND typeof(burst_expected_count)='integer' AND typeof(burst_actual_count)='integer'
+                 AND burst_expected_count BETWEEN 2 AND 10 AND burst_actual_count BETWEEN 1 AND burst_expected_count
+                 AND burst_index BETWEEN 0 AND burst_actual_count-1)),
+            CHECK((status='confirmed')=(label_ml IS NOT NULL)),
+            UNIQUE(meter_id,observation_id,capture_sequence), UNIQUE(meter_id,observation_id,burst_index))""")
+        columns="""id,meter_id,revision,status,label_ml,suggested_ml,suggested_display,resolution_ml,observation_id,
+            attempt_status,attempt_reason,attempt_completed_at_ms,capture_sequence,capture_observed_at_ms,capture_clock_verified,
+            sha256,width,height,image,image_bytes,calibration_revision,acquisition_revision,geometry,provenance,normal_total_ml,visual_signature_v1"""
+        db.execute(f"INSERT INTO learning_examples_v19({columns}) SELECT {columns} FROM learning_examples")
+        db.execute("DROP TABLE learning_examples")
+        db.execute("ALTER TABLE learning_examples_v19 RENAME TO learning_examples")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_meter ON learning_examples(meter_id,attempt_completed_at_ms DESC)")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_bytes ON learning_examples(image_bytes)")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_normal ON learning_examples(meter_id,normal_total_ml)")
+    db.execute("CREATE INDEX IF NOT EXISTS learning_sha ON learning_examples(meter_id,sha256)")
+    db.execute("""CREATE INDEX IF NOT EXISTS learning_visual_v1 ON learning_examples(
+        meter_id,calibration_revision,acquisition_revision,attempt_status,attempt_reason)
+        WHERE visual_signature_v1 IS NOT NULL""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS learning_burst_parent BEFORE INSERT ON learning_examples
+        WHEN NEW.burst_index IS NOT NULL AND NOT EXISTS(SELECT 1 FROM learning_bursts b WHERE b.meter_id=NEW.meter_id AND b.observation_id=NEW.observation_id)
+        BEGIN SELECT RAISE(ABORT,'Learning burst parent missing'); END""")
+    db.execute("""CREATE TRIGGER IF NOT EXISTS learning_burst_cleanup AFTER DELETE ON learning_examples
+        WHEN OLD.burst_index IS NOT NULL AND NOT EXISTS(SELECT 1 FROM learning_examples e
+            WHERE e.meter_id=OLD.meter_id AND e.observation_id=OLD.observation_id AND e.burst_index IS NOT NULL)
+        BEGIN DELETE FROM learning_bursts WHERE meter_id=OLD.meter_id AND observation_id=OLD.observation_id; END""")
+
 _FIELDS="""id,status,revision,attempt_status,attempt_reason,attempt_completed_at_ms,
-           sha256,width,height,suggested_ml,suggested_display,label_ml,resolution_ml"""
+           sha256,width,height,suggested_ml,suggested_display,label_ml,resolution_ml,
+           observation_id,capture_sequence,burst_index,burst_expected_count,burst_actual_count"""
 
 
 def example_dto(row):
@@ -386,12 +449,15 @@ def example_dto(row):
     fallback = ({"previous_raw_m3":format_m3(row["previous_raw_ml"]),
                  "previous_reading_at_ms":row["previous_reading_at_ms"]}
                 if "previous_raw_ml" in row.keys() else {})
+    burst=({"observation_id":row["observation_id"],"capture_sequence":str(row["capture_sequence"]),
+            "burst_index":row["burst_index"],"burst_expected_count":row["burst_expected_count"],
+            "burst_actual_count":row["burst_actual_count"]} if "burst_index" in row.keys() and row["burst_index"] is not None else {})
     return {"id":row["id"],"status":row["status"],"revision":row["revision"],
             "attempt_status":row["attempt_status"],"attempt_reason":row["attempt_reason"],
             "attempt_completed_at_ms":row["attempt_completed_at_ms"],"sha256":row["sha256"],
             "width":row["width"],"height":row["height"],"suggested_raw_m3":format_m3(row["suggested_ml"]),
             "suggested_display":display,
-            "label_m3":format_m3(row["label_ml"]),"resolution_m3":format_m3(row["resolution_ml"]),**fallback}
+            "label_m3":format_m3(row["label_ml"]),"resolution_m3":format_m3(row["resolution_ml"]),**fallback,**burst}
 
 
 class LearningStore:
@@ -421,13 +487,14 @@ class LearningStore:
             # Only an actual earlier accepted observation for this exact meter
             # and capture configuration may be suggested; never a future value,
             # manual baseline, cumulative rollover total, or other meter.
-            rows=db.execute(f"""SELECT {_FIELDS},h.raw_ml AS previous_raw_ml,
+            rows=db.execute(f"""SELECT {",".join("l."+field.strip() for field in _FIELDS.split(","))},h.raw_ml AS previous_raw_ml,
                 h.observed_at_ms AS previous_reading_at_ms FROM learning_examples l
                 LEFT JOIN accepted_history h ON h.observation_id=(
                     SELECT p.observation_id FROM accepted_history p
                     WHERE p.meter_id=l.meter_id AND l.suggested_ml IS NULL AND l.status!='confirmed'
                     AND p.calibration_revision=l.calibration_revision
                     AND p.acquisition_revision=l.acquisition_revision
+                    AND p.observation_id!=l.observation_id
                     AND p.capture_sequence<l.capture_sequence
                     AND p.observed_at_ms<=l.capture_observed_at_ms
                     AND p.raw_ml%l.resolution_ml=0
@@ -648,7 +715,7 @@ class LearningStore:
                     candidates=db.execute("""SELECT visual_signature_v1 FROM learning_examples
                         WHERE meter_id=? AND calibration_revision=? AND acquisition_revision=?
                           AND attempt_status=? AND attempt_reason=? AND geometry=?
-                          AND visual_signature_v1 IS NOT NULL AND typeof(visual_signature_v1)='blob'
+                          AND burst_index IS NULL AND visual_signature_v1 IS NOT NULL AND typeof(visual_signature_v1)='blob'
                           AND length(visual_signature_v1)=? LIMIT ?""",
                         (meter,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
                          parent["status"],parent["reason"],geometry,VISUAL_SIGNATURE_BYTES,MAX_METER_COUNT))
@@ -681,3 +748,170 @@ class LearningStore:
             # Optional learning never affects mandatory measurement, schedule,
             # logs, or publication. Busy/expired/pruned/malformed inputs skip.
             return False
+
+
+    def collect_burst(self,fence,config,token,observations,*,started,completed,policy,clock_qualified,
+                      deadline,allowed=lambda:True,pending=()):
+        """Atomically retain all actual captured frames or none, after V2 commit."""
+        from dataclasses import replace
+        from .scheduler_runtime import _Observation,ClockSample
+        from .reading_store import AttemptFence,_context,_event
+        from .configuration import configuration_record,load_state,reference_meta
+        from .digit_evidence import PendingDigitEvidence,capture_digit_evidence,CapturedDigitEvidence
+        from .learning_burst import (build_burst,parse_burst,parse_burst_raw,parse_burst_shadow,
+            MAX_SHADOW_METADATA_BYTES,MAX_BURST_COUNT)
+        # Reserve one independent bounded metadata allowance per retained group,
+        # including a future V3 shadow pin. No later pin competes for that space.
+        MAX_GROUP_METADATA_TOTAL=16*1024*1024
+        deadline=min(deadline,time.monotonic()+1.0)
+        def current():return time.monotonic()<deadline and allowed()
+        try:
+            if (not revision(token) or type(fence) is not AttemptFence or type(observations) is not tuple
+                    or not 1<=len(observations)<=MAX_BURST_COUNT or len(observations)>fence.last_sequence-fence.first_sequence+1
+                    or type(started) is not ClockSample or type(completed) is not ClockSample
+                    or (clock_qualified is not None and type(clock_qualified) is not bool) or not current()):return False
+            # The scheduler has independently verified every JPEG. Revalidate
+            # exact retained bytes sequentially, including repeated captures;
+            # a duplicate is not evidence of independence but is still a frame.
+            verified={};size=0
+            for i,obs in enumerate(observations):
+                if (not current() or type(obs) is not _Observation or type(obs.sample) is not ClockSample
+                        or type(obs.image) is not VerifiedJpeg or obs.sequence!=fence.first_sequence+i):return False
+                previous=verified.get(obs.image.digest)
+                if previous is not None:
+                    if previous!=obs.image:return False
+                elif verify_jpeg(obs.image.data)!=obs.image:return False
+                verified[obs.image.digest]=obs.image;size+=len(obs.image.data)
+            if size>MAX_TOTAL_BYTES or not current():return False
+            last=observations[-1];geometry=geometry_snapshot(config);document=parse_geometry(geometry)
+            resolution=parse_m3(document['resolution_m3'])
+            if (resolution!=fence.layout.resolution_ml or document['reference']['digest']!=fence.reference_digest
+                    or config['revision']!=fence.generation or config['geometry_revision']!=fence.geometry_revision):return False
+            # Match optional raw metadata to its own image only. Never copy a
+            # class, score, suggestion or aligned buffer from another frame.
+            matched={}
+            for item in pending:
+                if type(item) is PendingDigitEvidence and integer(item.sequence,fence.first_sequence,last.sequence):
+                    if item.sequence in matched:return False
+                    if item.capture_digest!=observations[item.sequence-fence.first_sequence].image.digest:return False
+                    matched[item.sequence]=item
+            raw=[];displays=[];visuals=[]
+            for obs in observations:
+                if not current():return False
+                item=matched.get(obs.sequence)
+                try:display=_captured_mask(document,fence,item,obs.image,obs.sequence,allow_nonlast=True)
+                except Exception:display=None
+                displays.append(display)
+                try:
+                    evidence=capture_digit_evidence(fence,config,replace(item,aligned_image=None),deadline) if item is not None else None
+                    raw.append(evidence.metadata if type(evidence) is CapturedDigitEvidence and evidence.sheet is None else None)
+                except Exception:raw.append(None)
+                try:visuals.append(learning_visual_signature(document,config,fence,item,obs.image,obs.sequence,allow_nonlast=True))
+                except Exception:visuals.append(None)
+            # Missing or incomparable alignment never suppresses a burst.
+            # Store complete ordered signature sets or no set at all.
+            if not all(type(v) is bytes and len(v)==VISUAL_SIGNATURE_BYTES for v in visuals):visuals=[None]*len(observations)
+            matched.clear();pending=();item=None
+            if not current():return False
+            meter=fence.snapshot.meter_id;observation_id=fence.observation_id
+            with self.store.optional_write(deadline,current) as db:
+                if db is None:return False
+                enabled,rev=self._setting(db,meter)
+                if not enabled or rev!=token:return False
+                context=_context(db,meter,fence.generation,fence.layout.capacity_ml)
+                if (context.layout!=fence.layout or context.acquisition_revision!=fence.snapshot.acquisition_revision
+                        or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
+                        or context.manual_event_id!=fence.manual_event_id or context.geometry_revision!=fence.geometry_revision):return False
+                meter_row=db.execute('SELECT * FROM meters WHERE id=?',(meter,)).fetchone()
+                if (meter_row is None or geometry_snapshot(configuration_record(db,meter_row,load_state(db,meter),reference_meta(db,meter)))!=geometry):return False
+                parent=db.execute("""SELECT a.status,a.reason,a.completed_at_ms,d.optical_hint_ml FROM reading_attempts a
+                    JOIN reading_diagnostics d USING(observation_id) WHERE a.meter_id=? AND a.observation_id=? AND d.original=?""",
+                    (meter,observation_id,last.image.data)).fetchone()
+                if (parent is None or parent['completed_at_ms']!=completed.utc_ms or parent['reason'] not in LEARNING_REASONS or not current()):return False
+                if db.execute('SELECT 1 FROM learning_examples WHERE meter_id=? AND observation_id=?',(meter,observation_id)).fetchone():return False
+                _,usage=self._usage(db,meter)
+                if (usage['meter_count']+len(observations)>MAX_METER_COUNT or usage['total_image_bytes']+size>MAX_TOTAL_BYTES):return False
+                event=_event(db.execute('SELECT * FROM accepted_history WHERE meter_id=? AND observation_id=?',(meter,observation_id)).fetchone())
+                suggestion=None;policy_id=None;normal=None
+                if parent['status']=='accepted':
+                    if (event is None or event.calibration_revision!=fence.snapshot.calibration_revision
+                            or event.acquisition_revision!=fence.snapshot.acquisition_revision):return False
+                    policy_id=next((p.policy_id for p in POLICIES if event.provenance==p.serialized),None)
+                    if policy_id not in (V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id,V2_BOOTSTRAP_POLICY.policy_id):
+                        normal=event.total_ml
+                        count,duplicate=db.execute('SELECT count(*),coalesce(sum(normal_total_ml=?),0) FROM learning_examples WHERE meter_id=? AND normal_total_ml IS NOT NULL',(normal,meter)).fetchone()
+                        if count>=MAX_NORMAL_COUNT or duplicate:return False
+                    if (policy_id==V2_OPERATIONAL_POLICY.policy_id and last.sequence==fence.last_sequence
+                            and event.capture_sequence==last.sequence and event.observed_at_ms==last.sample.utc_ms
+                            and event.accepted_digests and event.accepted_digests[-1]==last.image.digest):suggestion=event.raw_ml
+                elif parent['status']=='rejected' and last.sequence==fence.last_sequence:
+                    suggestion=parent['optical_hint_ml']
+                if suggestion is not None:
+                    try:
+                        if label_value(document,format_m3(suggestion))!=suggestion:suggestion=None
+                    except ValueError:suggestion=None
+                metadata=build_burst(fence,policy,started,completed,observations,clock_qualified=clock_qualified,
+                    attempt_status=parent['status'],attempt_reason=parent['reason'],operational_policy_id=policy_id)
+                parsed=parse_burst(metadata)
+                if parsed is None:return False
+                raw=[v if v is not None and parse_burst_raw(v,parsed,i,document) is not None else None for i,v in enumerate(raw)]
+                # Dedup only across entire groups (ordered actual capture
+                # identities); never remove a frame from within a new group.
+                digests=tuple(x.image.digest for x in observations)
+                for row in db.execute('SELECT metadata FROM learning_bursts WHERE meter_id=? LIMIT ?',(meter,MAX_METER_COUNT+1)):
+                    if not current():return False
+                    prior=parse_burst(row[0])
+                    if (prior is not None and all(prior[k]==parsed[k] for k in ('calibration_revision','acquisition_revision','attempt_status','attempt_reason','expected_count'))
+                            and tuple(x['capture_digest'] for x in prior['frames'])==digests):return False
+                if len(observations)==1 and db.execute("""SELECT 1 FROM learning_examples WHERE meter_id=? AND burst_index IS NULL
+                    AND sha256=? AND calibration_revision=? AND acquisition_revision=? AND attempt_status=? AND attempt_reason=?""",
+                    (meter,last.image.digest,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,parent['status'],parent['reason'])).fetchone():return False
+                if visuals[0] is not None:
+                    groups={}
+                    candidates=db.execute("""SELECT observation_id,burst_index,visual_signature_v1 FROM learning_examples
+                        WHERE meter_id=? AND calibration_revision=? AND acquisition_revision=? AND attempt_status=? AND attempt_reason=? AND geometry=?
+                        AND burst_expected_count=? AND burst_actual_count=? AND visual_signature_v1 IS NOT NULL
+                        AND typeof(visual_signature_v1)='blob' AND length(visual_signature_v1)=? ORDER BY observation_id,burst_index LIMIT ?""",
+                        (meter,fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,parent['status'],parent['reason'],geometry,
+                         parsed['expected_count'],parsed['actual_count'],VISUAL_SIGNATURE_BYTES,MAX_METER_COUNT))
+                    for row in candidates:
+                        if not current():return False
+                        groups.setdefault(row['observation_id'],{})[row['burst_index']]=row['visual_signature_v1']
+                    for group in groups.values():
+                        if not current():return False
+                        # Every actual position must be present, ordered and
+                        # comparable. A changed early capture is never hidden
+                        # by an unchanged final frame or an incomplete group.
+                        if set(group)!=set(range(len(visuals))):continue
+                        try:
+                            same=True
+                            for i,value in enumerate(visuals):
+                                if not current():return False
+                                if not visually_near_duplicate(value,group[i]):same=False;break
+                            if same:return False
+                        except Exception:continue
+                    count=db.execute('SELECT count(*) FROM learning_examples WHERE visual_signature_v1 IS NOT NULL').fetchone()[0]
+                    if count+len(visuals)>MAX_VISUAL_SIGNATURES:visuals=[None]*len(observations)
+                metadata_total=db.execute("""SELECT (SELECT coalesce(sum(length(CAST(metadata AS BLOB))+?),0) FROM learning_bursts)
+                    +(SELECT coalesce(sum(length(CAST(raw_metadata AS BLOB))),0) FROM learning_examples)""",(MAX_SHADOW_METADATA_BYTES,)).fetchone()[0]
+                if metadata_total+len(metadata)+MAX_SHADOW_METADATA_BYTES+sum(len(v) for v in raw if v is not None)>MAX_GROUP_METADATA_TOTAL or not current():return False
+                shadow=db.execute('SELECT metadata FROM reading_v3_shadow WHERE observation_id=? AND length(CAST(metadata AS BLOB)) BETWEEN 1 AND ?',
+                                  (observation_id,MAX_SHADOW_METADATA_BYTES)).fetchone()
+                pinned=shadow[0] if shadow is not None and parse_burst_shadow(shadow[0],parsed,document) is not None else None
+                db.execute('INSERT INTO learning_bursts(meter_id,observation_id,metadata,shadow_metadata) VALUES(?,?,?,?)',(meter,observation_id,metadata,pinned))
+                for i,obs in enumerate(observations):
+                    if not current():db.rollback();return False
+                    representative=i==len(observations)-1
+                    db.execute("""INSERT INTO learning_examples(id,meter_id,suggested_ml,suggested_display,resolution_ml,observation_id,
+                        attempt_status,attempt_reason,attempt_completed_at_ms,capture_sequence,capture_observed_at_ms,capture_clock_verified,
+                        sha256,width,height,image,image_bytes,calibration_revision,acquisition_revision,geometry,provenance,normal_total_ml,
+                        visual_signature_v1,burst_index,burst_expected_count,burst_actual_count,raw_metadata)
+                        VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                        (str(uuid4()),meter,suggestion if representative else None,displays[i],resolution,observation_id,
+                         parent['status'],parent['reason'],completed.utc_ms,obs.sequence,obs.sample.utc_ms,int(obs.sample.verified),
+                         obs.image.digest,obs.image.width,obs.image.height,obs.image.data,len(obs.image.data),fence.snapshot.calibration_revision,
+                         fence.snapshot.acquisition_revision,geometry,policy_id,normal if representative else None,visuals[i],
+                         i,parsed['expected_count'],parsed['actual_count'],raw[i]))
+                if not current():db.rollback();return False
+                db.commit();return True
+        except Exception:return False

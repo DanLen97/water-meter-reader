@@ -28,7 +28,7 @@ function zipFile(content){
   const end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);end.writeUInt32LE(central.length+name.length,12);end.writeUInt32LE(local.length+name.length+data.length,16);
   return Buffer.concat([local,name,data,central,name,end]);
 }
-async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false,previewMode='missing',previewDelay=0,maskDemo=false,noWebCrypto=false,fallbackDemo=false},run){
+async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false,previewMode='missing',previewDelay=0,maskDemo=false,noWebCrypto=false,fallbackDemo=false,burstDemo=false},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-learning':'';
   const original=exif?exifRotated(jpeg):jpeg,originalDigest=createHash('sha256').update(original).digest('hex');
   const widthMeta=exif||swappedMetadata?96:640,heightMeta=exif||swappedMetadata?640:96;
@@ -37,9 +37,15 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
     Object.assign(rows[0],{suggested_raw_m3:null,suggested_display:'00123.4?5',previous_raw_m3:'123.415',previous_reading_at_ms:1798636798000});
     Object.assign(rows[1],{previous_raw_m3:'123.426',previous_reading_at_ms:1798636798000});
   }
+  if(burstDemo){
+    const group={observation_id:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee',burst_actual_count:3,burst_expected_count:4,attempt_status:'failed',attempt_reason:'capture_timeout',attempt_completed_at_ms:1798636800000};
+    Object.assign(rows[0],group,{capture_sequence:'100',burst_index:0});
+    Object.assign(rows[1],group,{capture_sequence:'101',burst_index:1,suggested_raw_m3:'12.4'});
+    Object.assign(rows[3],group,{capture_sequence:'102',burst_index:2});
+  }
   const states=new Map([[meter,{revision:0,enabled:false,examples:seeded?rows.map(e=>({...e,sha256:originalDigest,width:widthMeta,height:heightMeta})):[]}],[other,{revision:0,enabled:false,examples:[]}]]);
   const requests=[],mutations=[],errors=[],escaped=[],external=[];
-  let badImage=wrongImage,invalidList=false,zipExports=0;
+  let badImage=wrongImage,invalidList=false,zipExports=0,burstExports=0;
   const snapshot=(id,include)=>{const s=states.get(id);const total=[...states.values()].reduce((sum,x)=>sum+x.examples.length*jpeg.length,0);return {meter_id:id,enabled:s.enabled,revision:s.revision,pending_count:s.examples.filter(e=>e.status==='pending').length,usage:{meter_count:s.examples.length,max_meter_count:200,total_image_bytes:total,max_total_image_bytes:67108864,full},...(include?{examples:s.examples}: {})};};
   const server=http.createServer(async(req,res)=>{
     const reply=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(data));};
@@ -58,6 +64,7 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
         if(tail==='/learning/status')return reply(200,snapshot(id,false));
         if(tail==='/learning')return reply(200,invalidList?{...snapshot(id,true),meter_id:other}:snapshot(id,true));
         if(tail==='/learning/export'){zipExports++;const bytes=zipFile(JSON.stringify({examples:s.examples.filter(e=>e.status==='confirmed').map(({id,revision})=>({id,revision}))}));res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="water-meter-learning.zip"'});return res.end(bytes);}
+        if(tail==='/learning/export-bursts'){burstExports++;const bytes=zipFile(JSON.stringify({examples:s.examples.filter(e=>Object.hasOwn(e,'burst_index')).map(({id,status,label_m3,burst_index})=>({id,status,label_m3,burst_index}))}));res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="water-meter-learning-bursts.zip"'});return res.end(bytes);}
         const preview=/^\/learning\/examples\/([^/]+)\/preview$/.exec(tail);
         if(preview&&s.examples.some(e=>e.id===preview[1])&&previewMode!=='missing'){
           if(previewDelay)await new Promise(resolve=>setTimeout(resolve,previewDelay));
@@ -100,7 +107,7 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
     if(noWebCrypto)await page.addInitScript(()=>Object.defineProperty(globalThis.crypto,'subtle',{value:undefined}));
     if(clock)await page.clock.install({time:new Date('2040-01-02T03:04:05Z')});
     await page.goto(origin+prefix+'/'+deep);
-    await run({page,states,requests,mutations,exports:()=>zipExports,setInvalidList:v=>{invalidList=v;},setBadImage:v=>{badImage=v;}});
+    await run({page,states,requests,mutations,exports:()=>zipExports,burstExports:()=>burstExports,setInvalidList:v=>{invalidList=v;},setBadImage:v=>{badImage=v;}});
     assert.deepEqual(errors,[]);assert.deepEqual(escaped,[]);assert.deepEqual(external,[]);
     assert(mutations.every(m=>m.intent==='same-origin'));assert((await page.evaluate(()=>document.documentElement.scrollWidth))<=width+1,'horizontal overflow');
   }finally{await browser?.close();await new Promise(resolve=>server.close(resolve));}
@@ -322,5 +329,47 @@ test('previous raw suggestion is explicit and confirmation opens next pending im
     await page.waitForFunction(()=>!document.querySelector('#learning-label-value'));
     assert.equal(mutations.length,2);
     assert.equal(states.get(meter).examples[1].label_m3,'123.426');
+  });
+});
+
+test('grouped captures remain individually reviewable and have a separate explicit ZIP in DE and EN',async()=>{
+  for(const [language,width,ingress] of [['de',320,true],['en',1200,false]])await withPage({language,width,ingress,seeded:true,burstDemo:true,deep:'#/meter/'+meter+'/learning'},async({page,states,requests,mutations,exports,burstExports})=>{
+    const de=language==='de',rows=states.get(meter).examples;
+    await page.locator('.learning-example-row').first().waitFor();
+    const filter=page.getByLabel(de?'Trainingsbilder filtern':'Filter training images');
+    await filter.selectOption('all');
+    const groupRows=page.locator('.learning-example-row .learning-example-burst');
+    assert.deepEqual(await groupRows.allTextContents(),de?['Aufnahme 1/3 · 3/4 aufgenommen (unvollständig)','Aufnahme 2/3 · 3/4 aufgenommen (unvollständig)','Aufnahme 3/3 · 3/4 aufgenommen (unvollständig)']:['Capture 1/3 · 3/4 captured (incomplete)','Capture 2/3 · 3/4 captured (incomplete)','Capture 3/3 · 3/4 captured (incomplete)']);
+    const legacy=page.locator('.learning-example-row').nth(2);assert.equal(await legacy.locator('.learning-example-burst').count(),0);
+    const completeZip=page.getByRole('button',{name:de?'Komplette Aufnahmegruppen exportieren':'Export complete capture groups',exact:true});
+    const confirmedZip=page.getByRole('button',{name:de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)',exact:true});
+    assert(await completeZip.isEnabled());assert(await confirmedZip.isEnabled());
+    assert(await page.getByText(de?'Aufnahmegruppen-ZIP: alle erhaltenen Bilder dieser Gruppen, auch offene und unsichere, mit individuellem Status und vorhandener bestätigter Beschriftung. Fehlende Bilder werden nicht ergänzt.':'Capture groups ZIP: all retained images from these groups, including pending and uncertain images, with individual status and any confirmed label. Missing images are not reconstructed.',{exact:true}).isVisible());
+    await page.locator('.learning-example-row').first().click();await page.locator('.learning-image img').waitFor();
+    const input=page.getByLabel(de?'Abgelesener Rohstand (m³)':'Observed raw display (m³)');
+    assert.equal(await input.inputValue(),de?'12,3':'12.3');
+    assert((await page.locator('.learning-detail-burst').textContent()).includes(de?'Aufnahme 1/3':'Capture 1/3'));
+    await input.fill(de?'13,5':'13.5');await page.getByRole('button',{name:de?'Wert bestätigen':'Confirm value'}).click();
+    await page.waitForFunction(()=>document.querySelector('#learning-label-value')?.value.replace(',','.')==='12.4');
+    assert.equal(rows[0].label_m3,'13.5');assert.equal(rows[1].label_m3,null);assert.equal(rows[3].label_m3,null);assert.equal(mutations.length,1);
+    await filter.selectOption('uncertain');
+    // Both endpoints are independent of filter; the grouped archive includes pending/uncertain rows.
+    let download=page.waitForEvent('download');await completeZip.click();assert.equal((await download).suggestedFilename(),'water-meter-learning-bursts.zip');
+    await page.getByText(de?'Aufnahmegruppen-ZIP-Download gestartet. Alle Trainingsbilder bleiben gespeichert.':'Capture groups ZIP download started. All training images remain stored.',{exact:true}).waitFor();
+    assert.equal(burstExports(),1);assert.equal(exports(),0);
+    download=page.waitForEvent('download');await confirmedZip.click();assert.equal((await download).suggestedFilename(),'water-meter-learning.zip');
+    await page.getByText(de?'ZIP-Download gestartet. Alle Trainingsbilder bleiben gespeichert.':'ZIP download started. All training images remain stored.',{exact:true}).waitFor();
+    assert.equal(exports(),1);assert.equal(burstExports(),1);assert.equal(mutations.length,1);assert.equal(states.get(meter).examples.length,4);
+    assert(requests.some(r=>r.method==='GET'&&r.route.endsWith('/learning/export-bursts')));
+  });
+});
+
+test('legacy-only training list does not offer a capture groups archive',async()=>{
+  await withPage({seeded:true,deep:'#/meter/'+meter+'/learning'},async({page,requests,mutations})=>{
+    await page.locator('.learning-example-row').first().waitFor();
+    assert.equal(await page.locator('.learning-example-burst').count(),0);
+    assert.equal(await page.getByRole('button',{name:'Export complete capture groups',exact:true}).count(),0);
+    assert(await page.getByRole('button',{name:'Download confirmed images (ZIP)',exact:true}).isEnabled());
+    assert(!requests.some(r=>r.route.endsWith('/learning/export-bursts')));assert.equal(mutations.length,0);
   });
 });

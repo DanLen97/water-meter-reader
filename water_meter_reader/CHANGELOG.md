@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0 (experimental)
+
+- Retain complete opt-in training bursts with independent labels and explicit group export.
+
 ## 0.4.0 (experimental)
 
 - Add an explicit geometry-bound R3 diagnostic profile with independent 70/100 thresholds on rollers 6 and 7.

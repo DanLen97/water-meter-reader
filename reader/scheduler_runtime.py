@@ -147,6 +147,8 @@ class _Evaluated:
     last_center_context: LastCenterContext | None = None
     roller_context: RollerContext | None = None
     bootstrap_context: BootstrapContext | None = None
+    learning_clock_qualified: bool | None = None
+    learning_policy: Policy | None = None
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -634,6 +636,7 @@ class AcquisitionRuntime:
         digests=tuple(o.image.digest for o in observations)
         previous=provisional if isinstance(provisional,_BoundProvisional) else None
         prior=previous.evidence if previous is not None and previous.lease() else None
+        clock_ok=None # Replay or failed evaluation never runs clock qualification.
         if (len(set(digests))!=len(digests)
                 or (previous is not None and set(previous.digests).intersection(digests))
                 or (operational_mode and set(fence.accepted_digests).intersection(digests))):
@@ -781,7 +784,8 @@ class AcquisitionRuntime:
         accepted_digests=digests if decision.status==Status.ACCEPTED and provenance is not None else ()
         result=_Evaluated(decision,completed,retained,commit_lease,provenance,accepted_digests,digit_pending,
                           physics_context,math.floor(observations[decision.accepted.capture_sequence-fence.first_sequence].sample.monotonic*1000)
-                          if observations and accepted_digests else None,last_center_context,roller_context,bootstrap_context)
+                          if observations and accepted_digests else None,last_center_context,roller_context,bootstrap_context,
+                          clock_ok,replace(policy,adapter_policy_id=provenance.policy_id) if provenance is not None else policy)
         if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
         if decision.status==Status.CORROBORATION_REQUIRED:
             if commit_lease is None or decision.provisional is None:raise AttemptFailure("invalid_provisional",retryable=False)
@@ -826,45 +830,44 @@ class AcquisitionRuntime:
     def stop_learning(self):
         self._learning_stop.set()
 
-    def _schedule_learning(self,prepared,diagnostic,outcome,completed_at_ms,digit_pending=()):
-        if (prepared.learning_token is None or self._learning_stop.is_set() or not outcome.frames):
-            return
-        observation=outcome.frames[-1].payload
-        # The existing parent retains at most the last actual observation.
-        # If this pair does not match that capture exactly, abstain.
-        if (not isinstance(observation,_Observation) or observation.image!=diagnostic.original
-                or not _LEARNING_RESERVE.acquire(blocking=False)):
-            return
-        # Reuse at most one existing, bounded aligned RGB reference for the
-        # optional near-duplicate comparison. No large copy or extra capture.
+    def _schedule_learning(self,prepared,diagnostic,outcome,completed,digit_pending=(),*,clock_qualified=None,policy=None):
+        if (prepared.learning_token is None or self._learning_stop.is_set() or not outcome.frames):return
+        observations=tuple(f.payload for f in outcome.frames)
+        last=observations[-1]
+        if (not all(type(o) is _Observation and o.sequence==prepared.fence.first_sequence+i for i,o in enumerate(observations))
+                or last.image!=diagnostic.original):return
+        # All original JPEGs already belong to this bounded scheduler burst.
+        # Reuse existing aligned references only within the evaluator's 32MiB
+        # cap; the optional worker computes tiny ordered signatures, no copies.
         from .learning_store import MAX_VISUAL_SOURCE_BYTES
-        pending=digit_pending[-1] if digit_pending else None
-        if type(pending) is PendingDigitEvidence and pending.sequence==observation.sequence and pending.capture_digest==observation.image.digest:
-            image=pending.aligned_image
-            if image is not None and (not isinstance(image,Image.Image) or image.width*image.height*4>MAX_VISUAL_SOURCE_BYTES):
-                pending=replace(pending,aligned_image=None)
-            del image
-        else:pending=None
-        self._learning_idle.clear()
-        deadline=time.monotonic()+_LEARNING_BUDGET_SECONDS
+        compact=[];aligned_bytes=0
+        for item in digit_pending:
+            if type(item) is not PendingDigitEvidence:continue
+            if type(item.sequence) is not int or not prepared.fence.first_sequence<=item.sequence<=last.sequence:continue
+            obs=observations[item.sequence-prepared.fence.first_sequence]
+            if item.capture_digest!=obs.image.digest:continue
+            image=item.aligned_image
+            if image is not None:
+                size=image.width*image.height*4 if isinstance(image,Image.Image) else MAX_PENDING_ALIGNED_BYTES+1
+                if size>MAX_VISUAL_SOURCE_BYTES or aligned_bytes+size>MAX_PENDING_ALIGNED_BYTES:
+                    item=replace(item,aligned_image=None)
+                else:aligned_bytes+=size
+            compact.append(item)
+        pending=tuple(compact)
+        if not _LEARNING_RESERVE.acquire(blocking=False):return
+        self._learning_idle.clear();deadline=time.monotonic()+_LEARNING_BUDGET_SECONDS
         def current():return not self._learning_stop.is_set() and time.monotonic()<deadline
         def work():
             try:
-                if current():
-                    self.learning.collect(prepared.fence,prepared.config,prepared.learning_token,observation.image,
-                        sequence=observation.sequence,captured_at_ms=observation.sample.utc_ms,
-                        clock_verified=observation.sample.verified,completed_at_ms=completed_at_ms,
-                        deadline=deadline,allowed=current,pending=pending)
-            except Exception:
-                pass
+                if current():self.learning.collect_burst(prepared.fence,prepared.config,prepared.learning_token,observations,
+                    started=prepared.started,completed=completed,policy=policy if policy is not None else prepared.policy,
+                    clock_qualified=clock_qualified,deadline=deadline,allowed=current,pending=pending)
+            except Exception:pass
             finally:
-                _LEARNING_RESERVE.release()
-                self._learning_idle.set()
-        try:
-            threading.Thread(target=work,name="wmr-learning",daemon=True).start()
+                _LEARNING_RESERVE.release();self._learning_idle.set()
+        try:threading.Thread(target=work,name="wmr-learning",daemon=True).start()
         except Exception:
-            _LEARNING_RESERVE.release()
-            self._learning_idle.set()
+            _LEARNING_RESERVE.release();self._learning_idle.set()
 
     def stop_v3_shadow(self):
         self._v3_shadow_stop.set()
@@ -983,5 +986,8 @@ class AcquisitionRuntime:
                                 for item,frame in zip(digit_pending,outcome.frames)):
                             self._schedule_v3_shadow(prepared,diagnostic,digit_pending,completed.utc_ms)
                     except Exception:pass
-            self._schedule_learning(prepared,diagnostic,outcome,completed.utc_ms,digit_pending)
+            try:self._schedule_learning(prepared,diagnostic,outcome,completed,digit_pending,
+                clock_qualified=evaluation.learning_clock_qualified if isinstance(evaluation,_Evaluated) else None,
+                policy=evaluation.learning_policy if isinstance(evaluation,_Evaluated) else None)
+            except Exception:pass
         return recorded
