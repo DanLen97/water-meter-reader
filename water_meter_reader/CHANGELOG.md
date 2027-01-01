@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.3 (experimental)
+
+- Corroborate fixed-camera identity with independent static texture patches and replace one visibly damaged camera capture before consensus.
+
 ## 0.7.2 (experimental)
 
 - Allow bounded common brightness drift only within corroborated identity alignment.

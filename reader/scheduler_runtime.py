@@ -25,7 +25,7 @@ from .camera import CameraError, CameraPolicy, fetch_jpeg
 from .consensus import Attempt, Decision, Frame, Policy, Provisional, Reason, RegionEvidence, Status, evaluate_burst
 from .dial_calibration import recognize_calibrated_dials
 from .digit_calibration import recognize_calibrated_digits
-from .images import ImageError, VerifiedJpeg, verify_jpeg
+from .images import ImageError, VerifiedJpeg, verify_jpeg, likely_camera_row_discontinuity
 from .reading_store import AttemptFence, DiagnosticPair, OpticalDiagnosticHint, ReadingConflict, ReadingStore, MAX_ATTEMPT_DURATION_MS
 from .roller import EngineUnavailable, RollerPolicy
 from .scheduler import AttemptContext, AttemptFailure, AttemptOutcome, CapturedFrame, Clock, Evaluation, GuardedLease, MeterPlan, MonotonicClock, PreparedAttempt, Scheduler, SchedulerLimits
@@ -548,16 +548,33 @@ class AcquisitionRuntime:
         # Never retain private credentials in the persisted or prepared snapshot.
         try:
             async with self.image_slots if self.image_slots is not None else nullcontext():
-                # Revalidate after waiting for a shared transport slot.
-                with prepared.timings.measure("preparation"):
-                    source=await _blocking(self._check,prepared)
-                with prepared.timings.measure("camera"):
-                    received=await self.capture_adapter(source)
-                sample=self.sample()
-                with prepared.timings.measure("preparation"):
-                    if not isinstance(received,VerifiedJpeg):raise AttemptFailure("image_invalid")
-                    verified=await _blocking(verify_jpeg,received.data)
-                    if verified!=received:raise AttemptFailure("image_invalid")
+                # A decoded JPEG may contain a sensor-row fault. Make at most
+                # one replacement request within the existing per-slot deadline;
+                # no damaged image gets a capture sequence or enters consensus.
+                for capture_try in range(2):
+                    with prepared.timings.measure("preparation"):
+                        source=await _blocking(self._check,prepared)
+                    with prepared.timings.measure("camera"):
+                        received=await self.capture_adapter(source)
+                    sample=self.sample()
+                    with prepared.timings.measure("preparation"):
+                        if not isinstance(received,VerifiedJpeg):raise AttemptFailure("image_invalid")
+                        verified=await _blocking(verify_jpeg,received.data)
+                        if verified!=received:raise AttemptFailure("image_invalid")
+                        with self._recognize_lock:
+                            window_mode=isinstance(self._recognize,WindowDiagnosticVision)
+                        defective=False
+                        if window_mode:
+                            fence=prepared.fence
+                            snapshot=await _blocking(self.store.proposal_snapshot,
+                                context.plan.meter_id,fence.generation,fence.reference_digest)
+                            if snapshot is None or snapshot[1]!=fence.geometry_revision:
+                                raise AttemptFailure("snapshot_stale",retryable=False)
+                            defective=await _blocking(likely_camera_row_discontinuity,snapshot[0],verified)
+                    if not defective:break
+                    logging.getLogger(__name__).warning("Suspected camera sensor-row discontinuity; discarded capture")
+                    if capture_try:raise AttemptFailure("image_invalid")
+                    await self.clock.sleep(.25)
         except (CameraError,ImageError) as error:
             code=error.code if isinstance(error.code,str) and error.code.isascii() and error.code.replace('_','').isalnum() and len(error.code)<=64 else "capture_error"
             raise AttemptFailure(code) from None

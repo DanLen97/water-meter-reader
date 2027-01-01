@@ -65,6 +65,7 @@ class _PreparedAlignmentReference:
     samples: tuple
     values: tuple[float,...]
     energy: float
+    identity_patches: tuple = ()
 
 
 def _validate_mask(variable_rects):
@@ -140,8 +141,97 @@ def _prepare_alignment_reference(reference: Image.Image, variable_rects, source_
     energy=sum(v*v for v in values)
     if energy/n<64:
         return _reject("insufficient_static_texture",n)
+    # Separate high-resolution texture is only used to corroborate rigid
+    # identity when the downsampled runner-up is marginally ambiguous.
+    identity_patches=_prepare_identity_patches(reference,samples,sx,sy)
     return _PreparedAlignmentReference(reference.size,tuple(tuple(box) for box in variable_rects),
-                                       w,h,sx,sy,span,max_rot,tuple(samples),tuple(values),energy)
+                                       w,h,sx,sy,span,max_rot,tuple(samples),tuple(values),energy,identity_patches)
+
+
+_PATCH_RADIUS=8
+_PATCH_SEARCH=3
+
+def _prepare_identity_patches(reference,samples,sx,sy):
+    # Existing static samples already exclude the full changing-region and
+    # search margin. Take small actual source patches, never wheel pixels.
+    gray=np.asarray(reference.convert("L"),dtype=np.float32)
+    groups=[[] for _ in range(4)]
+    radius=_PATCH_RADIUS
+    for x,y,_,q in samples:
+        X=round((x+.5)*sx-.5);Y=round((y+.5)*sy-.5)
+        if not (radius+_PATCH_SEARCH<=X<gray.shape[1]-radius-_PATCH_SEARCH
+                and radius+_PATCH_SEARCH<=Y<gray.shape[0]-radius-_PATCH_SEARCH):continue
+        tile=gray[Y-radius:Y+radius+1,X-radius:X+radius+1]
+        if float(tile.var())<80:continue
+        gy,gx=np.gradient(tile)
+        # Exclude flat and one-dimensional edges: the smaller structure
+        # tensor eigenvalue must establish texture in both directions.
+        a=float(np.mean(gx*gx));d=float(np.mean(gy*gy));b=float(np.mean(gx*gy))
+        eig=(a+d-math.sqrt((a-d)**2+4*b*b))/2
+        if eig<2:continue
+        if any((X-xx)**2+(Y-yy)**2<(2*radius+1)**2 for xx,yy,_ in groups[q]):continue
+        if len(groups[q])>=16:continue
+        centered=np.asarray(tile-tile.mean(),dtype=np.float32)
+        centered.setflags(write=False)
+        groups[q].append((X,Y,centered))
+    return tuple(tuple(group) for group in groups)
+
+
+def _patch_corrob_identity(prepared,observation,downsampled,best,ncc,second):
+    # Keep global photometric/geometry qualification and distinct-basin
+    # bound. Independent native-resolution patch votes replace only the
+    # brittle absolute-pixel residual test, never a nonzero transform.
+    if (best!=(0,0,0) or not .99<=ncc<=1.000000000001
+            or not .84<=second<=.96 or ncc-second<.04):
+        return False
+    # A small reflective area may alter a few sampled intensities, but
+    # the static brightness change overall must still be common, bounded,
+    # and broadly consistent. No value is changed or fit per quadrant.
+    diffs=[[] for _ in range(4)]
+    for x,y,v,q in prepared.samples:diffs[q].append(float(downsampled[y*prepared.w+x])-v)
+    offset=median(d for group in diffs for d in group)
+    if abs(offset)>12:return False
+    # Corroborate the shared offset in at least three quadrants. A local
+    # reflection in one region may affect reduced-canvas intensity, but
+    # never discard it from the independently measured native-patch motion
+    # votes below. Opposed illumination in a majority still rejects.
+    photometric=0
+    for group in diffs:
+        if not group:continue
+        residuals=[abs(d-offset) for d in group]
+        if sum(residuals)>8*len(group) or abs(median(group)-offset)>6:return False
+        if (len(group)>=24 and abs(median(group)-offset)<=4
+                and sum(residuals)<=5*len(group) and sum(r<=6 for r in residuals)*5>=4*len(group)):
+            photometric+=1
+    if photometric<3 or sum(len(g)>=3 for g in prepared.identity_patches)<3:return False
+    gray=np.asarray(observation.convert("L"),dtype=np.float32)
+    radius=_PATCH_RADIUS
+    supported=0
+    for group in prepared.identity_patches:
+        if len(group)<3:continue
+        near=strong=0
+        for X,Y,p in group:
+            norm=float(np.sum(p*p))
+            scores=[]
+            for dx in range(-_PATCH_SEARCH,_PATCH_SEARCH+1):
+                for dy in range(-_PATCH_SEARCH,_PATCH_SEARCH+1):
+                    tile=gray[Y+dy-radius:Y+dy+radius+1,X+dx-radius:X+dx+radius+1]
+                    if tile.shape!=p.shape:return False
+                    z=tile-tile.mean()
+                    denom=math.sqrt(norm*float(np.sum(z*z)))
+                    score=float(np.sum(p*z))/denom if denom>0 else -1.
+                    scores.append((score,dx,dy))
+            winner=max(scores)
+            zero=next(score for score,dx,dy in scores if dx==dy==0)
+            alternate=max(score for score,dx,dy in scores if abs(dx)>=2 or abs(dy)>=2)
+            if zero>=.95 and abs(winner[1])<=1 and abs(winner[2])<=1:
+                near+=1
+                if zero-alternate>=.01:strong+=1
+        # All available sufficiently textured quadrants must agree; no
+        # ignoring an inconsistent quadrant with independently useful patches.
+        if near*5<4*len(group):return False
+        if strong>=2:supported+=1
+    return supported>=3
 
 
 def _corroborated_identity(prepared,b,best,ncc,second):
@@ -314,7 +404,8 @@ def align_reference(reference: Image.Image | _PreparedAlignmentReference, observ
         reason="weak_static_match"
     elif glare>.025:
         reason="possible_glare"
-    elif second>=.84 and ncc-second<.055 and not _corroborated_identity(prepared,b,best,ncc,second):
+    elif (second>=.84 and ncc-second<.055 and not _corroborated_identity(prepared,b,best,ncc,second)
+          and not _patch_corrob_identity(prepared,observation,b,best,ncc,second)):
         reason="ambiguous_static_match"
     elif math.hypot(full_dx,full_dy)>.025*min(w0,h0) or abs(angle)>2.0:
         reason="excessive_motion"
