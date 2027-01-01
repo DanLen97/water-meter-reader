@@ -100,7 +100,7 @@ export function shadowEvidence(v,meter,observation){
       !token(v.model_sha256)||!token(v.quality_model_sha256)||!token(v.manifest_sha256)||v.quality_threshold_ppm!==970000||!Object.hasOwn(v,'threshold_ppm'))throw new Error('invalid R3 identity');
   }else if(v.schema!=='wmr-v3-calibrated-wheel-shadow-v1'||v.model_sha256!=='91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308'||
     ['quality_model_sha256','quality_threshold_ppm','recipe_id','model_id','manifest_sha256'].some(k=>Object.hasOwn(v,k)))throw new Error('invalid legacy shadow identity');
-  const threshold=shadowThreshold(v);
+  const thresholds=shadowThresholds(v);
   let previous=null,exponents=null;
   for(const f of v.frames){
     if(!object(f)||!integer(f.sequence)||f.sequence<1||!token(f.capture_digest)||(previous!==null&&f.sequence!==previous+1)||!Array.isArray(f.wheels))throw new Error('invalid shadow frame');
@@ -108,6 +108,7 @@ export function shadowEvidence(v,meter,observation){
     if(['alignment_failed','image_not_retained'].includes(f.reason)){if(f.wheels.length)throw new Error('unexpected shadow digits');continue;}
     if(!['complete','incomplete'].includes(f.reason)||f.wheels.length!==8)throw new Error('invalid shadow frame reason');
     for(const [i,w] of f.wheels.entries()){
+      const threshold=thresholds[i];
       if(!object(w)||!integer(w.score_ppm,1000000)||!Number.isInteger(w.exponent)||w.exponent< -6||w.exponent>12||
         (i>0&&w.exponent!==f.wheels[i-1].exponent-1)||!(w.raw_class===null||integer(w.raw_class,10))||!(w.candidate===null||integer(w.candidate,9)))throw new Error('invalid shadow wheel');
       if(r3?!integer(w.quality_known_ppm,1000000):Object.hasOwn(w,'quality_known_ppm'))throw new Error('invalid quality score');
@@ -128,6 +129,14 @@ export function shadowThreshold(v){
   const value=Object.hasOwn(v,'threshold_ppm')?v.threshold_ppm:900000;
   if(value!==850000&&value!==900000)throw new Error('invalid shadow threshold');
   return value;
+}
+// Historical comparisons without profile fields retain their original scalar.
+export function shadowThresholds(v){
+  const base=shadowThreshold(v),hasProfile=Object.hasOwn(v,'threshold_profile'),hasWheels=Object.hasOwn(v,'wheel_thresholds_ppm');
+  if(!hasProfile&&!hasWheels)return Array(8).fill(base);
+  const required=[850000,850000,850000,850000,850000,700000,700000,850000];
+  if(v.schema!=='wmr-v3-target-r3-shadow-v1'||base!==850000||v.threshold_profile!=='target-6-7-70'||!Array.isArray(v.wheel_thresholds_ppm)||v.wheel_thresholds_ppm.length!==8||required.some((n,i)=>v.wheel_thresholds_ppm[i]!==n))throw new Error('invalid shadow threshold profile');
+  return required;
 }
 // Exact display strings only. Unknown wheels stay question marks, and no
 // physical total or carry is inferred from this optical classification.
@@ -467,8 +476,8 @@ export function readingPanel({meterId,language='en',history=false,request,resour
         const raw=await request(path+'/attempts/'+encodeURIComponent(attempt.observation_id)+'/v3-shadow','GET',undefined,session.signal);
         if(!live())return;
         const v=shadowEvidence(raw,meterId,attempt.observation_id);
-        const r3=v.schema==='wmr-v3-target-r3-shadow-v1';
-        const note=node('p',t('Nur optischer Vergleich desselben Bildes. V2 entscheidet weiterhin über Messwert und Home Assistant. V3 hat keinen Mittenscore; optische Schwelle ','Optical comparison of the same image only. V2 still determines readings and Home Assistant output. V3 has no centre score; optical threshold ')+shadowThreshold(v)/10000+'/100.','muted small');
+        const r3=v.schema==='wmr-v3-target-r3-shadow-v1',profile=v.threshold_profile==='target-6-7-70',thresholds=shadowThresholds(v);
+        const note=node('p',t('Nur optischer Vergleich desselben Bildes. V2 entscheidet weiterhin über Messwert und Home Assistant. V3 hat keinen Mittenscore; optische Schwelle ','Optical comparison of the same image only. V2 still determines readings and Home Assistant output. V3 has no centre score; optical threshold ')+shadowThreshold(v)/10000+'/100.'+(profile?t(' Walzen 6 und 7: 70/100.',' Rollers 6 and 7: 70/100.') : ''),'muted small');
         const nodes=[note];
         if(r3)nodes.push(node('p',t('V3 R3 · unabhängige Qualitätsprüfung: 97/100','V3 R3 · independent quality check: 97/100'),'muted small'));
         for(const [index,f] of v.frames.entries()){
@@ -483,6 +492,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
           for(const [i,w] of f.wheels.entries()){
             const item=node('div',undefined,'digit-evidence-card'+(w.reason==='visible_digit'?'':' digit-evidence-card-failed'));
             item.append(node('strong',t('Walze ','Roller ')+(i+1)),node('p',t('Rohklasse: ','Raw class: ')+(w.raw_class===null?'—':w.raw_class===10?'?':w.raw_class)),node('p',formattedRawScore(w.score_ppm)+' · '+labels[w.reason],'small'));
+            if(profile)item.append(node('p',t('Optische Schwelle: ','Optical threshold: ')+thresholds[i]/10000+'/100','small'));
             if(r3)item.append(node('p',t('Qualität: ','Quality: ')+formattedRawScore(w.quality_known_ppm),'small'));
             grid.append(item);
           }

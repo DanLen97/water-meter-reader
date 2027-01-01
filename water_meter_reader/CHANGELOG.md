@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.4.0 (experimental)
+
+- Add an explicit geometry-bound R3 diagnostic profile with independent 70/100 thresholds on rollers 6 and 7.
+
 ## 0.3.1 (experimental)
 
 - Allow a slightly larger per-roller RGB mean difference for near-duplicate training images; local and pixel guards stay unchanged.

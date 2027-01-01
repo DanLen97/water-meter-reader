@@ -334,3 +334,17 @@ test('R3 shadow shows actual 85 threshold and fixed independent quality rejectio
    assert.equal(requests.filter(r=>r.path===base.replace('/digit-evidence','/v3-shadow')).length,1);
  });
 });
+
+
+test('target R3 profile shows actual per-wheel threshold in DE and EN',async()=>{
+ const wheels=Array.from({length:8},(_,i)=>({candidate:i===7?null:7,raw_class:7,score_ppm:i===5||i===6?730000:870000,quality_known_ppm:i===7?960000:990000,reason:i===7?'quality_rejected':'visible_digit',exponent:4-i}));
+ const shadow={schema:'wmr-v3-target-r3-shadow-v1',model_id:'own-target-wheel-v3-r3-experimental',recipe_id:'reduce-target-raw-chroma-mean-t1.5-quality-cnn-v1',model_sha256:'a'.repeat(64),quality_model_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),quality_threshold_ppm:970000,threshold_ppm:850000,threshold_profile:'target-6-7-70',wheel_thresholds_ppm:[850000,850000,850000,850000,850000,700000,700000,850000],meter_id:meter,observation_id:observation,reference_digest:'d'.repeat(64),calibration_revision:calibration,acquisition_revision:acquisition,geometry_revision:1,frames:[{sequence:42,capture_digest:'e'.repeat(64),reason:'incomplete',wheels}]};
+ for(const [language,width,ingress] of [['en',1200,false],['de',320,true]])await withPage({language,width,ingress,shadow},async({page})=>{
+  const row=page.locator('.history-row').first();await row.waitFor();await row.locator(':scope > summary').click();
+  const disclosure=row.locator('.v3-shadow-disclosure');await disclosure.locator('summary').click();
+  await disclosure.getByText(language==='de'?'Walzen 6 und 7: 70/100.':'Rollers 6 and 7: 70/100.',{exact:false}).waitFor();
+  const cards=disclosure.locator('.digit-evidence-card');assert.equal(await cards.count(),8);
+  for(let i=0;i<8;i++){const text=(language==='de'?'Optische Schwelle: ':'Optical threshold: ')+(i===5||i===6?'70':'85')+'/100';assert(await cards.nth(i).getByText(text,{exact:true}).isVisible());}
+  assert.equal(await disclosure.locator('.digit-evidence-card-failed').count(),1);
+ });
+});
