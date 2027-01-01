@@ -46,7 +46,7 @@ def _clock_delta(a, b):
 def _time(sample):
     return dict(utc_ms=sample.utc_ms, monotonic_ms=math.floor(sample.monotonic * 1000))
 
-def inspect_burst(prepared, evaluated, observations, r3_frames, spec, config, *, deadline):
+def inspect_burst(prepared, evaluated, observations, r3_frames, spec, config, *, deadline, cross_session_anchor=None):
     """Use only the actual live, already committed native observation."""
     fence=prepared.fence
     decision=evaluated.decision
@@ -59,10 +59,15 @@ def inspect_burst(prepared, evaluated, observations, r3_frames, spec, config, *,
             or evaluated.learning_clock_qualified is not True or not fence.clock_session
             or policy is None or policy.adapter_policy_id!=V2.policy_id):
         return "clock_or_identity",None
-    if (anchor is None or fence.context_latest!=anchor or anchor.policy_id!=V2.policy_id
+    anchor_clock_qualified=(anchor is not None and fence.context_latest==anchor and anchor.monotonic_ms is not None)
+    anchor_clock_session=fence.clock_session
+    if not anchor_clock_qualified:
+        if cross_session_anchor is None:return "independent_anchor_required",None
+        anchor,anchor_clock_session=cross_session_anchor
+        if anchor.monotonic_ms is not None or anchor_clock_session==fence.clock_session:return "independent_anchor_required",None
+    if (anchor is None or anchor.policy_id!=V2.policy_id
             or prior is None or (prior.raw_ml,prior.total_ml,prior.observed_at_ms)!=(anchor.raw_ml,anchor.total_ml,anchor.time_ms)
-            or anchor.monotonic_ms is None or fence.layout.capacity_ml is not None
-            or fence.accepted_digests!=anchor.digests):
+            or fence.layout.capacity_ml is not None or fence.accepted_digests!=anchor.digests):
         return "independent_anchor_required",None
     if (policy.frame_count!=2 or len(observations)!=2 or len(evaluated.pilot_frames)!=2
             or len(evaluated.digit_pending)!=2 or type(spec) is not R3Spec
@@ -129,7 +134,9 @@ def inspect_burst(prepared, evaluated, observations, r3_frames, spec, config, *,
     anchor_time={"utc_ms":anchor.time_ms,"monotonic_ms":anchor.monotonic_ms}
     for c in captures:
         elapsed=c["utc_ms"]-anchor.time_ms
-        if not _clock_delta(anchor_time,c):return "clock_discontinuity",None
+        # Cross-session UTC arithmetic is an unqualified local plausibility
+        # filter, never continuity/physical proof for a prior monotonic clock.
+        if elapsed<=0 or (anchor_clock_qualified and not _clock_delta(anchor_time,c)):return "clock_discontinuity",None
         if elapsed>=policy.long_gap_ms:return "long_gap",None
         if not _within_flow(delta,elapsed,policy):return "flow_limit",None
     provenance=dict(policy=POLICY,v2=json.loads(V2.serialized),
@@ -138,7 +145,7 @@ def inspect_burst(prepared, evaluated, observations, r3_frames, spec, config, *,
         geometry_revision=fence.geometry_revision,geometry_fingerprint=spec.geometry_fingerprint,
         manual_event_id=fence.manual_event_id,calibration_revision=fence.snapshot.calibration_revision,
         acquisition_revision=fence.snapshot.acquisition_revision,clock_session=fence.clock_session,
-        anchor=asdict(anchor),limits=asdict(policy))
+        anchor=asdict(anchor),anchor_clock_qualified=anchor_clock_qualified,anchor_clock_session=anchor_clock_session,limits=asdict(policy))
     identity=hashlib.sha256(json.dumps(provenance,sort_keys=True,separators=(",",":"),allow_nan=False).encode()).hexdigest()
     prior_wm=fence.snapshot.watermark
     return "eligible",Burst(fence.observation_id,fence.snapshot.meter_id,identity,raw_ml,tuple(captures),
@@ -163,14 +170,18 @@ def pair(current,previous):
     if not _clock_delta(a,b):return "rejected","clock_discontinuity",None
     if min(elapsed,monotonic_elapsed)<MIN_INTERVAL_MS:return "provisional","interval_too_short",current
     if max(elapsed,monotonic_elapsed)>MAX_INTERVAL_MS:return "provisional","interval_too_long",current
-    return "qualified","two_bursts",None
+    if current.provenance.get('anchor_clock_qualified') is True and previous.provenance.get('anchor_clock_qualified') is True:
+        return "qualified","two_bursts",None
+    if current.provenance.get('anchor_clock_qualified') is False and previous.provenance.get('anchor_clock_qualified') is False:
+        return "optical_only","prior_clock_unqualified",None
+    return "rejected","clock_discontinuity",None
 
 def document(status,reason,current=None,previous=None):
     result=dict(policy=POLICY,status=status,reason=reason,local_only=True)
-    if current is not None and status in ("provisional","qualified"):
+    if current is not None and status in ("provisional","qualified","optical_only"):
         result.update(raw_ml=str(current.raw_ml),provenance=current.provenance,
                       captures=list(current.captures),observation_ids=[current.observation_id],burst_contexts=[current.envelope])
-        if status=="qualified":
+        if status in ("qualified","optical_only"):
             result["captures"]=list(previous.captures)+result["captures"]
             result["observation_ids"].insert(0,previous.observation_id)
             result["burst_contexts"].insert(0,previous.envelope)

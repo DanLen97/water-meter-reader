@@ -935,7 +935,10 @@ class AcquisitionRuntime:
                                 self._pilot_previous.pop(old_meter,None)
                         previous_entry=self._pilot_previous.pop(meter,None)
                         previous=previous_entry[0] if previous_entry is not None else None
-                        reason,burst=inspect_burst(prepared,evaluation,observations,frames,spec,config,deadline=deadline)
+                        cross=None
+                        if fence.context_anchor is None or fence.context_latest!=fence.context_anchor:
+                            cross=self.readings.cross_session_pilot_prior(fence,deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS),allowed=current)
+                        reason,burst=inspect_burst(prepared,evaluation,observations,frames,spec,config,deadline=deadline,cross_session_anchor=cross)
                         next_seed=self.readings.append_fallback_pilot(fence,burst,previous,reason,
                             decision=evaluation.decision,completed_at_ms=completed_at_ms,
                             deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS),allowed=current,

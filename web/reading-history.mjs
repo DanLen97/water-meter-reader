@@ -131,6 +131,7 @@ const PILOT_REASONS={
   interval_too_short:['Zeitabstand zu kurz','Interval too short'],
   interval_too_long:['Zeitabstand zu lang','Interval too long'],
   two_bursts:['Zwei zeitlich getrennte Bildserien stimmen überein','Two separately timed bursts agree'],
+  prior_clock_unqualified:['Zwei Bildserien stimmen überein – Ausgangswert aus früherer Zeitbasis, nicht qualifiziert','Two bursts agree – anchor from an earlier clock session, not qualified'],
   clock_or_identity:['Zeitbasis oder Identität nicht bestätigt','Clock or identity not qualified'],
   independent_anchor_required:['Unabhängiger V2-Ausgangswert erforderlich','Independent V2 anchor required'],
   incomplete_or_unsupported:['Unvollständige oder nicht unterstützte Bildserie','Incomplete or unsupported burst'],
@@ -158,13 +159,13 @@ export function fallbackPilot(v){
   if(p===undefined)return null;
   if(!object(p)||p.policy!=='local-v2-r3-two-burst-pilot-v1'||p.local_only!==true||
      v.schema!=='wmr-v3-target-r3-shadow-v1'||v.threshold_profile!=='target-6-7-70'||v.threshold_ppm!==850000||
-     !Object.hasOwn(PILOT_REASONS,p.reason)||!['provisional','qualified','rejected'].includes(p.status))throw new Error('invalid pilot');
+     !Object.hasOwn(PILOT_REASONS,p.reason)||!['provisional','qualified','optical_only','rejected'].includes(p.status))throw new Error('invalid pilot');
   if(p.status==='rejected'){
-    if(Object.keys(p).length!==4||['first_burst','context_changed','interval_too_short','interval_too_long','two_bursts'].includes(p.reason))throw new Error('invalid rejected pilot');
+    if(Object.keys(p).length!==4||['first_burst','context_changed','interval_too_short','interval_too_long','two_bursts','prior_clock_unqualified'].includes(p.reason))throw new Error('invalid rejected pilot');
     return {...p};
   }
-  if(p.status==='qualified'?p.reason!=='two_bursts':!['first_burst','context_changed','interval_too_short','interval_too_long'].includes(p.reason))throw new Error('invalid pilot status');
-  const count=p.status==='qualified'?4:2;
+  if(p.status==='qualified'?p.reason!=='two_bursts':p.status==='optical_only'?p.reason!=='prior_clock_unqualified':!['first_burst','context_changed','interval_too_short','interval_too_long'].includes(p.reason))throw new Error('invalid pilot status');
+  const count=p.status==='provisional'?2:4;
   if(typeof p.raw_ml!=='string'||!/^(0|[1-9][0-9]{0,18})$/.test(p.raw_ml)||BigInt(p.raw_ml)>9223372036854775807n||
      !Array.isArray(p.captures)||p.captures.length!==count||!Array.isArray(p.observation_ids)||p.observation_ids.length!==count/2||
      !p.observation_ids.every(id=>idPattern.test(id))||p.observation_ids.at(-1)!==v.observation_id||
@@ -176,6 +177,13 @@ export function fallbackPilot(v){
      p.provenance.r3?.quality_model_sha256!==v.quality_model_sha256||p.provenance.policy!==p.policy||
      p.provenance.v2?.policy_id!=='own-window-rollover-v2-static-burst-v1'||!Array.isArray(p.burst_contexts)||p.burst_contexts.length!==count/2||
      p.burst_contexts.some(c=>!object(c)||c.clock_qualified!==true))throw new Error('invalid pilot evidence');
+  const priorClock=p.provenance.anchor_clock_qualified,priorSession=p.provenance.anchor_clock_session,session=p.provenance.clock_session;
+  if(typeof priorClock!=='boolean'||typeof priorSession!=='string'||typeof session!=='string'||
+     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:[0-9]{1,19}$/.test(priorSession)||
+     !/^[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}:[0-9]{1,19}$/.test(session)||
+     !object(p.provenance.anchor)||(priorClock?(priorSession!==session||!integer(p.provenance.anchor.monotonic_ms)):
+       (priorSession===session||p.provenance.anchor.monotonic_ms!==null))||
+     (p.status==='qualified'&&!priorClock)||(p.status==='optical_only'&&priorClock))throw new Error('invalid pilot prior clock');
   const digits=p.captures[0]?.classes;
   if(!Array.isArray(digits)||digits.length!==8||!digits.every(n=>integer(n,9))||
      BigInt(digits.join(''))*1000n!==BigInt(p.raw_ml))throw new Error('invalid pilot reading');
@@ -575,9 +583,12 @@ export function readingPanel({meterId,language='en',history=false,request,resour
           try{
             const p=fallbackPilot(v),panel=node('section',undefined,'history-detail');
             const title=p.status==='qualified'?t('Pilot-Kandidat: zeitlich qualifiziert','Pilot candidate: temporally qualified'):
+              p.status==='optical_only'?t('Pilot-Kandidat: nur optisch übereinstimmend','Pilot candidate: optical agreement only'):
               p.status==='provisional'?t('Pilot-Kandidat: vorläufig','Pilot candidate: provisional'):t('Pilot: abgelehnt','Pilot: rejected');
             panel.append(node('h4',title),node('p',t('Nur lokale Diagnose – kein bestätigter Messwert, keine Weitergabe an Home Assistant.','Local diagnostic only – not a confirmed reading, no Home Assistant output.'),'muted small'));
             if(p.raw_ml!==undefined)panel.append(node('p',volumeText(pilotVolume(p.raw_ml),language)));
+            if(p.provenance?.anchor_clock_qualified===false)
+              panel.append(node('p',t('Ausgangswert aus früherer Zeitbasis; UTC nur zur Plausibilitätsprüfung, keine zeitliche Qualifikation.','Anchor from an earlier clock session; UTC plausibility checks only, no temporal qualification.'),'muted small'));
             panel.append(node('p',pilotReasonText(p.reason,language),'small'));
             if(p.captures)for(const [i,c] of p.captures.entries())
               panel.append(node('p',t('Bildserie ','Burst ')+(Math.floor(i/2)+1)+' · '+t('Aufnahme ','Capture ')+(i%2+1)+' · '+timestampText(c.utc_ms,language)+' · '+t('Sequenz ','Sequence ')+c.sequence,'small'));

@@ -274,6 +274,8 @@ test('fallback pilot is separate local-only evidence, cross-bound and never an a
  const v=pilotShadow(meter,observation,rejected.observation_id);
  assert.equal(fallbackPilot(shadowEvidence(v,meter,observation)).status,'qualified');
  assert.equal(fallbackPilot(pilotShadow(meter,observation,rejected.observation_id,'provisional')).status,'provisional');
+ assert.equal(fallbackPilot(pilotShadow(meter,observation,rejected.observation_id,'optical_only')).status,'optical_only');
+ const cross=pilotShadow(meter,observation,rejected.observation_id,'optical_only');cross.fallback_pilot.status='qualified';cross.fallback_pilot.reason='two_bursts';assert.throws(()=>fallbackPilot(cross));
  assert.equal(fallbackPilot(pilotShadow(meter,observation,rejected.observation_id,'rejected')).status,'rejected');
  assert.equal(fallbackPilot({...v,fallback_pilot:undefined}),null);
  for(const modify of [
@@ -281,7 +283,7 @@ test('fallback pilot is separate local-only evidence, cross-bound and never an a
    p=>p.captures[2].monotonic_ms=p.captures[1].monotonic_ms+1000,
    p=>p.captures[2].utc_ms=p.captures[1].utc_ms+119999,p=>p.captures[0].clock_verified=false,
    p=>p.captures[0].v2_scores_ppm[5]=900000,p=>p.captures[0].r3_quality_ppm[0]=960000,
-   p=>p.provenance.r3.manifest_sha256='0'.repeat(64),p=>p.reason='first_burst',
+   p=>p.provenance.r3.manifest_sha256='0'.repeat(64),p=>p.provenance.anchor_clock_qualified=false,p=>p.reason='first_burst',
  ]){
    const bad=structuredClone(v);modify(bad.fallback_pilot);assert.throws(()=>fallbackPilot(bad));
  }

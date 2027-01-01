@@ -217,6 +217,35 @@ class PilotTests(unittest.TestCase):
              deadline=time.monotonic()+2,allowed=lambda:True,lease=self.lease))
         self.assertNotIn("fallback_pilot",f.readings.v3_shadow(fixture.METER,p.fence.observation_id))
 
+    def test_cross_session_prior_requires_exact_persisted_provenance_and_current_clock(self):
+        new_session="00000000-0000-4000-8000-000000000002:0"
+        data=self.build(clock_session=new_session);p,e,obs,shadow,images=data;f=self.f
+        self.assertIsNone(p.fence.context_anchor)
+        self.assertTrue(f.commit(p.fence,e.decision,e.completed.utc_ms,provenance=None,images=images))
+        self.assertTrue(f.readings.append_v3_shadow(p.fence,e.diagnostic,shadow,completed_at_ms=e.completed.utc_ms,
+             deadline=time.monotonic()+2,allowed=lambda:True,threshold_ppm=850000,r3_spec=self.spec,profile=TARGET_6_7_PROFILE))
+        def lookup():
+            return f.readings.cross_session_pilot_prior(p.fence,deadline=time.monotonic()+2,allowed=lambda:True)
+        cross=lookup();self.assertEqual(cross[1],SESSION);self.assertIsNone(cross[0].monotonic_ms)
+        def inspect(ev=e,prior=cross):
+            return inspect_burst(p,ev,obs,shadow,self.spec,self.config,deadline=time.monotonic()+2,cross_session_anchor=prior)
+        reason,burst=inspect();self.assertEqual(reason,"eligible")
+        self.assertFalse(burst.provenance["anchor_clock_qualified"])
+        self.assertIsNone(burst.provenance["anchor"]["monotonic_ms"])
+        self.assertEqual(inspect(replace(e,learning_clock_qualified=False)),("clock_or_identity",None))
+        self.assertEqual(inspect(replace(e,pilot_lease=GuardedLease(lambda:False,RLock()))),("clock_or_identity",None))
+        self.assertEqual(inspect(prior=(replace(cross[0],monotonic_ms=1000),SESSION)),("independent_anchor_required",None))
+        # Persisted prior disappearance after live inspection must fail closed
+        # at the writer; no old unqualified session may be silently renewed.
+        with f.store.connect() as db:
+            db.execute("DELETE FROM reading_context_clock WHERE observation_id=?",(self.anchor.observation_id,))
+        self.assertIsNone(lookup())
+        self.assertIsNone(f.readings.append_fallback_pilot(p.fence,burst,None,reason,decision=e.decision,completed_at_ms=e.completed.utc_ms,
+             deadline=time.monotonic()+2,allowed=lambda:True,lease=self.lease))
+        self.assertNotIn("fallback_pilot",f.readings.v3_shadow(fixture.METER,p.fence.observation_id))
+        self.assertEqual(f.readings.last_accepted(fixture.METER),self.anchor)
+
+
     def test_default_off_and_cap(self):
         self.assertFalse(enabled(None,"r3",850000,TARGET_6_7_PROFILE))
         self.assertFalse(enabled("true","r3",850000,TARGET_6_7_PROFILE))
@@ -236,6 +265,12 @@ class PilotTests(unittest.TestCase):
 
 class NativePilotRuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def test_native_scheduler_uses_same_two_capture_bursts_without_publishing(self):
+        await self.exercise(restart=False)
+
+    async def test_native_restart_with_only_earlier_independent_v2_anchor_remains_optical_only(self):
+        await self.exercise(restart=True)
+
+    async def exercise(self,*,restart):
         import asyncio
         import tempfile
         from pathlib import Path
@@ -263,10 +298,13 @@ class NativePilotRuntimeTests(unittest.IsolatedAsyncioTestCase):
             settings=MqttSettingsStore(store.path);settings.initialize()
             settings.patch(settings.public()['revision'],{"url":"mqtt://192.168.10.2","enabled":True})
             clock=VirtualUtcClock()
-            sampler=HostClockSampler(assume_synchronized=True,
-                wall_ns=lambda:(clock.utc0+round((clock.monotonic-100)*1000))*1_000_000,
-                monotonic_ns=lambda:round(clock.monotonic*1_000_000_000))
-            sampler();clock.advance(1);sampler();clock.advance(1);self.assertTrue(sampler().verified)
+            def new_sampler():
+                value=HostClockSampler(assume_synchronized=True,
+                    wall_ns=lambda:(clock.utc0+round((clock.monotonic-100)*1000))*1_000_000,
+                    monotonic_ns=lambda:round(clock.monotonic*1_000_000_000))
+                value();clock.advance(1);value();clock.advance(1);self.assertTrue(value().verified)
+                return value
+            sampler=new_sampler();anchor_session=sampler.continuity_token()
             artifact=b'synthetic-test-no-real-weights'
             spec=WindowModelSpec.from_manifest(json.dumps(manifest(artifact)).encode())
             # The first full burst establishes an independent V2 anchor.
@@ -286,13 +324,27 @@ class NativePilotRuntimeTests(unittest.IsolatedAsyncioTestCase):
             async def capture(source):
                 calls.append(source['id']);return images[len(calls)]
             with patch('reader.scheduler_runtime.operational_model_supported',side_effect=lambda m:m is model and m.available),                  patch('reader.v3_shadow_r3.load_spec',return_value=r3_spec),                  patch('reader.v3_shadow_r3.load_artifacts',return_value=(b'digit',b'quality')),                  patch('reader.v3_shadow_r3.R3Worker',return_value=worker):
-                runtime=AcquisitionRuntime(store,readings,capture=capture,recognize=WindowOperationalVision(model),
-                    clock=clock,sample=sampler,grid_wall_ns=None,v3_shadow_digest=r3_spec.manifest_sha256,
-                    v3_shadow_threshold_env='850000',v3_shadow_model_env='r3',v3_shadow_profile_env=TARGET_6_7_PROFILE,r3_fallback_pilot_env='1')
+                def new_runtime():
+                    return AcquisitionRuntime(store,readings,capture=capture,recognize=WindowOperationalVision(model),
+                        clock=clock,sample=sampler,grid_wall_ns=None,v3_shadow_digest=r3_spec.manifest_sha256,
+                        v3_shadow_threshold_env='850000',v3_shadow_model_env='r3',v3_shadow_profile_env=TARGET_6_7_PROFILE,r3_fallback_pilot_env='1')
+                runtime=new_runtime()
                 try:
                     await runtime.refresh()
                     for i in range(3):
                         if i:clock.advance(181)
+                        if restart and i==1:
+                            clock.advance(3600)
+                            runtime.stop_v3_shadow();runtime.stop_digit_evidence();runtime.stop_learning()
+                            await runtime.scheduler.close();model.close()
+                            # Reopen the durable DB with a fresh runtime, model and
+                            # actual HostClockSampler UUID. No new V2 success.
+                            store=Store(store.path);store.initialize()
+                            readings=ReadingStore(store,operational_identity=V2);readings.initialize()
+                            sampler=new_sampler();self.assertNotEqual(anchor_session,sampler.continuity_token())
+                            session=EightDigitSession(roller_faults=((2,5,'weak'),(3,5,'conflict'),(4,5,'weak'),(5,5,'conflict')))
+                            model=WindowDiagnosticModel(spec,artifact,session_factory=lambda _:session)
+                            runtime=new_runtime();await runtime.refresh()
                         self.assertEqual(runtime.scheduler.dispatch_due(),1)
                         await runtime.scheduler.wait_idle()
                         self.assertTrue(await asyncio.to_thread(runtime._v3_shadow_idle.wait,5))
@@ -307,10 +359,19 @@ class NativePilotRuntimeTests(unittest.IsolatedAsyncioTestCase):
                             self.assertEqual(attempt['status'],'accepted')
                             self.assertNotIn('fallback_pilot',shadow)
                             anchor=readings.last_accepted(METER)
+                            mqtt_anchor=publication_snapshot(settings,qualified=lambda _:True,operational_identity=V2)[1].meters[0].latest_accepted
                         else:
                             self.assertEqual(attempt['reason'],'unresolved_region')
-                            self.assertEqual(shadow.get('fallback_pilot',{}).get('status'),'provisional' if i==1 else 'qualified',shadow.get('fallback_pilot'))
+                            pilot=shadow.get('fallback_pilot',{})
+                            self.assertEqual(pilot.get('status'),'provisional' if i==1 else 'optical_only' if restart else 'qualified',pilot)
+                            self.assertEqual(pilot['provenance']['anchor_clock_qualified'],not restart)
+                            self.assertEqual(pilot['provenance']['anchor_clock_session'],anchor_session)
+                            if restart:
+                                self.assertIsNone(pilot['provenance']['anchor']['monotonic_ms'])
+                                self.assertNotEqual(pilot['provenance']['clock_session'],anchor_session)
+                                self.assertNotEqual(pilot['status'],'qualified')
                             self.assertEqual(readings.last_accepted(METER),anchor)
+                            self.assertEqual(publication_snapshot(settings,qualified=lambda _:True,operational_identity=V2)[1].meters[0].latest_accepted,mqtt_anchor)
                             self.assertEqual(len(history['readings']),1)
                     self.assertEqual(worker.assert_pixels,8*96*48*3)
                 finally:
@@ -319,6 +380,6 @@ class NativePilotRuntimeTests(unittest.IsolatedAsyncioTestCase):
             with TestClient(create_app(store.path,start_scheduler=False),base_url="http://localhost") as client:
                 response=client.get('/api/v1/meters/'+METER+'/attempts/'+attempt['observation_id']+'/v3-shadow')
                 self.assertEqual(response.status_code,200)
-                self.assertEqual(response.json()['fallback_pilot']['status'],'qualified')
+                self.assertEqual(response.json()['fallback_pilot']['status'],'optical_only' if restart else 'qualified')
                 foreign=client.get('/api/v1/meters/11111111-1111-4111-8111-111111111111/attempts/'+attempt['observation_id']+'/v3-shadow')
                 self.assertEqual(foreign.status_code,404)

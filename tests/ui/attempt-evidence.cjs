@@ -351,18 +351,18 @@ test('target R3 profile shows actual per-wheel threshold in DE and EN',async()=>
 
 test('local fallback pilot is clearly separated from V2, shows both burst times and never displays an accepted reading',async()=>{
  const {pilotShadow}=require('../fallback-pilot-fixture.cjs');
- for(const [language,status] of [['de','qualified'],['en','provisional'],['en','rejected']])await withPage({
+ for(const [language,status] of [['de','qualified'],['en','provisional'],['en','rejected'],['de','optical_only']])await withPage({
    language,width:language==='de'?360:1200,mode:'incomplete',shadow:pilotShadow(meter,observation,other,status)},async({page,requests,base})=>{
    const row=page.locator('.history-row').first();await row.waitFor();await row.locator(':scope > summary').click();
    const disclosure=row.locator('.v3-shadow-disclosure');
    assert.equal(requests.filter(r=>r.path===base.replace('/digit-evidence','/v3-shadow')).length,0);
    await disclosure.locator('summary').click();
-   const title=status==='qualified'?'Pilot-Kandidat: zeitlich qualifiziert':status==='provisional'?'Pilot candidate: provisional':'Pilot: rejected';
+   const title=status==='qualified'?'Pilot-Kandidat: zeitlich qualifiziert':status==='optical_only'?'Pilot-Kandidat: nur optisch übereinstimmend':status==='provisional'?'Pilot candidate: provisional':'Pilot: rejected';
    await disclosure.getByRole('heading',{name:title,exact:true}).waitFor();
    assert(await disclosure.getByText(language==='de'?'Nur lokale Diagnose – kein bestätigter Messwert, keine Weitergabe an Home Assistant.':'Local diagnostic only – not a confirmed reading, no Home Assistant output.',{exact:true}).isVisible());
    if(status!=='rejected'){
      assert(await disclosure.getByText(language==='de'?'1,234 m³':'1.234 m³',{exact:true}).isVisible());
-     assert.equal(await disclosure.getByText(language==='de'?/^Bildserie /:/^Burst /).count(),status==='qualified'?4:2);
+     assert.equal(await disclosure.getByText(language==='de'?/^Bildserie /:/^Burst /).count(),['qualified','optical_only'].includes(status)?4:2);
    }
    assert.equal(await row.locator(':scope > summary').getByText(/1[,.]234/).count(),0);
    assert.equal(await page.locator('.history-status').filter({hasText:language==='de'?'Erfolgreich':'Accepted'}).count(),0);
