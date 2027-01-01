@@ -19,7 +19,8 @@ from reader.digit_evidence import PendingDigitEvidence
 from reader.reading_store import DiagnosticPair
 from reader.scheduler_runtime import AcquisitionRuntime
 from reader.v3_shadow import (canonical_crop, optical_candidates, load_package, MANIFEST,
-                             MODEL_SHA, SCHEMA, input_pixels, frame_evidence)
+                             MODEL_SHA, SCHEMA, input_pixels, frame_evidence,
+                             configured_threshold_ppm, validate_frames)
 import test_operational_provenance as fixture
 
 
@@ -45,6 +46,37 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(values[3]['raw_class'],4)
         with self.assertRaises(ValueError):optical_candidates(np.full((8,11),np.nan,np.float32))
         with self.assertRaises(ValueError):canonical_crop(cell.convert('L'))
+
+    def test_optical_threshold_is_strictly_optional_and_does_not_change_raw_scores(self):
+        logits=np.zeros((8,11),np.float32)
+        logits[:,7]=1.2*np.log(10*.87/.13)
+        logits[1,:]=0 # tie remains unknown at both thresholds
+        logits[2,10]=20
+        a=optical_candidates(logits);b=optical_candidates(logits,850000)
+        self.assertEqual(MANIFEST['threshold'],.90)
+        self.assertEqual(a[0]['reason'],'below_threshold');self.assertEqual(a[0]['candidate'],None)
+        self.assertEqual(b[0]['reason'],'visible_digit');self.assertEqual(b[0]['candidate'],7)
+        self.assertEqual(a[0]['score_ppm'],b[0]['score_ppm'])
+        self.assertEqual(a[1:3],b[1:3])
+        self.assertEqual(configured_threshold_ppm(None),900000)
+        self.assertEqual(configured_threshold_ppm('900000'),900000)
+        self.assertEqual(configured_threshold_ppm('850000'),850000)
+        for malformed in ('','85','0.85','850001',' 850000','850000 ','0900000',True,850000):
+            self.assertIsNone(configured_threshold_ppm(malformed))
+        for malformed in (True,850000.0,'850000',850001,None):
+            with self.assertRaises(ValueError):optical_candidates(logits,malformed)
+
+    def test_invalid_threshold_disables_only_optional_worker(self):
+        f=self.fixture
+        runtime=AcquisitionRuntime(f.store,f.readings,capture=None,recognize=None,
+                                   v3_shadow_digest='a'*64,v3_shadow_threshold_env='0.85')
+        self.assertIsNone(runtime._v3_shadow_digest)
+        with patch('reader.v3_shadow.load_package') as load:
+            runtime._schedule_v3_shadow(None,None,[object()],0)
+            load.assert_not_called()
+        self.assertTrue(runtime._v3_shadow_idle.is_set())
+        fence,decision,done=f.decision();self.assertTrue(f.commit(fence,decision,done))
+        self.assertEqual(f.readings.last_accepted(fixture.METER).observation_id,fence.observation_id)
 
     def test_package_rejects_bad_manifest_and_untrusted_model(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -85,6 +117,7 @@ class ShadowTests(unittest.TestCase):
         self.assertEqual(f.readings.reading_series(fixture.METER),series)
         data=f.readings.v3_shadow(fixture.METER,fence.observation_id)
         self.assertEqual(data['schema'],SCHEMA);self.assertEqual(data['model_sha256'],MODEL_SHA)
+        self.assertEqual(data['threshold_ppm'],900000)
         self.assertEqual(data['frames'],frames)
         self.assertIsNone(f.readings.v3_shadow(fixture.SOURCE,fence.observation_id))
         with TestClient(create_app(f.store.path,start_scheduler=False),base_url='http://localhost') as client:
@@ -96,10 +129,32 @@ class ShadowTests(unittest.TestCase):
             snapshot=overview.json()
             self.assertTrue(snapshot['latest_attempt']['has_v3_shadow'])
             self.assertEqual(snapshot['latest_attempt'],snapshot['latest_diagnostic'])
+            # Preserve a legacy row byte-for-byte, including the absent field.
+            legacy=dict(data);legacy.pop('threshold_ppm');raw=json.dumps(legacy,separators=(',',':'))
+            with f.store.connect() as db:db.execute('UPDATE reading_v3_shadow SET metadata=? WHERE observation_id=?',(raw,fence.observation_id))
+            self.assertEqual(client.get(route).json(),legacy)
+            with f.store.connect() as db:self.assertEqual(db.execute('SELECT metadata FROM reading_v3_shadow WHERE observation_id=?',(fence.observation_id,)).fetchone()[0],raw)
         with f.store.connect() as db:db.execute('DELETE FROM reading_diagnostics WHERE observation_id=?',(fence.observation_id,))
         self.assertIsNone(f.readings.v3_shadow(fixture.METER,fence.observation_id))
         self.assertEqual(f.readings.last_accepted(fixture.METER),accepted)
         self.assertFalse(append())
+
+    def test_stored_threshold_must_match_optical_evidence(self):
+        f=self.fixture;fence,decision,done=f.decision();images=f.burst(fence)
+        diag=DiagnosticPair(images[-1],fixture.JPEG);frames=self.evidence(fence,images)
+        frames[0]['wheels'][-1].update(score_ppm=870000,candidate=7,raw_class=7,reason='visible_digit')
+        self.assertTrue(f.commit(fence,decision,done,images=images));accepted=f.readings.last_accepted(fixture.METER)
+        def append(threshold):return f.readings.append_v3_shadow(fence,diag,frames,completed_at_ms=done,
+            deadline=time.monotonic()+2,allowed=lambda:True,threshold_ppm=threshold)
+        self.assertFalse(append(900000));self.assertFalse(append(849999));self.assertFalse(append('850000'))
+        self.assertTrue(append(850000))
+        data=f.readings.v3_shadow(fixture.METER,fence.observation_id)
+        self.assertEqual(data['threshold_ppm'],850000);self.assertEqual(data['frames'],frames)
+        self.assertEqual(f.readings.last_accepted(fixture.METER),accepted)
+        with TestClient(create_app(f.store.path,start_scheduler=False),base_url='http://localhost') as client:
+            route=f'/api/v1/meters/{fixture.METER}/attempts/{fence.observation_id}/v3-shadow'
+            self.assertEqual(client.get(route).json(),data)
+            self.assertEqual(client.get(route.replace(fixture.METER,fixture.SOURCE)).status_code,404)
 
     def test_v16_to_v17_has_no_backfilled_shadow(self):
         f=self.fixture;fence,decision,done=f.decision();self.assertTrue(f.commit(fence,decision,done))

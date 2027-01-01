@@ -16,6 +16,10 @@ from .window_worker import WindowWorker, _restrict_resources, _read_exact, _writ
 
 MODEL_SHA = '91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308'
 MANIFEST_ENV = 'WMR_V3_SHADOW_MANIFEST_SHA256'
+THRESHOLD_ENV = 'WMR_V3_SHADOW_THRESHOLD_PPM'
+MODEL_ENV = 'WMR_V3_SHADOW_MODEL'
+DEFAULT_THRESHOLD_PPM = 900000
+SHADOW_THRESHOLDS_PPM = (850000,900000)
 PACKAGE_DIR = Path('/opt/wmr-v3-shadow-package')
 MODEL_SIZE = 811508
 SCHEMA = 'wmr-v3-calibrated-wheel-shadow-v1'
@@ -29,6 +33,21 @@ MAX_METADATA_BYTES = 16384
 MAX_TOTAL_BYTES = 2 * 1024 * 1024
 SHADOW_BUDGET_SECONDS = 18.0
 SHADOW_WRITE_BUDGET_SECONDS = 1.0
+
+
+def valid_threshold_ppm(value):
+    return type(value) is int and value in SHADOW_THRESHOLDS_PPM
+
+
+def configured_threshold_ppm(raw):
+    """Absent is the frozen default; any other unsupported value disables shadow."""
+    if raw is None:return DEFAULT_THRESHOLD_PPM
+    return {'850000':850000,'900000':900000}.get(raw) if type(raw) is str else None
+
+
+def configured_model(raw):
+    if raw is None:return 'legacy'
+    return raw if type(raw) is str and raw in ('legacy','r3') else None
 
 
 def load_package(root, digest):
@@ -67,9 +86,9 @@ def input_pixels(aligned, config):
     return np.stack(crops).min(axis=-1).tobytes()
 
 
-def optical_candidates(logits):
+def optical_candidates(logits,threshold_ppm=DEFAULT_THRESHOLD_PPM):
     import numpy as np
-    if (not isinstance(logits,np.ndarray) or logits.dtype != np.float32 or logits.shape != (WHEELS,11)
+    if (not valid_threshold_ppm(threshold_ppm) or not isinstance(logits,np.ndarray) or logits.dtype != np.float32 or logits.shape != (WHEELS,11)
             or not np.isfinite(logits).all()):
         raise ValueError('Invalid optical output')
     z = logits / 1.2; z = z-z.max(axis=1,keepdims=True)
@@ -77,7 +96,7 @@ def optical_candidates(logits):
     out = []
     for row in p:
         i = int(row.argmax()); score = float(row[i])
-        reason = 'unknown_class' if i == 10 else 'tied_class' if int(np.sum(row == score)) > 1 else 'below_threshold' if score < .9 else 'visible_digit'
+        reason = 'unknown_class' if i == 10 else 'tied_class' if int(np.sum(row == score)) > 1 else 'below_threshold' if score < threshold_ppm/1_000_000 else 'visible_digit'
         out.append({'candidate': i if reason == 'visible_digit' else None, 'raw_class': i if reason != 'tied_class' else None, 'score_ppm': math.floor(score*1_000_000), 'reason': reason})
     return out
 
@@ -123,7 +142,9 @@ def worker_main():
 
 
 class ShadowWorker(WindowWorker):
-    def __init__(self, artifact):
+    def __init__(self, artifact, *, threshold_ppm=DEFAULT_THRESHOLD_PPM):
+        if not valid_threshold_ppm(threshold_ppm):raise ValueError('Invalid shadow threshold')
+        self.threshold_ppm=threshold_ppm
         super().__init__(artifact, _command=[sys.executable,'-B','-c',
             'import sys; sys.path[:]=' + repr(sys.path) + '; from reader.v3_shadow import worker_main; worker_main()'])
 
@@ -132,17 +153,17 @@ class ShadowWorker(WindowWorker):
         if not isinstance(pixels,bytes) or len(pixels) != PIXELS:
             raise ValueError('Bad shadow input')
         raw = self._exchange((b'I',pixels), WHEELS*11*4, min(deadline,time.monotonic()+3))
-        return optical_candidates(np.frombuffer(raw,dtype='<f4').reshape(WHEELS,11))
+        return optical_candidates(np.frombuffer(raw,dtype='<f4').reshape(WHEELS,11),self.threshold_ppm)
 
 
-def frame_evidence(item, config, worker, deadline):
+def frame_evidence(item, config, worker, deadline, *, pixel_builder=input_pixels):
     from .digit_evidence import PendingDigitEvidence
     if type(item) is not PendingDigitEvidence:
         raise ValueError('Invalid pending frame')
     base = {'sequence':item.sequence,'capture_digest':item.capture_digest}
     if not item.aligned or item.aligned_image is None:
         return {**base,'reason':'alignment_failed' if not item.aligned else 'image_not_retained','wheels':[]}
-    pixels = input_pixels(item.aligned_image,config)
+    pixels = pixel_builder(item.aligned_image,config)
     if time.monotonic() >= deadline: raise TimeoutError()
     results = worker.infer(pixels,deadline)
     _,geometry = confirmed_geometry(config)
@@ -150,8 +171,9 @@ def frame_evidence(item, config, worker, deadline):
             'wheels':[{'exponent':r['exponent'],**result} for r,result in zip(geometry['digits'],results)]}
 
 
-def validate_frames(frames, fence):
-    if not isinstance(frames,list) or not 1<=len(frames)<=10 or len(frames)!=fence.last_sequence-fence.first_sequence+1:
+def validate_frames(frames, fence, threshold_ppm=DEFAULT_THRESHOLD_PPM, *, quality_threshold_ppm=None):
+    if (quality_threshold_ppm is not None and (type(quality_threshold_ppm) is not int or quality_threshold_ppm!=970000)):return False
+    if not valid_threshold_ppm(threshold_ppm) or not isinstance(frames,list) or not 1<=len(frames)<=10 or len(frames)!=fence.last_sequence-fence.first_sequence+1:
         return False
     exponents=[r.weight_ml for r in fence.layout.regions]
     for i,frame in enumerate(frames):
@@ -165,17 +187,24 @@ def validate_frames(frames, fence):
         if reason not in ('complete','incomplete') or len(wheels)!=8 or len(exponents)!=8:return False
         if (reason=='complete')!=all(type(w) is dict and w.get('candidate') is not None for w in wheels):return False
         for weight,w in zip(exponents,wheels):
-            if type(w) is not dict or set(w)!={'candidate','raw_class','score_ppm','reason','exponent'}:return False
+            keys={'candidate','raw_class','score_ppm','reason','exponent'}
+            if quality_threshold_ppm is not None:keys.add('quality_known_ppm')
+            if type(w) is not dict or set(w)!=keys:return False
+            known=w.get('quality_known_ppm')
+            if quality_threshold_ppm is not None and (type(known) is not int or not 0<=known<=1_000_000):return False
             exponent=w['exponent'];score=w['score_ppm'];candidate=w['candidate'];raw=w['raw_class'];r=w['reason']
             if type(exponent) is not int or not -6<=exponent<=12 or 10**(exponent+6)!=weight:return False
             if type(score) is not int or not 0<=score<=1_000_000:return False
             if r=='visible_digit':
-                if type(candidate) is not int or not 0<=candidate<=9 or type(raw) is not int or raw!=candidate or score<900000:return False
+                if type(candidate) is not int or not 0<=candidate<=9 or type(raw) is not int or raw!=candidate or score<threshold_ppm:return False
+                if quality_threshold_ppm is not None and known<quality_threshold_ppm:return False
             elif r=='unknown_class':
-                if candidate is not None or raw!=10:return False
+                if candidate is not None or type(raw) is not int or raw!=10:return False
             elif r=='tied_class':
                 if candidate is not None or raw is not None:return False
             elif r=='below_threshold':
-                if candidate is not None or type(raw) is not int or not 0<=raw<=9 or score>=900000:return False
+                if candidate is not None or type(raw) is not int or not 0<=raw<=9 or score>=threshold_ppm:return False
+            elif r=='quality_rejected':
+                if quality_threshold_ppm is None or candidate is not None or type(raw) is not int or not 0<=raw<=9 or score<threshold_ppm or known>=quality_threshold_ppm:return False
             else:return False
     return True

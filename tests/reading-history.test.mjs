@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
-import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText} from '../web/reading-history.mjs';
+import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText,shadowThreshold} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const accepted={observation_id:observation,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
@@ -221,6 +221,15 @@ test('V3 shadow exact identity, candidate threshold, sequence, and fixed geometr
  const f={sequence:5,capture_digest:'a'.repeat(64),reason:'complete',wheels};
  const v={schema:'wmr-v3-calibrated-wheel-shadow-v1',model_sha256:'91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308',meter_id:meter,observation_id:observation,reference_digest:'c'.repeat(64),calibration_revision:'b'.repeat(64),acquisition_revision:'d'.repeat(64),geometry_revision:3,frames:[f]};
  assert.equal(shadowEvidence(v,meter,observation),v);
+ assert.equal(shadowThreshold(v),900000);
+ const low={...f,wheels:[{...wheels[0],score_ppm:870000},...wheels.slice(1)]};
+ assert.throws(()=>shadowEvidence({...v,frames:[low]},meter,observation));
+ assert.throws(()=>shadowEvidence({...v,threshold_ppm:900000,frames:[low]},meter,observation));
+ assert.equal(shadowThreshold(shadowEvidence({...v,threshold_ppm:850000,frames:[low]},meter,observation)),850000);
+ for(const malformed of [850000.1,849999,900001,'850000',null,true])assert.throws(()=>shadowEvidence({...v,threshold_ppm:malformed},meter,observation));
+ const below={...low,reason:'incomplete',wheels:[{...low.wheels[0],candidate:null,reason:'below_threshold'},...low.wheels.slice(1)]};
+ assert.throws(()=>shadowEvidence({...v,threshold_ppm:850000,frames:[below]},meter,observation));
+ assert.equal(shadowEvidence({...v,frames:[below]},meter,observation).frames[0].reason,'incomplete');
  assert.throws(()=>shadowEvidence({...v,model_sha256:'0'.repeat(64)},meter,observation));
  assert.throws(()=>shadowEvidence({...v,frames:[f,f]},meter,observation));
  assert.throws(()=>shadowEvidence({...v,frames:[{...f,wheels:[{...wheels[0],score_ppm:850000},...wheels.slice(1)]}]},meter,observation));
@@ -233,4 +242,15 @@ test('V3 optical and raw strings retain uncertain positions and exact decimal la
  assert.equal(shadowDigitText(wheels,'candidate','de'),'00288,85? m³');
  assert.equal(shadowDigitText(wheels,'raw_class','de'),'00288,857 m³');
  assert.equal(shadowDigitText(wheels,'raw_class','en'),'00288.857 m³');
+});
+
+
+test('R3 shadow validates both independent thresholds and exact recipe identity',()=>{
+ const wheels=Array.from({length:8},(_,i)=>({candidate:i===7?null:7,raw_class:7,score_ppm:870000,quality_known_ppm:i===7?960000:990000,reason:i===7?'quality_rejected':'visible_digit',exponent:4-i}));
+ const f={sequence:5,capture_digest:'a'.repeat(64),reason:'incomplete',wheels};
+ const v={schema:'wmr-v3-target-r3-shadow-v1',model_id:'own-target-wheel-v3-r3-experimental',recipe_id:'reduce-target-raw-chroma-mean-t1.5-quality-cnn-v1',model_sha256:'a'.repeat(64),quality_model_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),quality_threshold_ppm:970000,threshold_ppm:850000,meter_id:meter,observation_id:observation,reference_digest:'d'.repeat(64),calibration_revision:'e'.repeat(64),acquisition_revision:'f'.repeat(64),geometry_revision:3,frames:[f]};
+ assert.equal(shadowEvidence(v,meter,observation),v);
+ for(const invalid of [{...v,quality_threshold_ppm:960000},{...v,threshold_ppm:900000},{...v,recipe_id:'other'},{...v,quality_model_sha256:'wrong'}, {...v,threshold_ppm:undefined}])assert.throws(()=>shadowEvidence(invalid,meter,observation));
+ assert.throws(()=>shadowEvidence({...v,frames:[{...f,wheels:[{...wheels[0],quality_known_ppm:960000},...wheels.slice(1)]}]},meter,observation));
+ assert.throws(()=>shadowEvidence({...v,frames:[{...f,wheels:[...wheels.slice(0,7),{...wheels[7],quality_known_ppm:980000}]}]},meter,observation));
 });
