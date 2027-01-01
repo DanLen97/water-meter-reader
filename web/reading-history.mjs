@@ -86,7 +86,42 @@ export function attemptEvent(value){
     integer(value.bootstrap_weak_score_ppm,899999)&&value.bootstrap_weak_score_ppm>=850000&&integer(value.bootstrap_strong_score_ppm,1000000)&&value.bootstrap_strong_score_ppm>=950000&&integer(value.bootstrap_capture_index,1);
   const bootstrapProof=validBootstrap?{manual_bootstrap:true,bootstrap_weak_score_ppm:value.bootstrap_weak_score_ppm,bootstrap_strong_score_ppm:value.bootstrap_strong_score_ppm,bootstrap_capture_index:value.bootstrap_capture_index}:{};
   const model_score_ppm=value.manual_bootstrap!==true&&value.roller_corroboration!==true&&value.partial_corroboration!==true&&!context_assisted&&status==='accepted'&&reason==='coherent_complete_burst'&&integer(value.model_score_ppm,1000000)&&value.model_score_ppm>=900000?value.model_score_ppm:null;
-  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,stage_timings_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(roller_corroboration?{roller_corroboration:true,...(rollerProof??{})}:{}),...bootstrapProof,...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
+  return {observation_id,status,reason,candidate_raw_m3,optical_hint_m3,quality_ppm,consecutive_failures,completed_at_ms,has_diagnostic,duration_ms,stage_timings_ms,model_score_ppm,...(context_assisted?{context_assisted:true,context_raw_score_ppm}:{}),...(partial_corroboration?{partial_corroboration:true,...(partialProof??{})}:{}),...(roller_corroboration?{roller_corroboration:true,...(rollerProof??{})}:{}),...bootstrapProof,...(value.has_v3_shadow===true&&has_diagnostic?{has_v3_shadow:true}:{}),...(typeof value.has_digit_evidence==="boolean"?{has_digit_evidence:value.has_digit_evidence}:{})};
+}
+// A V3 optical result can never be converted into a confirmed volume.
+export function shadowEvidence(v,meter,observation){
+  if(!object(v)||v.schema!=='wmr-v3-calibrated-wheel-shadow-v1'||v.model_sha256!=='91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308'||
+    v.meter_id!==meter||v.observation_id!==observation||!idPattern.test(meter)||!idPattern.test(observation)||
+    !token(v.reference_digest)||!token(v.calibration_revision)||!token(v.acquisition_revision)||!integer(v.geometry_revision)||
+    !Array.isArray(v.frames)||v.frames.length<1||v.frames.length>10)throw new Error('invalid shadow identity');
+  let previous=null,exponents=null;
+  for(const f of v.frames){
+    if(!object(f)||!integer(f.sequence)||f.sequence<1||!token(f.capture_digest)||(previous!==null&&f.sequence!==previous+1)||!Array.isArray(f.wheels))throw new Error('invalid shadow frame');
+    previous=f.sequence;
+    if(['alignment_failed','image_not_retained'].includes(f.reason)){if(f.wheels.length)throw new Error('unexpected shadow digits');continue;}
+    if(!['complete','incomplete'].includes(f.reason)||f.wheels.length!==8)throw new Error('invalid shadow frame reason');
+    for(const [i,w] of f.wheels.entries()){
+      if(!object(w)||!integer(w.score_ppm,1000000)||!Number.isInteger(w.exponent)||w.exponent< -6||w.exponent>12||
+        (i>0&&w.exponent!==f.wheels[i-1].exponent-1)||!(w.raw_class===null||integer(w.raw_class,10))||!(w.candidate===null||integer(w.candidate,9)))throw new Error('invalid shadow wheel');
+      if(w.reason==='visible_digit'){if(w.candidate===null||w.candidate!==w.raw_class||w.score_ppm<900000)throw new Error('invalid visible digit');}
+      else if(w.reason==='unknown_class'){if(w.candidate!==null||w.raw_class!==10)throw new Error('invalid unknown');}
+      else if(w.reason==='tied_class'){if(w.candidate!==null||w.raw_class!==null)throw new Error('invalid tie');}
+      else if(w.reason==='below_threshold'){if(w.candidate!==null||!integer(w.raw_class,9)||w.score_ppm>=900000)throw new Error('invalid threshold');}
+      else throw new Error('invalid optical reason');
+    }
+    if((f.reason==='complete')!==f.wheels.every(w=>w.candidate!==null))throw new Error('invalid shadow completeness');
+    const positions=f.wheels.map(w=>w.exponent).join(',');if(exponents!==null&&positions!==exponents)throw new Error('mismatched shadow geometry');exponents=positions;
+  }
+  return v;
+}
+// Exact display strings only. Unknown wheels stay question marks, and no
+// physical total or carry is inferred from this optical classification.
+export function shadowDigitText(wheels,key,language='en'){
+  const sequence=wheels.map(w=>integer(w[key],9)?String(w[key]):'?').join('');
+  const point=wheels.findIndex(w=>w.exponent===0);
+  if(point<0)return sequence;
+  const whole=sequence.slice(0,point+1),fraction=sequence.slice(point+1);
+  return whole+(fraction?(language==='de'?',':'.')+fraction:'')+' m³';
 }
 function envelope(value,meter){if(!object(value)||typeof meter!=='string'||!idPattern.test(meter)||value.meter_id!==meter)throw new Error('mismatched meter history');}
 const futureScheduleStates=new Set(['scheduled','retry_wait','corroboration_wait']);
@@ -400,6 +435,47 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     row.addEventListener('toggle',event=>{if(event.target===row&&!row.open){disclosure.open=false;close();}});
     return disclosure;
   }
+  function shadowDetails(row,attempt){
+    const disclosure=node('details',undefined,'digit-evidence-disclosure v3-shadow-disclosure');
+    disclosure.append(node('summary',t('V3 Einzelwalzen – Vergleich (nicht bestätigt)','V3 individual rollers – comparison (unconfirmed)')));
+    const body=node('div',undefined,'digit-evidence-body');disclosure.append(body);
+    let controller=null;
+    function close(){controller?.abort();controller=null;body.replaceChildren();}
+    disclosure.addEventListener('toggle',async event=>{
+      if(event.target!==disclosure)return;
+      if(!disclosure.open){close();return;}
+      if(!current()||!row.open||!disclosure.isConnected)return;
+      close();controller=new AbortController();const session=controller;
+      const live=()=>current()&&row.open&&disclosure.open&&controller===session&&disclosure.isConnected&&!session.signal.aborted;
+      body.append(node('p',t('Vergleich wird geladen…','Loading comparison…'),'muted small'));
+      try{
+        const raw=await request(path+'/attempts/'+encodeURIComponent(attempt.observation_id)+'/v3-shadow','GET',undefined,session.signal);
+        if(!live())return;
+        const v=shadowEvidence(raw,meterId,attempt.observation_id);
+        const note=node('p',t('Nur optischer Vergleich desselben Bildes. V2 entscheidet weiterhin über Messwert und Home Assistant. V3 hat keinen Mittenscore; optische Schwelle 90/100.','Optical comparison of the same image only. V2 still determines readings and Home Assistant output. V3 has no centre score; optical threshold 90/100.'),'muted small');
+        const nodes=[note];
+        for(const [index,f] of v.frames.entries()){
+          const box=node('section',undefined,'history-detail');
+          box.append(node('h4',t('Aufnahme ','Capture ')+(index+1)+' · '+t('Sequenz ','Sequence ')+f.sequence));
+          if(!f.wheels.length){box.append(node('p',f.reason==='alignment_failed'?t('Ausrichtung nicht bestanden','Alignment failed'):t('Ausgerichtetes Bild nicht verfügbar','Aligned image unavailable'),'muted small'));nodes.push(box);continue;}
+          const labels={visible_digit:t('Optisch erkannt','Optically recognised'),below_threshold:t('Unter Schwelle','Below threshold'),unknown_class:t('Unbekannte Klasse','Unknown class'),tied_class:t('Mehrdeutige Klasse','Tied class')};
+          const summary=shadowDigitText(f.wheels,'candidate',language),rawSummary=shadowDigitText(f.wheels,'raw_class',language);
+          box.append(node('p',t('Optische Ziffernfolge (über Schwelle): ','Optical digit sequence (above threshold): ')+summary));
+          if(rawSummary!==summary)box.append(node('p',t('Rohziffern (auch unter Schwelle): ','Raw digit sequence (including below threshold): ')+rawSummary,'muted small'));
+          const grid=node('div',undefined,'digit-evidence-grid');
+          for(const [i,w] of f.wheels.entries()){
+            const item=node('div',undefined,'digit-evidence-card'+(w.reason==='visible_digit'?'':' digit-evidence-card-failed'));
+            item.append(node('strong',t('Walze ','Roller ')+(i+1)),node('p',t('Rohklasse: ','Raw class: ')+(w.raw_class===null?'—':w.raw_class===10?'?':w.raw_class)),node('p',formattedRawScore(w.score_ppm)+' · '+labels[w.reason],'small'));
+            grid.append(item);
+          }
+          box.append(grid);nodes.push(box);
+        }
+        body.replaceChildren(...nodes);
+      }catch{if(live())body.replaceChildren(node('p',t('V3-Vergleich nicht verfügbar.','V3 comparison unavailable.'),'muted small'));}
+    });
+    row.addEventListener('toggle',event=>{if(event.target===row&&!row.open){disclosure.open=false;close();}});
+    return disclosure;
+  }
   function historyRow(r,a,date,previous){
     const row=node('details',undefined,'history-row');row.dataset.observationId=(r??a).observation_id;
     row.open=previous?.open===true;
@@ -432,6 +508,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     if(r){const detail=node('div',undefined,'history-detail');detail.append(line(t('Rohstand','Raw display'),volume(r.raw_m3)),node('p',time(r.observed_at_ms),'muted small'));if([V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY].includes(r.operational_policy_id))detail.append(line(t('Messrichtlinie','Measurement policy'),r.operational_policy_id));if(modelScore)detail.append(node('p',modelScoreExplanation,'muted small'));if(r.context_assisted)detail.append(node('p',contextExplanation,'muted small'));if(isPartial(r)){if(partial)detail.append(node('p',partialCaptureText(partial),'small'));detail.append(node('p',partialExplanation,'muted small'));}if(isRoller(r)){if(roller){detail.append(node('p',rollerCaptureText(roller),'small'));detail.append(node('p',t('Walzenquellen (Aufnahme 1 / 2 / beide): ','Roller sources (capture 1 / 2 / both): ')+roller.roller_sources.map(v=>v===3?t('beide','both'):String(v)).join(' · '),'small'));}detail.append(node('p',rollerExplanation,'muted small'));}if(isBootstrap(r))detail.append(node('p',bootstrapExplanation,'muted small'));row.append(detail);}
     if(a){row.append(attemptDetails(a));if(a.status!=='accepted')row.append(opticalBlock(a));if(a.has_diagnostic)row.append(details(a,previous?.querySelector('.attempt-images')?.dataset.imagesOpen==='true'));}
     row.append(digitEvidenceDetails(row,a,r));
+    if(a?.has_v3_shadow===true)row.append(shadowDetails(row,a));
     return row;
   }
   function histories(v,force=false){

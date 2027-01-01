@@ -1,0 +1,12 @@
+# Explicit local opt-in, together with the existing qualified V2 model.
+services:
+  reader:
+    environment:
+      WMR_V3_SHADOW_MANIFEST_SHA256: "${WMR_V3_SHADOW_MANIFEST_SHA256:?Set a trusted V3 shadow manifest SHA-256}"
+    volumes:
+      - type: bind
+        source: "${WMR_V3_SHADOW_PACKAGE_DIR:?Set the absolute trusted local V3 shadow package path}"
+        target: /opt/wmr-v3-shadow-package
+        read_only: true
+        bind:
+          create_host_path: false

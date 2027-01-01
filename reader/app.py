@@ -267,7 +267,8 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                 runtime=AcquisitionRuntime(store,readings,
                     capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
                     recognize=recognize,sample=sample,image_slots=image_slots,vision_slots=proposal_slots,
-                    grid_wall_ns=scheduled_grid_wall_ns)
+                    grid_wall_ns=scheduled_grid_wall_ns,
+                    v3_shadow_digest=os.environ.get("WMR_V3_SHADOW_MANIFEST_SHA256") if operational_identity is not None else None)
                 await refresh_runtime()
                 task=asyncio.create_task(runtime.scheduler.run())
                 reconcile_task=asyncio.create_task(reconcile_periodically())
@@ -292,6 +293,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                     current=runtime;runtime=None
                     current.stop_digit_evidence()
                     current.stop_learning()
+                    current.stop_v3_shadow()
                     if reconcile_task is not None:
                         reconcile_task.cancel()
                         await asyncio.gather(reconcile_task,return_exceptions=True)
@@ -731,6 +733,14 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         check_meter_id(meter_id)
         from .learning_export import export_learning
         return await run_in_threadpool(export_learning,store,meter_id)
+
+    @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/v3-shadow")
+    async def get_v3_shadow(meter_id:str,observation_id:str):
+        check_meter_id(meter_id)
+        if not valid_id(observation_id):raise HTTPException(404,"V3 shadow not found")
+        result=await run_in_threadpool(readings.v3_shadow,meter_id,observation_id)
+        if result is None:raise HTTPException(404,"V3 shadow not found")
+        return result
 
     @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/digit-evidence")
     async def get_digit_evidence(meter_id:str,observation_id:str):

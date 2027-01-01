@@ -61,3 +61,5 @@
 !reader/learning_export.py
 !web/learning.mjs
 !reader/portable_config.py
+
+!reader/v3_shadow.py
