@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.9.0 (experimental)
+
+- Schedule optional training capture groups with a local-time cron; retain R3 roller crops and clarify history timing and alignment failures.
+
 ## 0.8.0 (experimental)
 
 - Add an explicit geometry-bound independent R3 primary acquisition mode with two-burst confirmation, durable proof and qualified publication.
