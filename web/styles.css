@@ -499,3 +499,38 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 .history-timing-key.stage-preparation::before{background:#40a580}
 .history-timing-key.stage-recognition::before{background:#e8a12c}
 .history-timing-key.stage-unmeasured::before{background:#89939c}
+
+/* Compact capture-to-model evidence, opened only on explicit request. */
+.r3-pipeline-disclosure{margin:8px 0}.r3-pipeline-body{margin:8px 0}
+.r3-pipeline-gallery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:7px;min-width:0}
+.r3-pipeline-stage{margin:0;border:1px solid var(--line);border-radius:3px;padding:5px;min-width:0;background:var(--panel)}
+.r3-pipeline-stage figcaption{font-size:11px;font-weight:650;margin-bottom:4px;overflow-wrap:anywhere}
+.r3-pipeline-stage:not(.stage-original):not(.stage-oriented):not(.stage-aligned){grid-column:1/-1}
+.r3-pipeline-view{position:relative;overflow:hidden;background:var(--rail);min-width:0}
+.r3-pipeline-view img{position:absolute;display:block;max-width:none;object-fit:fill}
+.r3-pipeline-view.empty{display:grid;place-items:center;color:var(--muted);font-size:10px;text-align:center;overflow-wrap:anywhere}
+.r3-pipeline-scores{margin:8px 0}.r3-pipeline-score-grid{display:grid;grid-template-columns:repeat(8,minmax(0,1fr));gap:3px}
+.r3-pipeline-score{display:grid;gap:3px;text-align:center;border:1px solid var(--line);padding:4px;overflow-wrap:anywhere;font-size:12px}
+@media(max-width:620px){.r3-pipeline-gallery{grid-template-columns:1fr}.r3-pipeline-stage.stage-original,.r3-pipeline-stage.stage-oriented,.r3-pipeline-stage.stage-aligned{max-width:320px;width:100%}.r3-pipeline-score-grid{grid-template-columns:repeat(4,minmax(0,1fr))}}
+
+@media(min-width:621px){.r3-pipeline-gallery{column-gap:13px}.r3-pipeline-stage.stage-original,.r3-pipeline-stage.stage-oriented{position:relative}.r3-pipeline-stage.stage-original::after,.r3-pipeline-stage.stage-oriented::after{content:"→";position:absolute;right:-12px;top:50%;font-size:12px;color:var(--muted)}}
+/* Optional ROI tools do not replace the precision geometry editor. */
+.roi-selection-panel { margin-block:.45rem; padding:.45rem .65rem; border:1px solid var(--border, gray); border-radius:.4rem; }
+.roi-selection-panel summary { cursor:pointer; font-weight:600; }
+.roi-selection-panel .roi-selection-canvas { max-height:380px; width:100%; touch-action:none; cursor:crosshair; }
+.roi-selection-panel .selection-region { fill:rgba(50,150,230,.16); stroke:#75cbff; stroke-width:2px; vector-effect:non-scaling-stroke; pointer-events:none; }
+.roi-selection-panel input[type=number] { width:5rem; margin-inline-start:.5rem; }
+/* Calibration viewing tools are UI-only and do not alter region coordinates. */
+.calibration-viewport-tools{display:grid;gap:4px;margin-bottom:8px;min-width:0}
+.calibration-viewport-actions,.calibration-editor-tools{display:flex;align-items:center;gap:6px;flex-wrap:wrap;min-width:0}
+.calibration-viewport-actions button{min-height:32px;padding:4px 8px}
+.calibration-zoom-value{min-width:4ch;text-align:center;font-variant-numeric:tabular-nums}
+.calibration-viewport-actions button[aria-pressed="true"]{border-color:var(--roi);box-shadow:inset 0 0 0 1px var(--roi)}
+.calibration-mode-hint{margin:0}
+.calibration-canvas[data-view-mode="pan"],.calibration-canvas[data-view-mode="pan"] *{cursor:grab;touch-action:none}
+.calibration-canvas[data-view-mode="group"],.calibration-canvas[data-view-mode="group"] *,
+.calibration-canvas[data-view-mode="guides"],.calibration-canvas[data-view-mode="guides"] *{cursor:move;touch-action:none}
+.calibration-canvas:focus-visible{outline:2px solid var(--roi);outline-offset:2px}
+.wizard-guidance{margin:10px 0;padding:10px 12px;border:1px solid var(--line);border-radius:8px}
+.wizard-guidance p{margin:0 0 4px}
+.wizard-guidance p:last-child{margin:4px 0 0}

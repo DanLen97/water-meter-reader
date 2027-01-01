@@ -69,3 +69,4 @@
 
 !reader/r3_primary.py
 !reader/training_schedule.py
+!reader/r3_pipeline.py

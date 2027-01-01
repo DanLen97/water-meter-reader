@@ -12,9 +12,9 @@ from reader.images import verify_jpeg
 from reader.mqtt_runtime import publication_snapshot
 from reader.mqtt_settings import MqttSettingsStore
 from reader.operational_identity import (approved_r3_identity,R3_PRIMARY_DIGIT_SHA,R3_PRIMARY_QUALITY_SHA,
-      V2_OPERATIONAL_POLICY)
+      V2_OPERATIONAL_POLICY,R3_PRIMARY_POLICY_ID,R3_SINGLE_POLICY_ID)
 from reader.reading_store import DiagnosticPair,ReadingStore,r3_event_valid,_context
-from reader.r3_primary import make_burst,pair_decision,policy_for,canonical
+from reader.r3_primary import make_burst,direct_decision,pair_decision,policy_for,canonical,digests_of
 from reader.scheduler_runtime import ClockSample
 from reader.store import Store
 from reader.v3_shadow_r3 import R3Spec,geometry_fingerprint
@@ -213,8 +213,131 @@ class R3PrimaryTests(unittest.TestCase):
         self.assertIsNone(approved_r3_identity(wrong))
         with self.assertRaises(ValueError):ReadingStore(self.store,operational_identity=self.identity,r3_spec=wrong)
 
+class R3SingleBurstTests(unittest.TestCase):
+    # Same calibrated synthetic fixture; old tests continue exercising the
+    # historical two-burst policy, not the new path by accident.
+    prepared=R3PrimaryTests.prepared
+    snapshot=R3PrimaryTests.snapshot
+
+    def setUp(self):
+        R3PrimaryTests.setUp(self)
+        self.dual_identity=self.identity;self.dual_readings=self.readings
+        self.identity=approved_r3_identity(self.spec,R3_SINGLE_POLICY_ID)
+        self.readings=ReadingStore(self.store,operational_identity=self.identity,r3_spec=self.spec)
+
+    def decide(self,f,b):return direct_decision(b,f.layout,policy_for(f.layout,360000000,2,R3_SINGLE_POLICY_ID),self.identity)
+
+    def write(self,f,b,end,diag,decision=None,proof=None,**overrides):
+        decision=self.decide(f,b) if decision is None else decision
+        self.assertIsNotNone(decision)
+        kwargs={"completed_at_ms":end.utc_ms,"lease_check":lambda:True,"diagnostic":diag}
+        if decision.status==Status.ACCEPTED:
+            kwargs.update(provenance=self.identity,r3_proof={"current":b} if proof is None else proof,
+                          accepted_digests=digests_of(b),clock_session=SESSION,clock_monotonic_ms=b["frames"][-1]["monotonic_ms"])
+        kwargs.update(overrides)
+        return self.readings.record(f,decision,**kwargs)
+
+    def test_direct_single_burst_durable_two_images_and_publication(self):
+        f,b,t,d=self.prepared(100000);decision=self.decide(f,b)
+        self.assertEqual(decision.status,Status.ACCEPTED);self.assertEqual(len(decision.candidates),2)
+        self.assertEqual(decision.accepted.observed_at_ms,b['frames'][-1]['utc_ms'])
+        self.assertIsNone(self.readings.last_accepted(METER))
+        self.assertFalse(self.write(f,b,t,d,proof={'current':b,'previous':None})) # old shape not promotable
+        self.assertFalse(self.write(f,b,t,d,clock_monotonic_ms=0))
+        self.assertFalse(self.write(f,b,t,d,lease_check=lambda:False))
+        bad=copy.deepcopy(b);bad['frames'][0]['optical']['wheels'][7].update(candidate=None,score_ppm=840000,reason='below_threshold');bad['frames'][0]['optical']['reason']='incomplete'
+        self.assertFalse(self.write(f,bad,t,d,decision=decision)) # no partial-wheel proof fabricated
+        self.assertTrue(self.write(f,b,t,d))
+        event=self.readings.last_accepted(METER);self.assertEqual(event.total_ml,1235000);self.assertEqual(event.provenance,self.identity.serialized)
+        self.assertTrue(any(x.publication_allowed for x in self.snapshot().meters))
+        self.assertFalse(any(x.publication_allowed for x in publication_snapshot(self.settings,lambda _:True,operational_identity=self.dual_identity)[1].meters))
+        with self.store.connect() as db:
+            stored=db.execute('SELECT proof FROM reading_r3_primary WHERE observation_id=?',(event.observation_id,)).fetchone()[0]
+            self.assertEqual(stored,canonical({'current':b}))
+            forged=canonical({'current':b,'previous':None})
+            db.execute('UPDATE reading_r3_primary SET proof=?,proof_sha256=? WHERE observation_id=?',(forged,hashlib.sha256(forged.encode()).hexdigest(),event.observation_id))
+        self.assertFalse(any(x.publication_allowed for x in self.snapshot().meters))
+        with self.store.connect() as db:
+            forged_capture=copy.deepcopy(b);forged_capture['frames'][0]['capture_id']='foreign-capture'
+            encoded=canonical({'current':forged_capture})
+            db.execute('UPDATE reading_r3_primary SET proof=?,proof_sha256=? WHERE observation_id=?',(encoded,hashlib.sha256(encoded.encode()).hexdigest(),event.observation_id))
+        self.assertFalse(any(x.publication_allowed for x in self.snapshot().meters))
+        with self.store.connect() as db:
+            db.execute('UPDATE reading_r3_primary SET proof=?,proof_sha256=? WHERE observation_id=?',(stored,hashlib.sha256(stored.encode()).hexdigest(),event.observation_id))
+            db.execute('UPDATE reading_context_clock SET monotonic_ms=0 WHERE observation_id=?',(event.observation_id,))
+        self.assertFalse(any(x.publication_allowed for x in self.snapshot().meters))
+
+    def test_unqualified_either_capture_disagreement_and_no_9_to_0_shortcut(self):
+        def low(e):e[1]['reason']='incomplete';e[1]['wheels'][-1].update(candidate=None,score_ppm=840000,reason='below_threshold')
+        def unknown(e):e[0]['reason']='incomplete';e[0]['wheels'][-1].update(candidate=None,raw_class=10,reason='unknown_class')
+        def quality(e):e[0]['reason']='incomplete';e[0]['wheels'][-1].update(candidate=None,quality_known_ppm=969999,reason='quality_rejected')
+        def unaligned(e):e[0].update(reason='alignment_failed',wheels=[])
+        def conflict(e):e[0]['wheels'][-1].update(candidate=9,raw_class=9);e[1]['wheels'][-1].update(candidate=0,raw_class=0)
+        # Even one perfect frame cannot rescue a missing, weak, or contradictory peer.
+        for i,alter in enumerate((low,unknown,quality,unaligned,conflict)):
+            f,b,t,d=self.prepared(100000+i*10000,alter=alter);result=self.decide(f,b)
+            self.assertEqual(result.status,Status.REJECTED);self.assertTrue(self.write(f,b,t,d))
+            self.assertIsNone(self.readings.last_accepted(METER))
+        self.assertFalse(any(x.publication_allowed for x in self.snapshot().meters))
+
+    def test_native_flow_backward_clock_and_long_gap_controls(self):
+        f,b,t,d=self.prepared(100000,raw='00001233');self.assertEqual(self.decide(f,b).reason,Reason.BACKWARD);self.assertTrue(self.write(f,b,t,d))
+        f,b,t,d=self.prepared(120000,raw='99999999');self.assertEqual(self.decide(f,b).reason,Reason.FLOW);self.assertTrue(self.write(f,b,t,d))
+        f,b,t,d=self.prepared(140000);valid=self.decide(f,b);bad=copy.deepcopy(b);bad['frames'][0]['verified']=False
+        self.assertIsNone(self.decide(f,bad));self.assertFalse(self.write(f,bad,t,d,decision=valid))
+        bad=copy.deepcopy(b);bad['frames'][1]['monotonic_ms']+=1000
+        self.assertIsNone(self.decide(f,bad));self.assertFalse(self.write(f,bad,t,d,decision=valid))
+        replay=copy.deepcopy(b);replay['frames'][0]['optical']['capture_digest']=replay['frames'][1]['optical']['capture_digest']
+        self.assertIsNone(self.decide(f,replay));self.assertFalse(self.write(f,replay,t,d,decision=valid))
+        f,b,t,d=self.prepared(86400000+200000,raw='00001260');result=self.decide(f,b)
+        self.assertEqual(result.status,Status.REJECTED);self.assertEqual(result.reason,Reason.LONG_GAP);self.assertTrue(self.write(f,b,t,d))
+        self.assertIsNone(self.readings.last_accepted(METER))
+
+    def test_upgrade_and_rollback_provenance_no_old_seed_or_accepted_digest_reuse(self):
+        new=self.identity;new_store=self.readings
+        self.identity=self.dual_identity;self.readings=self.dual_readings
+        f,b,t,d=self.prepared(100000);self.assertTrue(R3PrimaryTests.commit(self,f,b,t,d)[0]);old_pending=b
+        self.identity=new;self.readings=new_store
+        f2,b2,t2,d2=self.prepared(120000)
+        replay=copy.deepcopy(b2);replay['frames'][0]['optical']['capture_digest']=old_pending['frames'][0]['optical']['capture_digest']
+        self.assertFalse(self.write(f2,replay,t2,d2))
+        self.assertTrue(self.write(f2,b2,t2,d2));event=self.readings.last_accepted(METER)
+        # New identity accepted a genuinely fresh pair, old pending remained provisional.
+        self.assertEqual(event.provenance,new.serialized)
+        self.identity=self.dual_identity;self.readings=self.dual_readings
+        self.assertFalse(any(m.publication_allowed for m in self.snapshot().meters))
+        f3,b3,t3,d3=self.prepared(150000);self.assertTrue(R3PrimaryTests.commit(self,f3,b3,t3,d3)[0])
+        f4,b4,t4,d4=self.prepared(273000);self.assertTrue(R3PrimaryTests.commit(self,f4,b4,t4,d4,b3)[0])
+        old_event=self.readings.last_accepted(METER);self.assertEqual(old_event.provenance,self.dual_identity.serialized)
+        self.assertTrue(any(m.publication_allowed for m in self.snapshot().meters))
+        self.identity=new;self.readings=new_store
+        self.assertFalse(any(m.publication_allowed for m in self.snapshot().meters))
+        f5,b5,t5,d5=self.prepared(300000);replay=copy.deepcopy(b5)
+        replay['frames'][0]['optical']['capture_digest']=b3['frames'][0]['optical']['capture_digest']
+        self.assertFalse(self.write(f5,replay,t5,d5)) # old first confirmation digest included
+        self.assertTrue(self.write(f5,b5,t5,d5));self.assertTrue(any(m.publication_allowed for m in self.snapshot().meters))
+
+    def test_default_single_explicit_dual_and_invalid_mode_fails_closed(self):
+        from unittest.mock import patch
+        from reader.r3_primary import configured_primary
+        settings={'WMR_R3_PRIMARY':'1','WMR_V3_SHADOW_MODEL':'r3','WMR_V3_SHADOW_THRESHOLD_PPM':'850000','WMR_V3_SHADOW_PROFILE':'target-6-7-70'}
+        for mode,expected in ((None,R3_SINGLE_POLICY_ID),('single',R3_SINGLE_POLICY_ID),('dual',R3_PRIMARY_POLICY_ID),('bad',None)):
+            env=dict(settings)
+            if mode is not None:env['WMR_R3_PRIMARY_MODE']=mode
+            with patch.dict('os.environ',env,clear=True),patch('reader.r3_primary.load_spec',return_value=self.spec) as load,patch('reader.r3_primary.load_artifacts',return_value=(b'd',b'q')),patch('reader.r3_primary.R3Worker',return_value=SimpleNamespace(available=True)):
+                value=configured_primary()
+                if expected is None:self.assertIsNone(value);load.assert_not_called()
+                else:self.assertEqual(value.identity.policy_id,expected)
+
+
 class R3SchedulerTests(unittest.IsolatedAsyncioTestCase):
     async def test_real_scheduler_confirms_second_burst_and_retains_r3_without_v2(self):
+        await self._exercise(False)
+
+    async def test_single_mode_real_scheduler_accepts_first_two_and_normal_interval(self):
+        await self._exercise(True)
+
+    async def _exercise(self,direct):
         import asyncio
         from reader.host_clock import HostClockSampler
         from reader.r3_primary import R3PrimaryVision
@@ -233,8 +356,11 @@ class R3SchedulerTests(unittest.IsolatedAsyncioTestCase):
             cfg=store.get_configuration(METER)
             spec=R3Spec("a"*64,cfg["reference"]["digest"],geometry_fingerprint(cfg),
                         R3_PRIMARY_DIGIT_SHA,R3_PRIMARY_QUALITY_SHA)
-            identity=approved_r3_identity(spec)
+            identity=approved_r3_identity(spec,R3_SINGLE_POLICY_ID if direct else R3_PRIMARY_POLICY_ID)
             readings=ReadingStore(store,operational_identity=identity,r3_spec=spec)
+            if direct:
+                from reader.learning_store import LearningStore
+                learning=LearningStore(store);learning.configure(METER,0,True,'* * * * *','UTC')
             settings=MqttSettingsStore(store.path);settings.initialize()
             settings.patch(settings.public()["revision"],{"url":"mqtt://192.168.10.2","enabled":True})
             clock=VirtualUtcClock()
@@ -261,18 +387,37 @@ class R3SchedulerTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(runtime.scheduler.dispatch_due(),1)
                 await runtime.scheduler.wait_idle()
                 first=readings.history_snapshot(METER,10)["attempts"][0]
-                self.assertEqual(first["status"],"provisional",first)
-                self.assertIsNone(readings.last_accepted(METER))
-                self.assertFalse(any(m.publication_allowed for m in publication_snapshot(settings,lambda _:True,operational_identity=identity)[1].meters))
+                self.assertEqual(first["status"],"accepted" if direct else "provisional",first)
+                self.assertEqual(len(calls),2)
+                self.assertEqual(readings.last_accepted(METER) is not None,direct)
+                self.assertEqual(any(m.publication_allowed for m in publication_snapshot(settings,lambda _:True,operational_identity=identity)[1].meters),direct)
                 self.assertEqual(readings.v3_shadow(METER,first["observation_id"])["frames"][0]["reason"],"complete")
+                if direct:
+                    from reader.learning_burst import parse_burst
+                    self.assertTrue(await asyncio.to_thread(runtime._learning_idle.wait,5))
+                    with store.connect() as db:
+                        row=db.execute('SELECT metadata FROM learning_bursts WHERE observation_id=?',(first['observation_id'],)).fetchone()
+                        self.assertIsNotNone(row);doc=parse_burst(row[0]);self.assertIsNotNone(doc)
+                        self.assertEqual(doc['operational_policy_id'],R3_SINGLE_POLICY_ID)
+                        self.assertEqual(doc['policy']['adapter_policy_id'],R3_SINGLE_POLICY_ID)
                 self.assertTrue(await asyncio.to_thread(runtime._digit_detail_idle.wait,5))
                 visual=readings.v3_shadow(METER,first['observation_id'])['visual_artifacts']['frames']
                 self.assertEqual([a['capture_digest'] for a in visual],[x.digest for x in images[1:3]])
                 for i in range(2):
                     retained=readings.r3_sheet(METER,first['observation_id'],i)
                     self.assertIsNotNone(retained);self.assertEqual((retained.width,retained.height),(640,96))
+                pipelines=readings.v3_shadow(METER,first['observation_id'])['pipeline_artifacts']
+                self.assertEqual([a['capture_digest'] for a in pipelines],[x.digest for x in images[1:3]])
+                for i in range(2):
+                    retained=readings.r3_pipeline_image(METER,first['observation_id'],i)
+                    self.assertIsNotNone(retained);self.assertEqual((retained.width,retained.height),(768,864))
+                    self.assertEqual([s['stage'] for s in pipelines[i]['stages']],
+                        ['original','oriented','aligned','aligned_regions','canonical_rgb','raw_min','chroma_soft','quality_channels'])
                 clock.advance(124);self.assertEqual(runtime.scheduler.dispatch_due(),0)
-                clock.advance(2);self.assertEqual(runtime.scheduler.dispatch_due(),1)
+                clock.advance(2);self.assertEqual(runtime.scheduler.dispatch_due(),0 if direct else 1)
+                if direct:
+                    self.assertEqual(len(calls),2) # 125-second confirmation no longer scheduled.
+                    clock.advance(180);self.assertEqual(runtime.scheduler.dispatch_due(),1)
                 await runtime.scheduler.wait_idle()
                 second=readings.history_snapshot(METER,10)["attempts"][0]
                 self.assertEqual(second["status"],"accepted",second)

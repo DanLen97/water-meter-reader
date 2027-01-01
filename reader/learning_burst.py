@@ -13,7 +13,7 @@ import re
 from types import SimpleNamespace
 
 from .consensus import Policy
-from .operational_identity import R3_PRIMARY_POLICY_ID
+from .operational_identity import R3_PRIMARY_POLICY_IDS
 from .learning_store import canonical, integer, HASH, UUID, LEARNING_REASONS, POLICIES, MAX_TIMESTAMP
 from .volume import MAX_VOLUME_ML
 
@@ -21,7 +21,7 @@ MAX_BURST_METADATA_BYTES=16384
 MAX_RAW_METADATA_BYTES=8192
 MAX_SHADOW_METADATA_BYTES=16384
 MAX_BURST_COUNT=10
-_POLICY_IDS={p.policy_id for p in POLICIES}|{R3_PRIMARY_POLICY_ID}
+_POLICY_IDS={p.policy_id for p in POLICIES}|set(R3_PRIMARY_POLICY_IDS)
 _POLICY_FIELDS={f.name for f in fields(Policy)}
 _ML_POLICY_FIELDS={'max_ml_per_hour','substantial_jump_ml','wrap_window_ml'}
 _ATTEMPT_STATUSES={'accepted','rejected','provisional','failed'}

@@ -8,6 +8,7 @@ services:
       WMR_V3_SHADOW_PROFILE: "${WMR_V3_SHADOW_PROFILE-uniform}"
       WMR_R3_FALLBACK_PILOT: "${WMR_R3_FALLBACK_PILOT-0}"
       WMR_R3_PRIMARY: "${WMR_R3_PRIMARY-0}"
+      WMR_R3_PRIMARY_MODE: "${WMR_R3_PRIMARY_MODE-single}"
     volumes:
       - type: bind
         source: "${WMR_V3_SHADOW_PACKAGE_DIR:?Set the absolute trusted local V3 shadow package path}"

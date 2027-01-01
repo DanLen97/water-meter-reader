@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10.0 (experimental)
+
+- Show retained R3 image transformation pipeline; publish and display physical raw readings only with explicit reset semantics.
+- Add optional verified static anchors, digit-strip proposals, guided setup and zoom/pan, grid movement and reusable manually editable boxes.
+- Qualify a complete matching R3 two-image burst directly under a distinct policy, retaining explicit dual-burst rollback.
+
 ## 0.9.0 (experimental)
 
 - Schedule optional training capture groups with a local-time cron; retain R3 roller crops and clarify history timing and alignment failures.

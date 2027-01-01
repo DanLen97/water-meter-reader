@@ -27,7 +27,7 @@ from .consensus import (
 from .images import VerifiedJpeg, verify_jpeg
 from .digit_evidence import (CapturedDigitEvidence, MAX_FRAMES, MAX_SHEET_BYTES,
                              prepare_retained_frames, evidence_envelope, verified_sheet)
-from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY, operational_layout_supported, approved_r3_identity, is_r3_primary_identity, parse_r3_identity
+from .operational_identity import OperationalIdentity, V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_LAST_CENTER_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY, operational_layout_supported, approved_r3_identity, is_r3_primary_identity, parse_r3_identity, R3_PRIMARY_POLICY_ID, R3_SINGLE_POLICY_ID
 from .digit_evidence import contextualize_retained_frames,label_last_center_frames,label_roller_frames,label_bootstrap_frames
 from .physics_context import (Identity as ContextIdentity,Prior as ContextPrior,Context as PhysicsContext,
     operational_limits,context_proof,native_attempt,serialize_context,deserialize_context)
@@ -300,17 +300,38 @@ def _r3_saved(db,meter_id,observation_id):
                    (meter_id,observation_id)).fetchone()
     if row is None or hashlib.sha256(row["proof"].encode()).hexdigest()!=row["proof_sha256"]:return None
     doc=read_proof(row["proof"])
-    return doc if doc is not None and set(doc)=={"current","previous"} else None
+    if doc is None or type(doc.get("current")) is not dict:return None
+    identity=parse_r3_identity(doc["current"].get("identity"))
+    if identity is None:return None
+    if identity.policy_id==R3_SINGLE_POLICY_ID:
+        return doc if set(doc)=={"current"} else None
+    if set(doc)!={"current","previous"} or (doc["previous"] is not None and type(doc["previous"]) is not dict):return None
+    return doc
+
+
+def _previous_r3_digests(db,meter_id,event):
+    """Keep replay protection across either R3 policy and policy rollback."""
+    from .r3_primary import digests_of
+    if event is None:return set()
+    result=set(event.accepted_digests)
+    identity=parse_r3_identity(event.provenance)
+    if identity is not None:
+        doc=_r3_saved(db,meter_id,event.observation_id)
+        if doc is None or doc["current"]["identity"]!=event.provenance or digests_of(doc["current"])!=event.accepted_digests:return None
+        if identity.policy_id==R3_PRIMARY_POLICY_ID:
+            if doc["previous"] is None:return None
+            result.update(digests_of(doc["previous"]))
+    return result
 
 
 def r3_event_valid(db,event,context,identity):
-    """Publication re-derives an exact accepted R3 pair from durable metadata."""
-    from .r3_primary import pair_decision,policy_for,digests_of,snapshot_of
+    """Publication re-derives the exact accepted, versioned R3 durable proof."""
+    from .r3_primary import direct_decision,pair_decision,policy_for,digests_of,snapshot_of
     from .v3_shadow_r3 import geometry_fingerprint
     try:
         if event is None or not is_r3_primary_identity(identity) or event.provenance!=identity.serialized:return False
         doc=_r3_saved(db,context.meter_id,event.observation_id)
-        if doc is None or doc["previous"] is None:return False
+        if doc is None:return False
         current=doc["current"];snapshot=snapshot_of(current)
         meter=db.execute("SELECT * FROM meters WHERE id=?",(context.meter_id,)).fetchone()
         cfg=configuration_record(db,meter,load_state(db,context.meter_id),reference_meta(db,context.meter_id))
@@ -322,9 +343,22 @@ def r3_event_valid(db,event,context,identity):
                 or (snapshot.meter_id,snapshot.calibration_revision,snapshot.acquisition_revision)!=
                    (context.meter_id,context.layout.calibration_revision,context.acquisition_revision)
                 or digests_of(current)!=event.accepted_digests):return False
-        decision,used=pair_decision(current,doc["previous"],context.layout,
-                                   policy_for(context.layout,context.max_ml_per_hour,context.frame_count),identity)
-        if not used or decision is None or decision.status!=Status.ACCEPTED:return False
+        policy=policy_for(context.layout,context.max_ml_per_hour,context.frame_count,identity.policy_id)
+        if identity.policy_id==R3_SINGLE_POLICY_ID:
+            if (set(doc)!={"current"} or not _clock_session(current["clock_session"])
+                    or any(f["capture_id"]!=f'{event.observation_id}:{f["optical"]["sequence"]}' for f in current["frames"])):return False
+            decision=direct_decision(current,context.layout,policy,identity)
+            # The direct proof also rechecks the exact durable clock marker
+            # written transactionally with the accepted native observation.
+            marker=db.execute("SELECT session,monotonic_ms FROM reading_context_clock WHERE observation_id=?",
+                              (event.observation_id,)).fetchone()
+            if (marker is None or marker["session"]!=current["clock_session"]
+                    or marker["monotonic_ms"]!=current["frames"][-1]["monotonic_ms"]):return False
+        else:
+            if doc["previous"] is None:return False
+            decision,used=pair_decision(current,doc["previous"],context.layout,policy,identity)
+            if not used:return False
+        if decision is None or decision.status!=Status.ACCEPTED:return False
         accepted=decision.accepted
         return (accepted.raw_ml,accepted.total_ml,accepted.observed_at_ms,accepted.capture_sequence)==(
                 event.raw_ml,event.total_ml,event.observed_at_ms,event.capture_sequence)
@@ -392,6 +426,17 @@ def create_r3_sheet_table(db):
         capture_digest TEXT NOT NULL CHECK(length(capture_digest)=64),
         sheet BLOB NOT NULL CHECK(typeof(sheet)='blob' AND length(sheet) BETWEEN 1 AND 65536),
         size_bytes INTEGER NOT NULL CHECK(size_bytes=length(sheet)+64),
+        PRIMARY KEY(observation_id,frame_index))""")
+
+
+def create_r3_pipeline_table(db):
+    """One compact optional diagnostic preview per exact R3 acquisition frame."""
+    db.execute("""CREATE TABLE IF NOT EXISTS reading_r3_pipeline(
+        observation_id TEXT NOT NULL REFERENCES reading_v3_shadow(observation_id) ON DELETE CASCADE,
+        frame_index INTEGER NOT NULL CHECK(typeof(frame_index)='integer' AND frame_index BETWEEN 0 AND 1),
+        metadata TEXT NOT NULL CHECK(typeof(metadata)='text' AND length(CAST(metadata AS BLOB)) BETWEEN 1 AND 4096),
+        image BLOB NOT NULL CHECK(typeof(image)='blob' AND length(image) BETWEEN 1 AND 262144),
+        size_bytes INTEGER NOT NULL CHECK(size_bytes=length(CAST(metadata AS BLOB))+length(image)),
         PRIMARY KEY(observation_id,frame_index))""")
 
 
@@ -486,7 +531,8 @@ def _optical_hint_value(hint, fence, original, overlay):
 
 def _calibration_identity(meter_id,source_id,state,reference):
     return _token(meter_id,source_id,state["geometry_revision"],reference["digest"],
-                  state["orientation"],state["digits"],state["dials"])
+                  state["orientation"],state["digits"],state["dials"],
+                  *([state["static_anchors"]] if state.get("static_anchors") else []))
 
 
 def requires_resume(db,meter_id,state,reference,source_id):
@@ -982,7 +1028,7 @@ class ReadingStore:
 
     def __init__(self,store: Store,retention: Retention|None=None,*,operational_identity:OperationalIdentity|None=None,r3_spec=None):
         if operational_identity is not None and operational_identity!=V2_OPERATIONAL_POLICY:
-            if not is_r3_primary_identity(operational_identity) or approved_r3_identity(r3_spec)!=operational_identity:
+            if not is_r3_primary_identity(operational_identity) or approved_r3_identity(r3_spec,operational_identity.policy_id)!=operational_identity:
                 raise ValueError("Unreviewed operational policy")
         elif r3_spec is not None:raise ValueError("R3 specification without primary policy")
         self._r3_spec=r3_spec
@@ -1006,6 +1052,7 @@ class ReadingStore:
             create_bootstrap_evidence_table(db)
             create_r3_primary_table(db)
             create_r3_sheet_table(db)
+            create_r3_pipeline_table(db)
 
     def prepare(self,meter_id,generation,frame_count,*,capacity_ml=None,clock_session=None,bootstrap_start=None)->AttemptFence:
         """Reserve never-reused capture sequences and snapshot current eligibility.
@@ -1055,8 +1102,8 @@ class ReadingStore:
     def confirm_resume(self,meter_id,generation,reference_digest,manual_event_id,previous_observation_id):
         """Explicit owner-reviewed physical replacement/resume, not a reading.
 
-        Future API must obtain a fresh manual confirmation and show cumulative
-        continuity before invoking this method. Replayed confirmation fails.
+        A fresh manual confirmation establishes the new physical starting
+        point, never a measurement. Replayed confirmation fails.
         """
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
@@ -1072,9 +1119,10 @@ class ReadingStore:
                           previous_observation_id,raw_ml,retained_total_ml,observed_at_ms) VALUES(?,?,?,?,?,?,?,?)""",
                        (meter_id,manual_event_id,context.source_revision,context.layout.calibration_revision,
                         previous_observation_id,context.manual_raw_ml,row["total_ml"],context.manual_at_ms))
-            db.execute("""UPDATE reading_state SET calibration_revision=?,manual_event_id=?,raw_ml=?,observed_at_ms=?,
+            db.execute("""UPDATE reading_state SET calibration_revision=?,manual_event_id=?,raw_ml=?,total_ml=?,observed_at_ms=?,
                           active_attempt_id=NULL,active_acquisition=NULL WHERE meter_id=?""",
-                       (context.layout.calibration_revision,manual_event_id,context.manual_raw_ml,context.manual_at_ms,meter_id))
+                       (context.layout.calibration_revision,manual_event_id,context.manual_raw_ml,context.manual_raw_ml,
+                        context.manual_at_ms,meter_id))
             db.execute("""DELETE FROM reading_resumes WHERE meter_id=? AND id NOT IN
                        (SELECT id FROM reading_resumes WHERE meter_id=? ORDER BY id DESC LIMIT 1000)""",(meter_id,meter_id))
 
@@ -1133,33 +1181,51 @@ class ReadingStore:
                 return False
             r3_encoded=None
             if primary and provenance is not None:
-                from .r3_primary import (canonical,current_bound,pair_decision,policy_for,digests_of)
+                from .r3_primary import (canonical,current_bound,direct_decision,pair_decision,policy_for,digests_of)
                 try:
-                    if type(r3_proof) is not dict or set(r3_proof)!={"current","previous"}:return False
-                    current=r3_proof["current"];previous=r3_proof["previous"]
+                    direct=provenance.policy_id==R3_SINGLE_POLICY_ID
+                    expected={"current"} if direct else {"current","previous"}
+                    if type(r3_proof) is not dict or set(r3_proof)!=expected:return False
+                    current=r3_proof["current"];previous=r3_proof.get("previous")
                     meter=db.execute("SELECT * FROM meters WHERE id=?",(context.meter_id,)).fetchone()
                     cfg=configuration_record(db,meter,load_state(db,context.meter_id),reference_meta(db,context.meter_id))
                     if (not self._r3_spec.matches(cfg,fence.reference_digest)
                             or not current_bound(current,fence,provenance,self._r3_spec.geometry_fingerprint,completed_at_ms)
                             or pair is None or digests_of(current)[-1]!=original.digest):return False
-                    policy=policy_for(context.layout,context.max_ml_per_hour,context.frame_count)
-                    derived,used=pair_decision(current,previous,context.layout,policy,provenance)
-                    if derived!=decision or decision.status not in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):return False
-                    if (decision.status==Status.ACCEPTED)!=used:return False
-                    if used:
-                        prior_row=db.execute("SELECT observation_id,status FROM reading_attempts WHERE meter_id=? ORDER BY rowid DESC LIMIT 1",(context.meter_id,)).fetchone()
-                        if (prior_row is None or prior_row["status"]!="provisional" or prior_row["observation_id"]!=previous["observation_id"]
-                              or _r3_saved(db,context.meter_id,previous["observation_id"])!={"current":previous,"previous":None}
-                              or tuple(accepted_digests)!=digests_of(current)
-                              or clock_session is None or clock_monotonic_ms!=current["frames"][-1]["monotonic_ms"]):return False
+                    policy=policy_for(context.layout,context.max_ml_per_hour,context.frame_count,provenance.policy_id)
+                    if direct:
+                        derived=direct_decision(current,context.layout,policy,provenance)
+                        if derived!=decision or decision.status!=Status.ACCEPTED:return False
+                    else:
+                        derived,used=pair_decision(current,previous,context.layout,policy,provenance)
+                        if derived!=decision or decision.status not in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):return False
+                        if (decision.status==Status.ACCEPTED)!=used:return False
+                        if used:
+                            prior_row=db.execute("SELECT observation_id,status FROM reading_attempts WHERE meter_id=? ORDER BY rowid DESC LIMIT 1",(context.meter_id,)).fetchone()
+                            if (prior_row is None or prior_row["status"]!="provisional" or prior_row["observation_id"]!=previous["observation_id"]
+                                  or _r3_saved(db,context.meter_id,previous["observation_id"])!={"current":previous,"previous":None}):return False
+                        elif previous is not None:return False
+                    if decision.status==Status.ACCEPTED:
+                        if (tuple(accepted_digests)!=digests_of(current) or clock_session is None
+                                or clock_monotonic_ms!=current["frames"][-1]["monotonic_ms"]):return False
                         old=_last(db,context.meter_id)
-                        old_digests=set(old.accepted_digests) if old is not None else set()
-                        if old is not None and parse_r3_identity(old.provenance) is not None:
-                            old_proof=_r3_saved(db,context.meter_id,old.observation_id)
-                            if old_proof is None:return False
-                            old_digests.update(digests_of(old_proof["previous"]))
-                        if old_digests.intersection(digests_of(current)+digests_of(previous)):return False
-                    elif previous is not None:return False
+                        old_digests=_previous_r3_digests(db,context.meter_id,old)
+                        if old_digests is None:return False
+                        current_digests=digests_of(current)+(digests_of(previous) if previous is not None else ())
+                        if old_digests.intersection(current_digests):return False
+                        if direct:
+                            # A mode switch must not reinterpret a pending legacy
+                            # seed as fresh capture evidence, even with new IDs.
+                            pending_row=db.execute("""SELECT p.observation_id FROM reading_attempts a
+                                JOIN reading_r3_primary p USING(observation_id)
+                                WHERE a.meter_id=? AND a.status='provisional'
+                                  AND a.rowid>coalesce((SELECT max(rowid) FROM reading_attempts
+                                    WHERE meter_id=? AND status='accepted'),0)
+                                ORDER BY a.rowid DESC LIMIT 1""",
+                                (context.meter_id,context.meter_id)).fetchone()
+                            if pending_row is not None:
+                                pending=_r3_saved(db,context.meter_id,pending_row["observation_id"])
+                                if pending is None or set(digests_of(pending["current"])).intersection(current_digests):return False
                     r3_encoded=canonical(r3_proof)
                 except (ValueError,TypeError,KeyError,AttributeError,OverflowError):return False
             elif r3_proof is not None:return False
@@ -1374,7 +1440,8 @@ class ReadingStore:
                 # make room. Mandatory retention still counts every child.
                 total=db.execute("""SELECT (SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics)
                                           +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)
-                                          +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)""").fetchone()[0]
+                                          +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)
+                                          +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_pipeline)""").fetchone()[0]
                 if total+sum(item[-1] for item in rows)>self.retention.diagnostic_total_bytes or not current():return False
                 db.executemany("""INSERT INTO reading_digit_evidence(observation_id,frame_index,metadata,sheet,size_bytes)
                                 VALUES(?,?,?,?,?)""",rows)
@@ -1607,7 +1674,8 @@ class ReadingStore:
                 if db.execute('SELECT 1 FROM reading_r3_sheets WHERE observation_id=?',(observation_id,)).fetchone():return False
                 total=db.execute("""SELECT (SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics)
                     +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)
-                    +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)""").fetchone()[0]
+                    +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)
+                                          +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_pipeline)""").fetchone()[0]
                 if total+sum(value[-1] for value in values)>self.retention.diagnostic_total_bytes or not current():return False
                 db.executemany('INSERT INTO reading_r3_sheets VALUES(?,?,?,?,?)',[(observation_id,*value) for value in values])
                 if not current():db.rollback();return False
@@ -1641,6 +1709,84 @@ class ReadingStore:
                 AND length(sheet) BETWEEN 1 AND ?""",(observation_id,frame_index,MAX_SHEET_BYTES)).fetchone()
             return verified_sheet(image['sheet']) if image else None
 
+    @staticmethod
+    def _pipeline_matches_frame(metadata,shadow):
+        from .r3_pipeline import valid_metadata
+        if (shadow.get('schema')!='wmr-v3-target-r3-shadow-v1' or not valid_metadata(metadata)
+                or metadata['frame_index']>=len(shadow['frames'])):return False
+        frame=shadow['frames'][metadata['frame_index']]
+        if (metadata['sequence']!=frame['sequence'] or metadata['capture_digest']!=frame['capture_digest']):return False
+        stages={stage['stage'] for stage in metadata['stages']}
+        return (stages<= {'original','oriented'} if frame['reason']=='alignment_failed'
+                else frame['reason'] in ('complete','incomplete') and len(frame['wheels'])==8)
+
+    def append_r3_pipeline(self,fence,diagnostic,montages,*,completed_at_ms,deadline,allowed=lambda:True):
+        """Best-effort append isolated diagnostic data; no change to readings or raw scores."""
+        from .r3_pipeline import valid_metadata,verified_montage,MAX_METADATA_BYTES
+        def current():return time.monotonic()<deadline and allowed()
+        try:
+            if (not is_r3_primary_identity(self._operational_identity) or not current()
+                    or type(montages) is not tuple or not 1<=len(montages)<=2
+                    or not self.retention.diagnostic_count or not isinstance(fence,AttemptFence)
+                    or not isinstance(diagnostic,DiagnosticPair)):return False
+            indices=set();values=[]
+            for metadata,image in montages:
+                if (not valid_metadata(metadata) or type(image) is not VerifiedJpeg
+                        or verified_montage(image.data,metadata)!=image):return False
+                index=metadata['frame_index']
+                if index in indices:return False
+                indices.add(index)
+                encoded=json.dumps(metadata,separators=(',',':'),ensure_ascii=True,allow_nan=False)
+                if len(encoded.encode())>MAX_METADATA_BYTES:return False
+                values.append((index,metadata,encoded,image.data,len(encoded.encode())+len(image.data)))
+            meter_id=fence.snapshot.meter_id;observation_id=fence.observation_id
+            with self.store.optional_write(deadline,current) as db:
+                if db is None:return False
+                context=_context(db,meter_id,fence.generation,fence.layout.capacity_ml,require_enabled=False)
+                if (not context.operational_layout or context.layout!=fence.layout
+                        or context.acquisition_revision!=fence.snapshot.acquisition_revision
+                        or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
+                        or context.manual_event_id!=fence.manual_event_id or context.geometry_revision!=fence.geometry_revision):return False
+                row=db.execute("""SELECT s.metadata,a.completed_at_ms FROM reading_attempts a
+                    JOIN reading_diagnostics d USING(observation_id) JOIN reading_v3_shadow s USING(observation_id)
+                    WHERE a.meter_id=? AND a.observation_id=? AND d.original=? AND d.overlay=?""",
+                    (meter_id,observation_id,diagnostic.original.data,diagnostic.overlay.data)).fetchone()
+                if row is None or row['completed_at_ms']!=completed_at_ms or not current():return False
+                shadow=json.loads(row['metadata'])
+                if (shadow['meter_id']!=meter_id or shadow['observation_id']!=observation_id
+                        or shadow['reference_digest']!=fence.reference_digest or shadow['geometry_revision']!=fence.geometry_revision
+                        or shadow['calibration_revision']!=fence.snapshot.calibration_revision
+                        or shadow['acquisition_revision']!=fence.snapshot.acquisition_revision
+                        or any(shadow.get(k)!=v for k,v in self._r3_spec.metadata().items())):return False
+                if any(not self._pipeline_matches_frame(value[1],shadow) for value in values):return False
+                if db.execute('SELECT 1 FROM reading_r3_pipeline WHERE observation_id=?',(observation_id,)).fetchone():return False
+                total=db.execute("""SELECT (SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics)
+                    +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)
+                    +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)
+                    +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_pipeline)""").fetchone()[0]
+                if total+sum(v[-1] for v in values)>self.retention.diagnostic_total_bytes or not current():return False
+                db.executemany('INSERT INTO reading_r3_pipeline VALUES(?,?,?,?,?)',[(observation_id,i,e,d,size) for i,_,e,d,size in values])
+                if not current():db.rollback();return False
+                db.commit();return True
+        except Exception:return False
+
+    def r3_pipeline_image(self,meter_id,observation_id,frame_index):
+        from .r3_pipeline import verified_montage,MAX_BYTES
+        if not _integer(frame_index,0,1):return None
+        with self.store.connect() as db:
+            db.execute('BEGIN')
+            row=db.execute("""SELECT s.metadata AS shadow,p.metadata,p.image FROM reading_r3_pipeline p
+                JOIN reading_v3_shadow s USING(observation_id) JOIN reading_attempts a USING(observation_id)
+                WHERE a.meter_id=? AND p.observation_id=? AND p.frame_index=? AND length(p.image) BETWEEN 1 AND ?""",
+                (meter_id,observation_id,frame_index,MAX_BYTES)).fetchone()
+            if row is None:return None
+            try:
+                shadow=json.loads(row['shadow']);m=json.loads(row['metadata'])
+                if (shadow['meter_id']!=meter_id or shadow['observation_id']!=observation_id or m['frame_index']!=frame_index
+                        or not self._pipeline_matches_frame(m,shadow)):return None
+                return verified_montage(row['image'],m)
+            except (TypeError,ValueError,KeyError,AttributeError):return None
+
     def v3_shadow(self,meter_id,observation_id):
         with self.store.connect() as db:
             row=db.execute("""SELECT s.metadata FROM reading_v3_shadow s JOIN reading_attempts a USING(observation_id)
@@ -1654,6 +1800,14 @@ class ReadingStore:
                      'capture_digest':result['frames'][index]['capture_digest'],'stage':'aligned_region_contact_sheet',
                      'width':640,'height':96,'media_type':'image/jpeg'} for index in indexes]}
             except (TypeError,ValueError,AttributeError):pass
+            if result.get('schema')=='wmr-v3-target-r3-shadow-v1':
+                pipeline=[]
+                for artifact in db.execute('SELECT frame_index,metadata FROM reading_r3_pipeline WHERE observation_id=? ORDER BY frame_index',(observation_id,)):
+                    try:
+                        metadata=json.loads(artifact['metadata'])
+                        if metadata['frame_index']==artifact['frame_index'] and self._pipeline_matches_frame(metadata,result):pipeline.append(metadata)
+                    except (TypeError,ValueError,KeyError,AttributeError):pass
+                if pipeline:result['pipeline_artifacts']=pipeline
             pilot=db.execute('SELECT metadata FROM reading_fallback_pilot WHERE observation_id=?',(observation_id,)).fetchone()
             if pilot is not None:
                 # Malformed optional metadata must not conceal the ordinary
@@ -1709,13 +1863,16 @@ class ReadingStore:
         limits=self.retention
         total=db.execute("""SELECT (SELECT COALESCE(SUM(size_bytes),0) FROM reading_diagnostics)
                                   +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_digit_evidence)
-                                  +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)""").fetchone()[0]
+                                  +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_sheets)
+                                          +(SELECT COALESCE(SUM(size_bytes),0) FROM reading_r3_pipeline)""").fetchone()[0]
         if total>limits.diagnostic_total_bytes:
             rows=db.execute("""SELECT d.observation_id,d.size_bytes+
                               COALESCE((SELECT SUM(e.size_bytes) FROM reading_digit_evidence e
                                         WHERE e.observation_id=d.observation_id),0)+
                               COALESCE((SELECT SUM(s.size_bytes) FROM reading_r3_sheets s
-                                        WHERE s.observation_id=d.observation_id),0) AS size_bytes
+                                        WHERE s.observation_id=d.observation_id),0)+
+                              COALESCE((SELECT SUM(p.size_bytes) FROM reading_r3_pipeline p
+                                        WHERE p.observation_id=d.observation_id),0) AS size_bytes
                               FROM reading_diagnostics d JOIN reading_attempts a USING(observation_id)
                               ORDER BY a.rowid""").fetchall()
             for row in rows:
@@ -1729,7 +1886,7 @@ class ReadingStore:
         if event is None:
             return None
         result={"observation_id":event.observation_id,"raw_m3":format_m3(event.raw_ml),
-                "total_m3":format_m3(event.total_ml),"observed_at_ms":event.observed_at_ms,
+                "observed_at_ms":event.observed_at_ms,
                 "calibration_revision":event.calibration_revision,"acquisition_revision":event.acquisition_revision}
         r3_identity=parse_r3_identity(event.provenance)
         if r3_identity is not None and _valid_digests(event.accepted_digests):
@@ -1877,7 +2034,7 @@ class ReadingStore:
             return {"meter_id":meter_id,"readings":readings,"attempts":attempts}
 
     def reading_series(self,meter_id):
-        """Bounded actual accepted totals only, in observation-time order.
+        """Bounded actual accepted physical displays, in observation-time order.
 
         Match existing retention's newest capture-sequence selection. Sorting
         the bounded result by time and storage row ID handles equal timestamps
@@ -1887,20 +2044,31 @@ class ReadingStore:
             db.execute("BEGIN")
             if db.execute("SELECT 1 FROM meters WHERE id=?",(meter_id,)).fetchone() is None:
                 return None
-            rows=db.execute("""SELECT observed_at_ms,total_ml FROM
-                (SELECT observed_at_ms,total_ml,rowid AS event_rowid
+            rows=db.execute("""SELECT observed_at_ms,raw_ml FROM
+                (SELECT observed_at_ms,raw_ml,rowid AS event_rowid
                  FROM accepted_history WHERE meter_id=? ORDER BY capture_sequence DESC LIMIT ?)
                 ORDER BY observed_at_ms,event_rowid""",
                 (meter_id,min(self.retention.history_count,10_000))).fetchall()
+            # A manual replacement is a physical discontinuity, even when
+            # the new display is higher. Do not generate any baseline point.
+            resumes=iter(db.execute("SELECT observed_at_ms FROM reading_resumes WHERE meter_id=? ORDER BY observed_at_ms",(meter_id,)))
+            resume=next(resumes,None)
             points=[]
+            previous_raw=None
             for row in rows:
-                stamp,total=row["observed_at_ms"],row["total_ml"]
+                stamp,raw=row["observed_at_ms"],row["raw_ml"]
+                reset=False
+                while resume is not None and resume["observed_at_ms"]<=stamp:
+                    reset=bool(points)
+                    resume=next(resumes,None)
+                if previous_raw is not None and raw<previous_raw:reset=True
                 # The UI's reading DTO supports UTC through year 9999, a
                 # narrower display domain than SQLite or JavaScript Date.
                 # Never silently skip or convert an unsupported point.
-                if not _integer(stamp,0,253_402_300_799_999) or not _integer(total):
+                if not _integer(stamp,0,253_402_300_799_999) or not _integer(raw):
                     raise ReadingConflict("Accepted reading series is unavailable")
-                points.append({"observed_at_ms":stamp,"total_m3":format_m3(total)})
+                points.append({"observed_at_ms":stamp,"raw_m3":format_m3(raw),"break_before":reset})
+                previous_raw=raw
             return {"meter_id":meter_id,"points":points}
 
     @staticmethod

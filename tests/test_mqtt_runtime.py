@@ -106,6 +106,60 @@ class RuntimeTests(unittest.TestCase):
             self.assertEqual(runtime.tick().status,"ready")
             self.assertEqual(len(server.retained),len(before))
 
+    def test_upgrade_waits_for_fresh_physical_event_then_explicit_reset(self):
+        # Synthetic historic accepted row models an existing v22 installation
+        # where proof continuity used an internal cumulative offset.
+        self.accepted()
+        original=self.readings.last_accepted(METER)
+        with self.store.connect() as db:
+            for table in ("reading_state","accepted_history","last_accepted"):
+                db.execute(f"UPDATE {table} SET total_ml=raw_ml+1000000000 WHERE meter_id=?",(METER,))
+            db.execute("PRAGMA user_version=22")
+        self.store.initialize()
+        old=self.readings.last_accepted(METER)
+        self.assertEqual(old.raw_ml,original.raw_ml)
+        self.assertNotEqual(old.total_ml,old.raw_ml)
+        with fixture() as server:
+            self.enable(server)
+            runtime=MqttRuntime(self.settings,qualified=lambda config:True)
+            root=f"water_meter_reader/{self.settings.private_snapshot().installation_id}/{METER}"
+            server.retained[root+"/water"]="1002.400000"
+            self.assertEqual(runtime.tick().status,"blocked")
+            self.assertEqual(server.messages,[])
+            self.assertEqual(server.retained[root+"/water"],"1002.400000")
+            self.accepted(2_500_000)
+            fresh=self.readings.last_accepted(METER)
+            self.assertEqual(fresh.total_ml,1002500000)
+            self.assertEqual(runtime.tick().status,"ready")
+            self.assertEqual(server.retained[root+"/water"],"2.500000")
+            self.assertNotIn("1002.500000",[payload for _,payload in server.messages])
+            # Review a new physical meter as an explicit reset. The last
+            # accepted event and retained HA payload remain untouched.
+            config=self.store.get_configuration(METER)
+            fresh_cfg=self.store.patch_configuration(METER,config["revision"],"operation",
+                 {"operation":{**OPERATION,"max_rate_m3_per_hour":"360","baseline_m3":"0","enabled":False},"confirm_baseline":True},None)
+            with self.store.connect() as db:
+                manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",(METER,)).fetchone()[0]
+            self.readings.confirm_resume(METER,fresh_cfg["revision"],fresh_cfg["reference"]["digest"],manual,fresh.observation_id)
+            before=len(server.messages)
+            self.assertEqual(runtime.tick().status,"blocked")
+            self.assertEqual(len(server.messages),before)
+            self.assertEqual(self.readings.last_accepted(METER),fresh)
+            self.store.patch_configuration(METER,fresh_cfg["revision"],"operation",
+                {"operation":{**OPERATION,"max_rate_m3_per_hour":"360","baseline_m3":"0","enabled":True},"confirm_baseline":False},None)
+            self.accepted(100_000,reject=True)
+            self.assertEqual(runtime.tick().status,"blocked")
+            self.assertEqual(len(server.messages),before)
+            self.accepted(100_000)
+            self.assertEqual(runtime.tick().status,"ready")
+            latest=self.readings.last_accepted(METER)
+            self.assertEqual((latest.raw_ml,latest.total_ml),(100_000,100_000))
+            self.assertEqual(server.retained[root+"/water"],"0.100000")
+            self.assertEqual(self.readings.history(METER),[latest,fresh,old])
+            server.retained.clear();server.messages.clear()
+            self.assertEqual(MqttRuntime(self.settings,qualified=lambda config:True).tick().status,"ready")
+            self.assertEqual([payload for topic,payload in server.messages if topic==root+"/water"],["0.100000"])
+
     def test_explicit_exclusion_cleanup_even_when_qualification_lost(self):
         with fixture() as server:
             self.enable(server);self.accepted()

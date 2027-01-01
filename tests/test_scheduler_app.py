@@ -134,11 +134,11 @@ class SchedulerAppTests(unittest.TestCase):
             self.assertIsNone(client.get(f"/api/v1/meters/{config['id']}/reading").json()["last_accepted"])
             self.enable(client,config)
             event=self.wait_reading(client,config["id"])
-            self.assertEqual(event["total_m3"],"2.3");self.assertEqual(self.calls,3)
+            self.assertEqual(event["raw_m3"],"2.3");self.assertEqual(self.calls,3)
         # New app/lifespan uses persisted enabled config and durable baseline.
         with self.client() as client:
             newer=self.wait_reading(client,config["id"],event["observation_id"])
-            self.assertEqual(newer["total_m3"],"2.3");self.assertEqual(self.calls,6)
+            self.assertEqual(newer["raw_m3"],"2.3");self.assertEqual(self.calls,6)
 
     def test_source_mutation_cancels_running_generation_and_disarms_acquisition(self):
         self.block_capture=True

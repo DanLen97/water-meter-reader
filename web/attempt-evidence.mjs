@@ -178,10 +178,11 @@ function localUrl(path,resourceUrl){
   if(actual.href!==expected.href||actual.origin!==location.origin||actual.search||actual.hash)invalid();
   return actual.href;
 }
-async function boundedResponse(url,type,limit,signal){
+async function boundedResponse(url,type,limit,signal,expectedDigest=null){
   const response=await fetch(url,{method:'GET',credentials:'same-origin',cache:'no-store',redirect:'error',
     headers:{Accept:type},signal});
-  if(!response.ok||response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!==type){
+  if(!response.ok||response.headers.get('content-type')?.split(';')[0].trim().toLowerCase()!==type||
+     (expectedDigest!==null&&response.headers.get('etag')!==('\"'+expectedDigest+'\"'))){
     await response.body?.cancel().catch(()=>{});throw new Error('Evidence unavailable');
   }
   const length=response.headers.get('content-length');
@@ -213,6 +214,16 @@ export function validatedSheet(bytes){
 // Shared strict same-origin, bounded sheet reader for distinct V2 and R3 visual evidence.
 export async function fetchValidatedSheet(path,resourceUrl,signal){
   return validatedSheet(await boundedResponse(localUrl(path,resourceUrl),'image/jpeg',MAX_SHEET,signal));
+}
+
+export async function fetchValidatedPipeline(path,resourceUrl,expectedDigest,signal){
+  if(!HASH.test(expectedDigest))invalid();
+  const bytes=await boundedResponse(localUrl(path,resourceUrl),'image/jpeg',256*1024,signal,expectedDigest);
+  const {width,height}=jpegHeaderDimensions(bytes);
+  if(width!==768||height!==864)invalid();
+  let binary='';
+  for(let i=0;i<bytes.length;i+=8192)binary+=String.fromCharCode(...bytes.subarray(i,i+8192));
+  return 'data:image/jpeg;base64,'+btoa(binary);
 }
 
 export async function showAttemptEvidence({target,meterId,observationId,calibrationRevision=null,acquisitionRevision=null,

@@ -14,7 +14,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from starlette.concurrency import run_in_threadpool
 
 from .store import Store
-from .portable_config import PORTABLE_FIELDS, validate_portable, validate_local_credentials
+from .portable_config import PORTABLE_FIELDS, PORTABLE_OPTIONAL_FIELDS, validate_portable, validate_local_credentials
 from .learning_store import LearningStore, LearningConflict
 from .reading_store import ReadingStore, ReadingConflict, Retention
 from .volume import parse_m3
@@ -22,7 +22,7 @@ from .security import deployment_mode, check_request, configured_hosts, json_bod
 from .camera import CameraError, CameraPolicy, credentials_from, fetch_jpeg, invalid_source
 from .images import ImageError, MAX_IMAGE_BYTES, MAX_BASE64_JPEG_CHARS, decode_reference_base64, verify_jpeg
 from .calibration import CalibrationError, validate_orientation
-from .vision import build_proposal
+from .vision import build_proposal, static_anchor_preview
 from .recognition_diagnostic import build_recognition_diagnostic
 from .roller import DigitEngine
 from .tesseract_roller import TesseractDigitEngine
@@ -786,6 +786,16 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             raise HTTPException(404,"R3 crop sheet not found")
         return Response(image.data,media_type="image/jpeg",headers=image.headers)
 
+    @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/v3-shadow/{frame_index}/pipeline")
+    async def get_r3_pipeline_image(meter_id:str,observation_id:str,frame_index:str,request:Request):
+        check_meter_id(meter_id)
+        if not valid_id(observation_id) or frame_index not in ("0","1"):
+            raise HTTPException(404,"R3 pipeline image not found")
+        await claim_image_slot(request)
+        image=await run_in_threadpool(readings.r3_pipeline_image,meter_id,observation_id,int(frame_index))
+        if image is None:raise HTTPException(404,"R3 pipeline image not found")
+        return Response(image.data,media_type="image/jpeg",headers=image.headers)
+
     @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/digit-evidence")
     async def get_digit_evidence(meter_id:str,observation_id:str):
         check_meter_id(meter_id)
@@ -880,14 +890,29 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             raise CalibrationError("Expected configuration JSON object")
         return data
 
-    async def compute_proposal(image_input, orientation, revision, geometry_revision, *, encoded=False):
+    def proposal_options(data,base_fields):
+        options={k:v for k,v in data.items() if k not in base_fields}
+        if set(options) not in (set(),{"digit_roi","wheel_count"},{"anchor_preview"}):
+            raise CalibrationError("Invalid proposal options")
+        if "digit_roi" in options and (options["digit_roi"] is None or options["wheel_count"] is None):
+            raise CalibrationError("Digit strip and count are required")
+        if "anchor_preview" in options:
+            value=options["anchor_preview"]
+            if not isinstance(value,dict) or value.keys()!={"digits","dials","static_anchors"}:
+                raise CalibrationError("Anchor preview requires geometry and static anchors")
+        return options
+
+    async def compute_proposal(image_input, orientation, revision, geometry_revision, *, encoded=False, options=None):
         if proposal_slots.locked():
             raise ImageError("proposal_busy", "Proposal processing is busy; try again", 429)
         await proposal_slots.acquire()
 
         def run():
             image = decode_reference_base64(image_input) if encoded else image_input
-            return build_proposal(image, orientation, revision, geometry_revision)
+            if options and "anchor_preview" in options:
+                return {"anchor_preview":static_anchor_preview(image,orientation,**options["anchor_preview"],probe=True),
+                        "reference":{"raw_digest":image.digest,"orientation":orientation,"revision":revision,"geometry_revision":geometry_revision}}
+            return build_proposal(image, orientation, revision, geometry_revision,**(options or {}))
 
         try:
             worker = asyncio.create_task(asyncio.to_thread(run))
@@ -912,30 +937,34 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @app.post("/api/v1/proposals")
     async def propose_transient(request: Request):
         data = await calibration_body(request, reserve_image=True)
-        if data.keys() != {"reference_jpeg_base64","orientation"}:
+        base={"reference_jpeg_base64","orientation"}
+        if not base<=data.keys():
             raise CalibrationError("Proposal requires raw JPEG and orientation")
+        options=proposal_options(data,base)
         orientation = validate_orientation(data["orientation"])
-        return await compute_proposal(data["reference_jpeg_base64"],orientation,None,None,encoded=True)
+        return await compute_proposal(data["reference_jpeg_base64"],orientation,None,None,encoded=True,options=options)
 
     @app.post("/api/v1/meters/{meter_id}/proposals")
     async def propose_stored(meter_id: str, request: Request):
         check_meter_id(meter_id)
         try:
             async with asyncio.timeout(calibration_read_timeout_seconds):
-                data = await json_body(request, 1024)
+                data = await json_body(request, 16384)
         except TimeoutError:
             raise HTTPException(408,"Stored proposal request timed out") from None
-        if (not isinstance(data,dict) or data.keys() != {"expected_revision","reference_digest","orientation"}
+        base={"expected_revision","reference_digest","orientation"}
+        if (not isinstance(data,dict) or not base<=data.keys()
                 or not isinstance(data["reference_digest"],str)
                 or not re.fullmatch(r"[a-f0-9]{64}",data["reference_digest"])):
             raise CalibrationError("Stored proposal requires configuration revision, reference digest and orientation")
+        options=proposal_options(data,base)
         orientation = validate_orientation(data["orientation"])
         await claim_image_slot(request)
         snapshot = await run_in_threadpool(store.proposal_snapshot,meter_id,data["expected_revision"],data["reference_digest"])
         if snapshot is None:
             raise HTTPException(404,"Meter not found")
         image,geometry_revision = snapshot
-        result = await compute_proposal(image,orientation,data["expected_revision"],geometry_revision)
+        result = await compute_proposal(image,orientation,data["expected_revision"],geometry_revision,options=options)
         await run_in_threadpool(store.check_proposal_snapshot,meter_id,data["expected_revision"],
                                 data["reference_digest"],geometry_revision)
         return result
@@ -967,15 +996,16 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         # Legacy import creates an unconfirmed paused copy. The setup wizard
         # can explicitly review both calibration and manual baseline before
         # the same atomic import, without weakening portable validation.
-        confirmed=data.keys()==PORTABLE_FIELDS|controls|confirmations
+        fields=PORTABLE_FIELDS|(data.keys()&PORTABLE_OPTIONAL_FIELDS)
+        confirmed=data.keys()==fields|controls|confirmations
         if confirmed and (data["confirm_calibration"] is not True or data["confirm_baseline"] is not True):
             raise CalibrationError("Explicitly confirm calibration and the initial manual baseline")
-        if ((not confirmed and data.keys()!=PORTABLE_FIELDS|controls) or data["confirm_new"] is not True
+        if ((not confirmed and data.keys()!=fields|controls) or data["confirm_new"] is not True
                 or type(data["acknowledge_conflicts"]) is not bool
                 or not isinstance(data["review_token"],str)
                 or re.fullmatch(r"[0-9a-f]{64}",data["review_token"]) is None):
             raise CalibrationError("Explicit portable import confirmation required")
-        setup=await run_in_threadpool(validate_portable,{k:v for k,v in data.items() if k in PORTABLE_FIELDS},normalize_name,camera_policy)
+        setup=await run_in_threadpool(validate_portable,{k:v for k,v in data.items() if k in fields},normalize_name,camera_policy)
         credentials=validate_local_credentials(setup,data["credentials"])
         try:
             result=await run_in_threadpool(store.import_portable,setup,data["review_token"],data["acknowledge_conflicts"],credentials,confirmed=confirmed)
@@ -989,7 +1019,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         data = await calibration_body(request, reserve_image=True)
         keys = {"name","source_id","source_revision","reference_jpeg_base64","orientation","digits","dials","operation",
                 "confirm_calibration","confirm_baseline"}
-        if data.keys() != keys:
+        if not keys<=data.keys() or data.keys()-keys-{"static_anchors"} or ("static_anchors" in data and not isinstance(data["static_anchors"],list)):
             raise CalibrationError("Complete setup requires all configuration fields")
         if data["confirm_calibration"] is not True or data["confirm_baseline"] is not True:
             raise CalibrationError("Explicitly confirm calibration and the initial manual baseline")
@@ -999,7 +1029,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         image=await run_in_threadpool(decode_reference_base64, data["reference_jpeg_base64"])
         try:
             result=await run_in_threadpool(store.create_setup, str(uuid4()), name, data["source_id"], data["source_revision"],
-                                           image, data["orientation"], data["digits"], data["dials"], data["operation"])
+                                           image, data["orientation"], data["digits"], data["dials"], data["operation"], data.get("static_anchors"))
             await refresh_runtime()
             return result
         except OverflowError as exc:
@@ -1029,7 +1059,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             if "reference_jpeg_base64" in changes:
                 await claim_image_slot(request)
                 image = await run_in_threadpool(decode_reference_base64, changes.pop("reference_jpeg_base64"))
-        elif step in {"digits","dials"}:
+        elif step in {"digits","dials","static_anchors"}:
             if changes.keys() != {step}:
                 raise CalibrationError("Region step contains invalid fields")
         elif step == "operation":

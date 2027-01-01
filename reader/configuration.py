@@ -149,6 +149,7 @@ def configuration_record(db, meter, state, reference):
         "confirmed_geometry_revision":state["confirmed_geometry_revision"] if status == "confirmed" else None,
         "calibration_status":status, "reference":reference,
         "orientation":state["orientation"], "digits":state["digits"], "dials":state["dials"],
+        **({"static_anchors":state["static_anchors"]} if state.get("static_anchors") else {}),
         "operation":{**DEFAULT_OPERATION, **state["operation"], "baseline_m3":format_m3(meter["baseline_ml"]),
                      "baseline_confirmed":state["baseline_confirmed"] and issue is None,
                      "baseline_confirmation_error":reason},

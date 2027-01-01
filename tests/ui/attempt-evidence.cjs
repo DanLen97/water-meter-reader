@@ -10,7 +10,7 @@ const attempt={observation_id:observation,status:'rejected',reason:'burst_readin
 const legacy={...attempt,observation_id:other,completed_at_ms:1798636700000,reason:'camera_timeout',status:'failed',candidate_raw_m3:null};delete legacy.has_digit_evidence;
 const accepted={observation_id:observation,raw_m3:'12.3',total_m3:'12.3',observed_at_ms:1798636800000,calibration_revision:calibration,acquisition_revision:acquisition};
 
-async function withPage({language='en',width=360,ingress=true,metadata=evidence(),metadataStatus=200,invalidSheet=false,acceptedReading=false,mode='disagreement',historyView=true,contextual=false,latestFailed=false,partial=false,completeIndex=1,retained=true,roller=false,rollerIndex=0,bootstrap=false,shadow=null}={},run){
+async function withPage({language='en',width=360,ingress=true,metadata=evidence(),metadataStatus=200,invalidSheet=false,acceptedReading=false,mode='disagreement',historyView=true,contextual=false,latestFailed=false,partial=false,completeIndex=1,retained=true,roller=false,rollerIndex=0,bootstrap=false,shadow=null,pipelineImage=null,pipelineDigest=null}={},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-digit-evidence':'';
   const base='/api/v1/meters/'+meter+'/attempts/'+observation+'/digit-evidence';
   const requests=[],external=[];let newest=false;
@@ -33,6 +33,9 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
     if(local===base&&req.method==='GET'){
       res.writeHead(metadataStatus,{'Content-Type':'application/json'});
       return res.end(JSON.stringify(metadata));
+    }
+    if(local.startsWith(base.replace('/digit-evidence','/v3-shadow')+'/')&&local.endsWith('/pipeline')&&pipelineImage&&req.method==='GET'){
+      res.writeHead(200,{'Content-Type':'image/jpeg','ETag':'\"'+pipelineDigest+'\"'});return res.end(pipelineImage);
     }
     if((local.startsWith(base+'/')||local.startsWith(base.replace('/digit-evidence','/v3-shadow')+'/'))&&local.endsWith('/sheet')&&req.method==='GET'){
       res.writeHead(200,{'Content-Type':'image/jpeg'});
@@ -402,7 +405,7 @@ test('R3 crops are shown per exact retained frame, lazy, and malformed or missin
       await disclosure.locator('summary').click();
       await disclosure.locator('.digit-evidence-card').last().waitFor();
       if(mode==='valid'){
-        await disclosure.locator('.digit-evidence-crop img').last().waitFor();
+        await disclosure.locator('.digit-evidence-crop img').nth(15).waitFor();
         assert.equal(await disclosure.locator('.digit-evidence-crop img').count(),16);
         assert.equal(await disclosure.locator('.digit-evidence-crop img').nth(7).evaluate(img=>img.style.left),'-700%');
         assert.deepEqual(requests.filter(r=>r.path.startsWith(sheetBase+'/')).map(x=>x.path),[sheetBase+'/0/sheet',sheetBase+'/1/sheet']);
@@ -416,4 +419,40 @@ test('R3 crops are shown per exact retained frame, lazy, and malformed or missin
       assert.equal(await row.getAttribute('open'),null);
     });
   }
+});
+
+
+test('R3 image pipeline renders validated per-stage previews and exact scores from one lazy local image',async()=>{
+ const {pilotShadow}=require('../fallback-pilot-fixture.cjs'),{image,digest,artifact}=require('../r3-pipeline-fixture.cjs');
+ for(const [language,width,mode] of [['de',360,'complete'],['en',1200,'alignment_failed'],['de',360,'invalid_digest'],['en',360,'forged_stage']]){
+  const shadow=pilotShadow(meter,observation,other,'rejected');
+  if(mode==='alignment_failed')shadow.frames[0]={...shadow.frames[0],reason:'alignment_failed',wheels:[]};
+  shadow.pipeline_artifacts=[artifact(shadow.frames[0],0)];
+  if(mode==='forged_stage')shadow.pipeline_artifacts[0].stages[0].rect=[0,0,1,1];
+  await withPage({language,width,mode:'incomplete',shadow,pipelineImage:image,pipelineDigest:mode==='invalid_digest'?'f'.repeat(64):digest},async({page,requests,base})=>{
+   const row=page.locator('.history-row').first();await row.waitFor();await row.locator(':scope > summary').click();
+   const v3=row.locator('.v3-shadow-disclosure');await v3.locator(':scope > summary').click();
+   const pipelinePath=base.replace('/digit-evidence','/v3-shadow')+'/0/pipeline';
+   if(mode==='forged_stage'){
+     await v3.getByText('No retained image pipeline.',{exact:true}).first().waitFor();
+     assert.equal(await v3.locator('.r3-pipeline-disclosure').count(),0);
+     assert.equal(requests.filter(r=>r.path===pipelinePath).length,0);return;
+   }
+   const panel=v3.locator('.r3-pipeline-disclosure');await panel.waitFor();
+   assert.equal(requests.filter(r=>r.path===pipelinePath).length,0);
+   await panel.locator(':scope > summary').click();
+   if(mode==='invalid_digest'){
+     await panel.getByText('Gespeicherte Bildpipeline nicht verfügbar.',{exact:true}).waitFor();
+     assert.equal(await panel.locator('img').count(),0);return;
+   }
+   await panel.locator('.r3-pipeline-view img').last().waitFor();
+   const n=mode==='alignment_failed'?2:8;
+   assert.equal(await panel.locator('.r3-pipeline-view img').count(),n);
+   await page.waitForFunction(()=>[...document.querySelectorAll('.r3-pipeline-view img')].every(i=>i.complete&&i.naturalWidth===768&&i.naturalHeight===864));
+   assert.equal(requests.filter(r=>r.path===pipelinePath).length,1);
+   assert.equal(await panel.locator('.r3-pipeline-score').count(),mode==='alignment_failed'?0:8);
+   if(mode==='alignment_failed')assert(await panel.getByText('Recognition did not run: alignment failed.',{exact:true}).isVisible());
+   await panel.locator(':scope > summary').click();await page.waitForFunction(()=>document.querySelector('.r3-pipeline-body').childElementCount===0);
+  });
+ }
 });

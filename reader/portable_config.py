@@ -1,15 +1,17 @@
 """Versioned per-meter portability, independent of instance identifiers."""
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import base64
 import hashlib
 import json
 from .calibration import (CalibrationError, validate_orientation, orientation_frame,
-    validate_geometry, validate_operation, validate_rollover_capacity, require_compatible_baseline)
+    validate_geometry, validate_operation, validate_rollover_capacity, require_compatible_baseline,validate_static_anchors)
+from .vision import require_static_anchor_coverage
 from .images import decode_reference_base64, VerifiedJpeg
 from .volume import parse_m3
 from .camera import credentials_from
 
 PORTABLE_FIELDS = {"schema", "name", "camera", "reference_jpeg_base64", "orientation", "digits", "dials", "operation"}
+PORTABLE_OPTIONAL_FIELDS={"static_anchors"}
 OPERATION_FIELDS = {"interval_seconds", "frames_per_attempt", "retry_count", "max_rate_m3_per_hour", "baseline_m3", "rollover_capacity_m3"}
 
 
@@ -35,11 +37,13 @@ class PortableSetup:
     orientation: dict
     geometry: dict
     operation: dict
+    static_anchors: list=field(default_factory=list)
 
     def document(self, *, reference_digest=False):
         return {"schema":1,"name":self.name,"camera":self.camera,
                 "reference_jpeg_base64":self.image.digest if reference_digest else base64.b64encode(self.image.data).decode("ascii"),
                 "orientation":self.orientation,
+                **({"static_anchors":self.static_anchors} if self.static_anchors else {}),
                 **{kind:[{k:v for k,v in item.items() if k!="id"} for item in self.geometry[kind]]
                    for kind in ("digits","dials")},
                 "operation":{k:v for k,v in self.operation.items() if k in OPERATION_FIELDS}}
@@ -57,7 +61,8 @@ class PortableSetup:
 
 
 def validate_portable(data, normalize_name, policy):
-    _object(data,PORTABLE_FIELDS)
+    if not isinstance(data,dict) or not PORTABLE_FIELDS<=data.keys() or data.keys()-PORTABLE_FIELDS-PORTABLE_OPTIONAL_FIELDS:
+        raise CalibrationError("Invalid portable configuration fields")
     if type(data["schema"]) is not int or data["schema"] != 1:
         raise CalibrationError("Unsupported portable configuration version")
     name=normalize_name(data["name"])
@@ -74,7 +79,9 @@ def validate_portable(data, normalize_name, policy):
     operation=validate_operation({**op,"enabled":False,"ha_included":False},complete=True)
     validate_rollover_capacity(geometry,frame,operation["rollover_capacity_m3"])
     require_compatible_baseline(geometry,frame,parse_m3(operation["baseline_m3"]))
-    return PortableSetup(name,camera,image,orientation,geometry,operation)
+    anchors=validate_static_anchors(data.get("static_anchors",[]),frame)
+    require_static_anchor_coverage(image,orientation,geometry,anchors)
+    return PortableSetup(name,camera,image,orientation,geometry,operation,anchors)
 
 
 def validate_local_credentials(setup, value):

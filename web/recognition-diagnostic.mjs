@@ -83,6 +83,8 @@ const validModelId=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9._-]{0
 // operational. This is read-only metadata, never client qualification.
 export const V2_OPERATIONAL_POLICY='own-window-rollover-v2-static-burst-v1';
 export const R3_PRIMARY_POLICY='own-target-r3-two-burst-primary-v1';
+export const R3_SINGLE_POLICY='own-target-r3-single-burst-primary-v1';
+export const isR3Policy=value=>value===R3_PRIMARY_POLICY||value===R3_SINGLE_POLICY;
 export const V2_CONTEXT_POLICY='own-window-rollover-v2-static-burst-physics-context-v1';
 export const V2_PARTIAL_POLICY='own-window-rollover-v2-static-burst-last-center-absent-v1';
 export function operationalMetadata(value){
@@ -93,7 +95,7 @@ export function operationalMetadata(value){
      value.phase.diagnostic_only!==true)return null;
   if(policy_id===V2_OPERATIONAL_POLICY){
     if(model_id!=='own-window-rollover-v2'||value.phase.available!==available||value.phase.model_id!==(available?model_id:null))return null;
-  }else if(policy_id===R3_PRIMARY_POLICY){
+  }else if(isR3Policy(policy_id)){
     if(model_id!=='own-target-wheel-v3-r3-experimental'||value.phase.available!==false||value.phase.model_id!==null)return null;
   }else return null;
   return {available,model_id,policy_id,clock_policy,clock_ready,scope};

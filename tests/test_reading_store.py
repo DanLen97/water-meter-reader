@@ -250,7 +250,7 @@ class ReadingStoreTests(unittest.TestCase):
         self.assertEqual(len(self.readings.history(METER)),1)
         self.assertFalse(self.commit(fence,decision,done))
 
-    def test_explicit_replacement_preserves_cumulative_and_old_accepted(self):
+    def test_explicit_replacement_resets_physical_baseline_preserves_old_accepted(self):
         from reader.reading_store import ReadingConflict
         first=self.prepare()
         d,done=self.evaluate(first,[2_400_000]*3)
@@ -269,10 +269,11 @@ class ReadingStoreTests(unittest.TestCase):
                "confirm_baseline":False},None)
         self.assertEqual(self.readings.last_accepted(METER),accepted)
         nxt=self.prepare()
-        self.assertEqual((nxt.snapshot.confirmed.raw_ml,nxt.snapshot.confirmed.total_ml),(100_000,2_400_000))
+        self.assertEqual((nxt.snapshot.confirmed.raw_ml,nxt.snapshot.confirmed.total_ml),(100_000,100_000))
         d,done=self.evaluate(nxt,[200_000]*3)
         self.assertTrue(self.commit(nxt,d,done))
-        self.assertEqual(self.readings.last_accepted(METER).total_ml,2_500_000)
+        self.assertEqual((self.readings.last_accepted(METER).raw_ml,self.readings.last_accepted(METER).total_ml),(200_000,200_000))
+        self.assertEqual(self.readings.history(METER)[-1],accepted)
         self.assertEqual(len(self.readings.history(METER)),2)
 
     def test_rollover_requires_explicit_layout_capacity(self):
