@@ -198,6 +198,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     mqtt_runtime=None
     operational_identity=None
     host_sampler=None
+    r3_primary=None
 
     async def scheduled_camera(source):
         return await fetch_jpeg(source,camera_policy,timeout_seconds=camera_timeout_seconds)
@@ -222,18 +223,20 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     @asynccontextmanager
     async def lifespan(_app):
         nonlocal runtime, window_model, mqtt_runtime, readings, operational_identity, host_sampler
-        nonlocal packaged_phase, wheel_engine
+        nonlocal packaged_phase, wheel_engine, r3_primary
         # A restarted lifespan must not retain old authority if the package or
         # clock policy is unavailable this time.
         readings=ReadingStore(store,retention)
-        operational_identity=None;host_sampler=None
+        operational_identity=None;host_sampler=None;r3_primary=None
         await run_in_threadpool(store.initialize)
         await run_in_threadpool(readings.apply_retention)
         await run_in_threadpool(mqtt_settings.initialize)
         task=None;reconcile_task=None
         mqtt_runtime=None;mqtt_task=None
         try:
-            if owns_window_model:
+            from .r3_primary import PRIMARY_ENV,configured_primary
+            primary_setting=os.environ.get(PRIMARY_ENV,"0")
+            if owns_window_model and primary_setting=="0":
                 # The operator explicitly chooses exactly one local package.
                 # A conflicting or invalid configuration never falls back to
                 # another model, including the approved operational V2.
@@ -247,7 +250,15 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
             recognize=(scheduled_recognize if scheduled_recognize is not None else
                        (WindowDiagnosticVision(window_model) if window_model is not None else PhaseVision(UnavailableWheelPhaseEngine())))
             sample=scheduled_sample
-            if normal_acquisition and window_model is not None and window_model.available:
+            if normal_acquisition and primary_setting=="1":
+                r3_primary=await run_in_threadpool(configured_primary)
+                if r3_primary is not None:
+                    from .host_clock import HostClockSampler
+                    host_sampler=HostClockSampler(assume_synchronized=True)
+                    operational_identity=r3_primary.identity
+                    recognize=r3_primary;sample=host_sampler
+                    readings=ReadingStore(store,retention,operational_identity=operational_identity,r3_spec=r3_primary.spec)
+            if normal_acquisition and primary_setting=="0" and window_model is not None and window_model.available:
                 identity=approved_operational_identity(getattr(window_model,"verified_spec",None))
                 if identity is not None:
                     from .host_clock import HostClockSampler,HOST_CLOCK_POLICY_ID
@@ -268,7 +279,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                     capture=scheduled_capture if scheduled_capture is not None else scheduled_camera,
                     recognize=recognize,sample=sample,image_slots=image_slots,vision_slots=proposal_slots,
                     grid_wall_ns=scheduled_grid_wall_ns,
-                    v3_shadow_digest=os.environ.get("WMR_V3_SHADOW_MANIFEST_SHA256") if operational_identity is not None else None,
+                    v3_shadow_digest=os.environ.get("WMR_V3_SHADOW_MANIFEST_SHA256") if operational_identity is not None and r3_primary is None else None,
                     v3_shadow_threshold_env=os.environ.get("WMR_V3_SHADOW_THRESHOLD_PPM"),
                     v3_shadow_model_env=os.environ.get("WMR_V3_SHADOW_MODEL"),
                     v3_shadow_profile_env=os.environ.get("WMR_V3_SHADOW_PROFILE"),
@@ -281,8 +292,9 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                 # cleanup may still run, never production measurement output.
                 mqtt_runtime=MqttRuntime(mqtt_settings)
             else:
-                model=window_model;identity=operational_identity;clock=host_sampler
+                model=window_model;identity=operational_identity;clock=host_sampler;primary=r3_primary
                 def currently_qualified(config):
+                    if primary is not None:return primary.is_supported(config) and primary.identity==identity and clock.ready is True
                     return (operational_model_supported(model) and approved_operational_identity(model.verified_spec)==identity
                             and clock.ready is True and operational_layout_supported(config))
                 mqtt_runtime=MqttRuntime(mqtt_settings,qualified=currently_qualified,operational_identity=identity,
@@ -312,6 +324,9 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
                         await mqtt_task
                 finally:
                     try:
+                        if r3_primary is not None:
+                            await run_in_threadpool(r3_primary.close)
+                            r3_primary=None
                         if owns_window_model and window_model is not None:
                             await run_in_threadpool(window_model.close)
                             window_model=None
@@ -418,7 +433,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         # Explicit saved-reference tests remain diagnostic even when the
         # separate normal operational acquisition policy is selected.
         if operational_identity is not None:
-            result["operational"]={"available":bool(available and approved_operational_identity(
+            result["operational"]={"available":bool(r3_primary.available if r3_primary is not None else available and approved_operational_identity(
                 getattr(window_model,"verified_spec",None))==operational_identity),
                 "model_id":operational_identity.model_id,"policy_id":operational_identity.policy_id,
                 "clock_policy":operational_identity.clock_policy,"clock_ready":bool(host_sampler is not None and host_sampler.ready),

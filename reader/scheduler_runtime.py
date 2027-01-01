@@ -45,6 +45,7 @@ from .wheel_phase import WheelPhaseEvidence
 from .store import MAX_ENABLED_METERS
 from .volume import parse_m3, MAX_VOLUME_ML
 from .learning_store import LearningStore
+from .r3_primary import R3PrimaryVision,R3Pending,make_burst,pair_decision,digests_of,policy_for,CONFIRM_DELAY_SECONDS
 
 
 @dataclass(frozen=True)
@@ -151,6 +152,9 @@ class _Evaluated:
     learning_policy: Policy | None = None
     pilot_frames: tuple[Frame,...] = ()
     pilot_lease: Callable[[],bool] | None = None
+    r3_proof: dict | None = None
+    r3_frames: tuple = ()
+    r3_spec: object = None
 
 
 async def _blocking(fn, *args, **kwargs):
@@ -562,7 +566,7 @@ class AcquisitionRuntime:
                         verified=await _blocking(verify_jpeg,received.data)
                         if verified!=received:raise AttemptFailure("image_invalid")
                         with self._recognize_lock:
-                            window_mode=isinstance(self._recognize,WindowDiagnosticVision)
+                            window_mode=isinstance(self._recognize,(WindowDiagnosticVision,R3PrimaryVision))
                         defective=False
                         if window_mode:
                             fence=prepared.fence
@@ -588,6 +592,8 @@ class AcquisitionRuntime:
             adapter,adapter_epoch=self._recognize,self._recognize_epoch
         runtime_lease=GuardedLease(lambda:self._recognize is adapter and self._recognize_epoch==adapter_epoch,
                                    self._recognize_lock)
+        if type(adapter) is R3PrimaryVision:
+            return await self._evaluate_r3(context,observations,provisional,adapter,runtime_lease)
         phase_mode=isinstance(adapter,PhaseVision)
         window_mode=isinstance(adapter,WindowDiagnosticVision)
         operational_mode=type(adapter) is WindowOperationalVision and adapter.is_supported(config)
@@ -819,6 +825,75 @@ class AcquisitionRuntime:
             bound=_BoundProvisional(decision.provisional,commit_lease,digests)
             return Evaluation("provisional",decision.reason.value,result,bound)
         return Evaluation("rejected",decision.reason.value,result,retryable=True)
+    async def _evaluate_r3(self,context,observations,previous,adapter,runtime_lease):
+        """R3 primary on the same captured originals and mandatory record path."""
+        prepared=self._prepared(context);fence=prepared.fence;config=prepared.config
+        policy=policy_for(fence.layout,prepared.policy.max_ml_per_hour,prepared.policy.frame_count)
+        if (not adapter.is_supported(config) or len(observations)!=2
+                or any(type(o) is not _Observation or o.sequence!=fence.first_sequence+i
+                       for i,o in enumerate(observations))):
+            raise AttemptFailure("configuration_review_required",retryable=False)
+        model_lease=adapter.qualification_lease()
+        def process():
+            with attempt_profile(prepared.timings):
+                with prepared.timings.measure("preparation"):
+                    self._check(prepared,read_source=False)
+                    deadline=time.monotonic()+self.limits.evaluation_timeout_seconds
+                    snapshot=self.store.proposal_snapshot(context.plan.meter_id,fence.generation,fence.reference_digest)
+                    if snapshot is None or snapshot[1]!=fence.geometry_revision:
+                        raise AttemptFailure("snapshot_stale",retryable=False)
+                    reference=snapshot[0]
+                frames=[];diagnostic=None
+                for index,o in enumerate(observations):
+                    evidence,aligned,reason=adapter.observe(reference,o.image,config,fence,deadline,o.sequence)
+                    frames.append(evidence)
+                    if index==len(observations)-1:
+                        raw={r["id"]:w["raw_class"] if type(w["raw_class"]) is int and 0<=w["raw_class"]<=9 else None
+                             for r,w in zip(config["digits"],evidence["wheels"])}
+                        diagnostic=DiagnosticPair(o.image,_diagnostic_overlay(o.image,aligned,config,
+                              "R3 "+reason,raw_digits=raw))
+                if time.monotonic()>=deadline:raise AttemptFailure("evaluation_timeout")
+                return frames,diagnostic
+        async with self.vision_slots if self.vision_slots is not None else nullcontext():
+            async with self.image_slots if self.image_slots is not None else nullcontext():
+                frames,diagnostic=await _blocking(process)
+        completed=self.sample()
+        clock_current=lambda:self._sample is prepared.clock_provider and self._sample_epoch==prepared.clock_epoch
+        clock_ok=(_clock_continuous((prepared.started,*(o.sample for o in observations),completed))
+                  and type(prepared.clock_provider) is HostClockSampler and prepared.clock_lease is not None
+                  and prepared.fence.clock_session is not None and clock_current() and prepared.clock_lease())
+        provenance=None;proof=None;commit=None;bound=None;accepted_digests=();clock_mono=None
+        digests=tuple(o.image.digest for o in observations)
+        if len(set(digests))!=len(digests) or set(fence.accepted_digests).intersection(digests):
+            decision=Decision(Status.REJECTED,Reason.REPLAY,fence.snapshot.watermark)
+        elif not clock_ok or not model_lease() or not runtime_lease():
+            decision=Decision(Status.REJECTED,Reason.CLOCK_UNVERIFIED,fence.snapshot.watermark)
+        else:
+            burst=make_burst(fence,adapter.identity,adapter.spec.geometry_fingerprint,prepared.started,
+                             completed,observations,frames)
+            seed=previous.burst if type(previous) is R3Pending and previous.lease() else None
+            decision,used=pair_decision(burst,seed,fence.layout,policy,adapter.identity)
+            if decision is None:
+                decision=Decision(Status.REJECTED,Reason.INVALID_ATTEMPT,fence.snapshot.watermark)
+            if decision.status in (Status.ACCEPTED,Status.CORROBORATION_REQUIRED):
+                provenance=adapter.identity
+                proof={"current":burst,"previous":seed if used else None}
+                commit=_CompositeLease(runtime_lease,model_lease,prepared.clock_lease,checks=(clock_current,))
+                if used:
+                    commit=_CompositeLease(commit,checks=(previous.lease,))
+                    accepted_digests=digests
+                    clock_mono=math.floor(observations[-1].sample.monotonic*1000)
+                else:bound=R3Pending(burst,commit)
+        result=_Evaluated(decision,completed,diagnostic,adapter_lease=commit,provenance=provenance,
+                        accepted_digests=accepted_digests,clock_monotonic_ms=clock_mono,
+                        learning_clock_qualified=clock_ok,learning_policy=policy,
+                        r3_proof=proof,r3_frames=tuple(frames),r3_spec=adapter.spec)
+        if decision.status==Status.ACCEPTED:return Evaluation("accepted",decision.reason.value,result)
+        if decision.status==Status.CORROBORATION_REQUIRED:
+            return Evaluation("provisional",decision.reason.value,result,bound,
+                              corroboration_delay_seconds=CONFIRM_DELAY_SECONDS)
+        return Evaluation("rejected",decision.reason.value,result,retryable=True)
+
     def stop_digit_evidence(self):
         """Disallow pending optional appends without waiting for any renderer."""
         self._digit_detail_stop.set()
@@ -1020,12 +1095,20 @@ class AcquisitionRuntime:
                                    **({"last_center_context":last_center_context} if last_center_context is not None else {}),
                                    **({"roller_context":roller_context} if roller_context is not None else {}),
                                    **({"bootstrap_context":bootstrap_context} if bootstrap_context is not None else {}),
+                                   **({"r3_proof":evaluation.r3_proof} if isinstance(evaluation,_Evaluated) and evaluation.r3_proof is not None else {}),
                                    **({"clock_session":prepared.fence.clock_session,"clock_monotonic_ms":clock_monotonic_ms} if prepared.fence.clock_session is not None
                                       and provenance is not None and decision.status==Status.ACCEPTED else {}))
         # The mandatory attempt/reading/proof has already committed. No
         # rendering or optional insert can change the outcome or delay next
         # scheduling; one nonwaiting process-wide optional reserve only.
         if recorded is True and diagnostic is not None:
+            if isinstance(evaluation,_Evaluated) and evaluation.r3_frames and evaluation.r3_spec is not None:
+                from .v3_shadow import TARGET_6_7_PROFILE
+                try:
+                    await _blocking(self.readings.append_v3_shadow,prepared.fence,diagnostic,list(evaluation.r3_frames),
+                        completed_at_ms=completed.utc_ms,deadline=time.monotonic()+1,allowed=lambda:True,
+                        threshold_ppm=850000,r3_spec=evaluation.r3_spec,profile=TARGET_6_7_PROFILE)
+                except Exception:pass
             if digit_pending:
                 self._schedule_digit_evidence(prepared,diagnostic,digit_pending,accepted_digests,completed.utc_ms)
                 # Match every shadow input to the actual captured frame before enqueueing.

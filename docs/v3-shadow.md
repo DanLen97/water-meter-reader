@@ -60,3 +60,41 @@ The existing V3 disclosure in history shows a separate local provisional, tempor
 The R3 comparison already receives calibrated crops independently of V2's digit/centre assignments. A separate **R3 burst – independent of V2** summary in retained history and the optional `r3_burst_diagnostic` object on the existing V3-shadow diagnostic GET describe agreement within one burst. It is derived on read from the validated frame evidence; no new model, capture, database field, extra image, operational policy, training export field or retention dependency is introduced.
 
 At least two distinct captured JPEG digests, complete unique raw sequences (eight decimal classes per frame) and valid retained alignment are required. The summary distinguishes repeated captures, insufficient evidence, conflicting raw sequences, agreement below existing score or quality gates, and agreement meeting every existing optical threshold. Both agreement variants remain **unconfirmed**; only matching raw digits are shown, with minimum scores and failing roller positions. It does not evaluate physical carry, flow, clock, anchors or independent error probability. No change to the stricter V2/R3 fallback pilot or any accepted value, HA/MQTT publication, manual baseline or qualification is made. R3 still requires the exact trusted reference and geometry manifest; a calibration change requires an explicit separately validated operator-owned deployment package, not an automatic bypass.
+
+
+## Independent R3 primary (explicit opt-in, v0.8.0)
+
+The default remains the existing V2 operational policy. The reviewed R3 target
+digit and quality artifacts can instead run as the sole normal acquisition
+model. Set `WMR_R3_PRIMARY=1` for the reader container and supply the existing
+R3 package manifest SHA and read-only package mount as described above. Keep
+`WMR_V3_SHADOW_MODEL=r3`, `WMR_V3_SHADOW_THRESHOLD_PPM=850000` and
+`WMR_V3_SHADOW_PROFILE=target-6-7-70`; incompatible selections fail closed. In
+Compose, use `compose.yaml` and `compose.v3-shadow.yaml`; the V2 window-model
+overlay is not required in primary mode. No V2 inference contributes to R3
+acceptance. To return to V2, unset `WMR_R3_PRIMARY` (or set it to `0`), restore
+the reviewed V2 model overlay, and restart in the same version. A missing,
+invalid or wrong-geometry R3 package never silently falls back.
+
+The scope is deliberately limited to the exact reviewed artifact pair with
+an operator-pinned manifest matching the confirmed reference and geometry,
+eight ordered rollers, two captures per attempt, no dials, and no rollover
+capacity. The profile remains 85/100 on rollers 1–5 and 8, 70/100 on rollers
+6–7, and 97/100 minimum per-roller quality. Every digit of both distinct
+captures must qualify and agree. Native clock, freshness, direction and
+maximum flow checks are unchanged. A long-gap rejection may require explicit
+manual review.
+
+One complete good burst is provisional, not a reading. The next independent
+confirmation is scheduled after 125 seconds; it must agree on the complete
+reading and occur 120–300 seconds from the first burst. Disagreement or an
+incomplete attempt cannot publish. A restart/configuration or clock change
+does not reuse a provisional seed. Accepted readings atomically retain both
+bursts' bounded proof, manifest identity and capture provenance; MQTT
+rechecks that durable proof and current geometry. The original R3 diagnostics
+remain available in retained history without rerunning recognition.
+
+This is an experimental, target-specific first policy, not a claim of
+qualification for arbitrary meters. Use the same version for V2 rollback
+(the additive database migration is not backwards-compatible with older
+application versions).

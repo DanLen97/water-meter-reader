@@ -63,6 +63,7 @@ PUBLIC_BUILD_FILES = {
     "reader/window_worker.py",
     "reader/v3_shadow.py",
     "reader/v3_shadow_r3.py",
+    "reader/r3_primary.py",
     "reader/fallback_pilot.py",
     "reader/operational_identity.py",
     "reader/window_operational.py",

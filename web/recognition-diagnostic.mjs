@@ -82,16 +82,20 @@ const validModelId=value=>typeof value==='string'&&/^[a-zA-Z0-9][a-zA-Z0-9._-]{0
 // Only the documented exact reviewed V2 capability may be presented as
 // operational. This is read-only metadata, never client qualification.
 export const V2_OPERATIONAL_POLICY='own-window-rollover-v2-static-burst-v1';
+export const R3_PRIMARY_POLICY='own-target-r3-two-burst-primary-v1';
 export const V2_CONTEXT_POLICY='own-window-rollover-v2-static-burst-physics-context-v1';
 export const V2_PARTIAL_POLICY='own-window-rollover-v2-static-burst-last-center-absent-v1';
 export function operationalMetadata(value){
   if(!object(value)||!object(value.operational)||!object(value.phase)||!object(value.stock)||
      value.stock.available!==true||value.stock.diagnostic_only!==true)return null;
   const {available,model_id,policy_id,clock_policy,clock_ready,scope}=value.operational;
-  if(typeof available!=='boolean'||typeof clock_ready!=='boolean'||model_id!=='own-window-rollover-v2'||
-     policy_id!==V2_OPERATIONAL_POLICY||clock_policy!=='local-clock-continuity-v1'||scope!=='eight_confirmed_rollers'||
-     value.phase.diagnostic_only!==true||value.phase.available!==available||
-     value.phase.model_id!==(available?model_id:null))return null;
+  if(typeof available!=='boolean'||typeof clock_ready!=='boolean'||clock_policy!=='local-clock-continuity-v1'||scope!=='eight_confirmed_rollers'||
+     value.phase.diagnostic_only!==true)return null;
+  if(policy_id===V2_OPERATIONAL_POLICY){
+    if(model_id!=='own-window-rollover-v2'||value.phase.available!==available||value.phase.model_id!==(available?model_id:null))return null;
+  }else if(policy_id===R3_PRIMARY_POLICY){
+    if(model_id!=='own-target-wheel-v3-r3-experimental'||value.phase.available!==false||value.phase.model_id!==null)return null;
+  }else return null;
   return {available,model_id,policy_id,clock_policy,clock_ready,scope};
 }
 function parseMetadata(value){

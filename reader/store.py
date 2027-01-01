@@ -241,8 +241,12 @@ class Store:
                 from .reading_store import create_fallback_pilot_table
                 create_fallback_pilot_table(db)
                 version = 20
-                db.execute("PRAGMA user_version = 20")
-            elif version != 20:
+            if version == 20:
+                from .reading_store import create_r3_primary_table
+                create_r3_primary_table(db)
+                version = 21
+                db.execute("PRAGMA user_version = 21")
+            elif version != 21:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):

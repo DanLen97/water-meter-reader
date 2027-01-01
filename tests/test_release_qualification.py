@@ -235,7 +235,11 @@ class ScheduledReleaseResourceTests(unittest.TestCase):
                         "cpu.usage_usec":self.calls*1000,"pid1.rss_bytes":50*1024**2}
             def verify_steady(self):self.verified=True
         http=Http();deployment=Deployment()
-        with patch.object(self.s.time,"sleep"):
+        # The mocked workload can finish inside one Windows timer tick.
+        # Supply deterministic advancing monotonic time only in this test.
+        from itertools import count
+        ticks=count()
+        with patch.object(self.s.time,"sleep"),patch.object(self.s.time,"monotonic",side_effect=lambda: next(ticks)/1000):
             saved,events,metrics=self.s.scheduled_workload(deployment,http,{"id":"meter","revision":0},
                                                            "a"*64,2,30,512)
         self.assertTrue(deployment.verified)

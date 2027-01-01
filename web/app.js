@@ -17,7 +17,7 @@ function appUrl(path){
   return url.href;
 }
 const intentHeaders=method=>method==="GET"||method==="HEAD"?{}:{"X-WMR-Intent":"same-origin"};
-const APP_VERSION = '0.7.3';
+const APP_VERSION = '0.8.0';
 const API = "/api/v1/meters";
 const maxMillilitres = 9223372036854775807n;
 const header = document.querySelector("#header");

@@ -15,7 +15,7 @@ from .calibration import (NORMALIZED, confirmed_display_bounds_ml, format_m3, or
                           validate_geometry, validate_orientation)
 from .images import MAX_IMAGE_BYTES, VerifiedJpeg, verify_jpeg
 from .consensus import Reason
-from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY, V2_ROLLER_POLICY, V2_BOOTSTRAP_POLICY
+from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY, V2_ROLLER_POLICY, V2_BOOTSTRAP_POLICY, parse_r3_identity
 from .volume import MAX_VOLUME_ML, parse_m3
 
 MAX_METER_COUNT = 200
@@ -686,6 +686,7 @@ class LearningStore:
                     if (event is None or event.calibration_revision!=fence.snapshot.calibration_revision
                             or event.acquisition_revision!=fence.snapshot.acquisition_revision):return False
                     policy=next((p.policy_id for p in POLICIES if event.provenance==p.serialized),None)
+                    if parse_r3_identity(event.provenance) is not None:policy=parse_r3_identity(event.provenance).policy_id
                     if policy not in (V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id,V2_BOOTSTRAP_POLICY.policy_id):
                         normal=event.total_ml
                         count,duplicate=db.execute("""SELECT count(*),coalesce(sum(normal_total_ml=?),0)
@@ -837,6 +838,7 @@ class LearningStore:
                     if (event is None or event.calibration_revision!=fence.snapshot.calibration_revision
                             or event.acquisition_revision!=fence.snapshot.acquisition_revision):return False
                     policy_id=next((p.policy_id for p in POLICIES if event.provenance==p.serialized),None)
+                    if parse_r3_identity(event.provenance) is not None:policy_id=parse_r3_identity(event.provenance).policy_id
                     if policy_id not in (V2_CONTEXT_POLICY.policy_id,V2_LAST_CENTER_POLICY.policy_id,V2_ROLLER_POLICY.policy_id,V2_BOOTSTRAP_POLICY.policy_id):
                         normal=event.total_ml
                         count,duplicate=db.execute('SELECT count(*),coalesce(sum(normal_total_ml=?),0) FROM learning_examples WHERE meter_id=? AND normal_total_ml IS NOT NULL',(normal,meter)).fetchone()
