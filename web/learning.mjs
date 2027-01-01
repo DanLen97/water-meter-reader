@@ -268,7 +268,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
   for(const [key,label] of filters){const o=el('option',label);o.value=key;select.append(o);}select.value=filter;
   const exportButton=btn(t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'),exportConfirmed,'primary');
   exportButton.setAttribute('aria-label',t('Bestätigte Bilder herunterladen (ZIP)','Download confirmed images (ZIP)'));
-  const bulkButton=btn(t('Bestätigte Bilder löschen','Delete confirmed images'),()=>bulkDelete(),'danger-button');
+  const bulkButton=btn(t('Alle Fotos löschen','Delete all photos'),()=>bulkDelete(),'danger-button');
   controls.append(select,exportButton);const list=el('div',undefined,'learning-example-list'),detail=el('div',undefined,'learning-editor'),examplesArea=el('div',undefined,'learning-examples-area');examplesArea.append(list,detail);
   const lower=el('div',undefined,'learning-storage-actions');lower.append(bulkButton);
   root.append(heading,el('p',t('Manuelle Bildbeschriftung · nur lokal gespeichert, kein Training auf diesem Server und keine Änderung von Messwerten.','Manual image labeling · stored locally only, no training on this server and no change to readings.'),'muted small'),info,cap,stateLine,actionStatus,controls,examplesArea,lower);
@@ -282,7 +282,7 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
       info.append(btn(t('In Einstellungen aktivieren','Enable in Settings'),onSettings,'quiet learning-settings-link'));}
     cap.hidden=!status.usage.full;cap.textContent=status.usage.full?fullText(language):'';
     const confirmed=status.examples.filter(x=>x.status==='confirmed').length;
-    exportButton.disabled=busy||!confirmed||blocked;bulkButton.disabled=busy||!confirmed||blocked;select.disabled=busy;
+    exportButton.disabled=busy||!confirmed||blocked;bulkButton.disabled=busy||!status.examples.length||blocked;select.disabled=busy;
     refresh.disabled=loading||busy;
   }
   function paintList(){
@@ -430,11 +430,18 @@ export function learningPanel({meterId,language,resourceUrl,isCurrent,onSettings
     if(active()&&selected===example.id)closeEditor();
   });}
   function bulkDelete(){
-    if(!status||busy||blocked)return;const examples=status.examples.filter(x=>x.status==='confirmed').map(x=>({id:x.id,expected_revision:x.revision}));
+    if(!status||busy||blocked)return;
+    const examples=status.examples.map(x=>({id:x.id,expected_revision:x.revision}));
     if(!examples.length)return;
-    confirmAction(root,language,t('Bestätigte Trainingsbilder löschen?','Delete confirmed training images?'),
-      examples.length+t(' bestätigte Bilder werden endgültig gelöscht. Speichere zuerst die ZIP-Datei, wenn du sie behalten möchtest. Offene und unsichere Bilder, Messwertverlauf und Einstellungen bleiben unverändert.',' confirmed images will be permanently deleted. Save the ZIP first if you want to keep them. Pending and uncertain images, reading history, and settings are unchanged.'),
-      ()=>mutate(async()=>{parseLearningStatus(await bounded(meterPath(meterId)+'/delete-confirmed',{resourceUrl,method:'POST',data:{confirm_delete:true,examples},signal:controller.signal}),meterId);if(active()&&examples.some(e=>e.id===selected))closeEditor();}));
+    const confirmed=status.examples.filter(x=>x.status==='confirmed').length,pending=status.pending_count,uncertain=examples.length-confirmed-pending;
+    confirmAction(root,language,t('Alle Trainingsfotos löschen?','Delete all training photos?'),
+      t('Alle '+examples.length+' Trainingsfotos dieses Zählers werden endgültig gelöscht ('+confirmed+' bestätigt, '+pending+' offen, '+uncertain+' unsicher). Der ZIP-Download enthält nur bestätigte Fotos. Speichere ihn zuerst, wenn du bestätigte Fotos behalten möchtest. Offene und unsichere Fotos gehen verloren. Messwertverlauf, Einstellungen und Fotos anderer Zähler bleiben unverändert.',
+        'All '+examples.length+' training photos for this meter will be permanently deleted ('+confirmed+' confirmed, '+pending+' pending, '+uncertain+' uncertain). The ZIP download contains only confirmed photos. Save it first if you want to keep confirmed photos. Pending and uncertain photos will be lost. Reading history, settings, and other meters’ photos are unchanged.'),
+      ()=>mutate(async()=>{
+        const result=parseLearningStatus(await bounded(meterPath(meterId)+'/delete-all',{resourceUrl,method:'POST',data:{confirm_delete:true,examples},signal:controller.signal}),meterId);
+        if(result.usage.meter_count!==0)invalid();
+        if(active()&&examples.some(e=>e.id===selected))closeEditor();
+      }));
   }
   async function exportConfirmed(){
     if(!active()||busy||blocked||!status?.examples.some(x=>x.status==='confirmed'))return;

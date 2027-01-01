@@ -80,6 +80,11 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
         if(!body.examples.every(entry=>s.examples.some(e=>e.id===entry.id&&e.revision===entry.expected_revision&&e.status==='confirmed')))return reply(409,{});
         s.examples=s.examples.filter(e=>!body.examples.some(entry=>entry.id===e.id));return reply(200,snapshot(id,false));
       }
+      if(tail==='/learning/delete-all'&&req.method==='POST'&&body.confirm_delete===true){
+        if(body.examples.length!==s.examples.length||new Set(body.examples.map(e=>e.id)).size!==s.examples.length||
+           !body.examples.every(entry=>s.examples.some(e=>e.id===entry.id&&e.revision===entry.expected_revision)))return reply(409,{});
+        s.examples=[];return reply(200,snapshot(id,false));
+      }
       return reply(404,{});
     }
     const asset=route==='/'?'index.html':route.slice(1);
@@ -141,18 +146,51 @@ test('label actual original image, correct previous label, uncertainty, filters,
     await page.waitForFunction(()=>document.querySelectorAll('.learning-example-row').length===1);assert.equal(states.get(meter).examples.length,count-1);
   });
 });
-test('confirmed bulk deletion requires explicit count and exact revisions, conflict deletes nothing',async()=>{
-  await withPage({seeded:true,full:true,deep:'#/meter/'+meter+'/learning',language:'de',width:320,ingress:true},async({page,states,mutations})=>{
-    await page.getByText('Speichergrenze erreicht.',{exact:false}).waitFor();
-    const bulk=page.getByRole('button',{name:'Bestätigte Bilder löschen',exact:true});
-    await bulk.click();const dialog=page.getByRole('dialog');assert(await dialog.getByText('1 bestätigte Bilder werden endgültig gelöscht.',{exact:false}).isVisible());
-    await dialog.getByRole('button',{name:'Abbrechen'}).click();assert.equal(mutations.length,0);
-    await bulk.click();states.get(meter).examples.find(e=>e.id===ids[2]).revision++;
-    await dialog.getByRole('button',{name:'Endgültig löschen'}).click();await page.getByText('Daten wurden geändert.',{exact:false}).waitFor();
-    assert.equal(states.get(meter).examples.length,4);assert.deepEqual(mutations[0].body,{confirm_delete:true,examples:[{id:ids[2],expected_revision:0}]});
-    await bulk.click();await dialog.getByRole('button',{name:'Endgültig löschen'}).click();
-    await page.waitForFunction(()=>document.querySelector('.learning-storage-actions button').disabled);
-    assert.deepEqual(mutations[1].body,{confirm_delete:true,examples:[{id:ids[2],expected_revision:1}]});assert.equal(states.get(meter).examples.length,3);assert(states.get(meter).examples.every(e=>e.status!=='confirmed'));
+test('all-photo cleanup confirms exact snapshot regardless of filter, conflicts delete nothing',async()=>{
+  for(const [language,width,ingress] of [['de',320,true],['en',1200,false]])await withPage({seeded:true,full:true,deep:'#/meter/'+meter+'/learning',language,width,ingress},async({page,states,mutations})=>{
+    const de=language==='de',rows=states.get(meter).examples;
+    states.get(other).examples.push({...example(0),id:'eeeeeeee-eeee-4eee-8eee-eeeeeeeeeeee'});
+    await page.getByText(de?'Speichergrenze erreicht.':'Storage limit reached.',{exact:false}).waitFor();
+    const filter=page.getByLabel(de?'Trainingsbilder filtern':'Filter training images');
+    await filter.selectOption('confirmed');assert.equal(await page.locator('.learning-example-row').count(),1);
+    const bulk=page.getByRole('button',{name:de?'Alle Fotos löschen':'Delete all photos',exact:true});
+    const zip=page.getByRole('button',{name:de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)',exact:true});
+    const snapshot=()=>rows.map(e=>({id:e.id,expected_revision:e.revision}));
+    const original=snapshot();
+    await bulk.click();const dialog=page.getByRole('dialog');
+    assert(await dialog.getByText(de?'Alle 4 Trainingsfotos dieses Zählers werden endgültig gelöscht (1 bestätigt, 2 offen, 1 unsicher).':'All 4 training photos for this meter will be permanently deleted (1 confirmed, 2 pending, 1 uncertain).',{exact:false}).isVisible());
+    assert(await dialog.getByText(de?'Der ZIP-Download enthält nur bestätigte Fotos.':'The ZIP download contains only confirmed photos.',{exact:false}).isVisible());
+    await dialog.getByRole('button',{name:de?'Abbrechen':'Cancel'}).click();assert.equal(mutations.length,0);
+    const confirm=()=>dialog.getByRole('button',{name:de?'Endgültig löschen':'Delete permanently'}).click();
+    const conflict=()=>page.getByText(de?'Daten wurden geändert.':'Data has changed.',{exact:false}).waitFor();
+    await bulk.click();rows.find(e=>e.id===ids[2]).revision++;
+    await confirm();await conflict();
+    assert.equal(rows.length,4);assert.deepEqual(mutations[0].body,{confirm_delete:true,examples:original});
+    assert(mutations[0].route.endsWith('/learning/delete-all'));
+    await bulk.click();const revised=snapshot();
+    rows.push({...example(0),id:'ffffffff-ffff-4fff-8fff-ffffffffffff'});
+    await confirm();await conflict();
+    assert.equal(rows.length,5);assert.deepEqual(mutations[1].body,{confirm_delete:true,examples:revised});
+    await bulk.click();const final=snapshot();
+    await confirm();await page.waitForFunction(()=>document.querySelector('.learning-example-list').textContent.includes('No training images yet.')||document.querySelector('.learning-example-list').textContent.includes('Noch keine Trainingsbilder.'));
+    assert.deepEqual(mutations[2].body,{confirm_delete:true,examples:final});
+    assert.equal(states.get(meter).examples.length,0);assert.equal(states.get(other).examples.length,1);
+    assert(await bulk.isDisabled());assert(await zip.isDisabled());assert.equal(await badge(page).textContent(),'0');
+  });
+});
+test('all-photo cleanup remains available even without confirmed photos and in an empty filter',async()=>{
+  await withPage({seeded:true,deep:'#/meter/'+meter+'/learning'},async({page,states,mutations})=>{
+    states.get(meter).examples[2].status='uncertain';states.get(meter).examples[2].label_m3=null;
+    await page.reload();
+    const filter=page.getByLabel('Filter training images');await filter.selectOption('confirmed');
+    await page.getByText('No images in this filter.',{exact:true}).waitFor();
+    const zip=page.getByRole('button',{name:'Download confirmed images (ZIP)',exact:true});
+    assert(await zip.isDisabled());
+    await page.getByRole('button',{name:'Delete all photos',exact:true}).click();
+    const dialog=page.getByRole('dialog');assert(await dialog.getByText('All 4 training photos for this meter will be permanently deleted (0 confirmed, 2 pending, 2 uncertain).',{exact:false}).isVisible());
+    await dialog.getByRole('button',{name:'Delete permanently'}).click();
+    await page.waitForFunction(()=>document.querySelector('.learning-example-list').textContent.includes('No training images yet.'));
+    assert.equal(mutations.length,1);assert.equal(states.get(meter).examples.length,0);
   });
 });
 test('polling preserves an in-progress label and blocks a changed revision; wrong meter metadata fails closed',async()=>{
