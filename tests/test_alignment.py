@@ -1,8 +1,10 @@
 """Synthetic static texture and independently transformed observation."""
 import random
 import unittest
+from unittest.mock import patch
+import numpy as np
 from PIL import Image,ImageDraw
-from reader.alignment import align_reference
+from reader.alignment import align_reference, _bilinear_samples
 
 def frame(seed=111):
     rng=random.Random(seed)
@@ -22,6 +24,47 @@ def moved(ref,dx=0,dy=0,angle=0):
     im=ref.rotate(-angle,resample=Image.Resampling.BILINEAR,expand=False,fillcolor=(180,181,178))
     return im.transform(im.size,Image.Transform.AFFINE,(1,0,-dx,0,1,-dy),
                         resample=Image.Resampling.BILINEAR,fillcolor=(180,181,178))
+
+def scalar_samples(b,w,h,coordinates,dx,dy):
+    """Previous scalar sampler: exact regression oracle, not production code."""
+    b=b.tobytes()
+    readings=[]
+    for x,y in coordinates.T.tolist():
+        x+=dx; y+=dy
+        if not (0<=x<w-1 and 0<=y<h-1):
+            return None
+        xx,yy=int(x),int(y);fx,fy=x-xx,y-yy;j=yy*w+xx
+        readings.append((1-fy)*((1-fx)*b[j]+fx*b[j+1])+fy*((1-fx)*b[j+w]+fx*b[j+w+1]))
+    return readings
+
+
+class VectorizedAlignmentTests(unittest.TestCase):
+    def test_exact_scalar_interpolation_and_bounds(self):
+        rng=np.random.default_rng(4137)
+        w,h=320,240
+        b=rng.integers(0,256,w*h,dtype=np.uint8)
+        points=rng.uniform([0,0],[w-1,h-1],size=(448,2)).T
+        for dx,dy in [(0,0),(.5,-.5),(-1,1),(3,-4),(500,0)]:
+            safe=points if not (dx or dy) else points[:,20:100]
+            self.assertEqual(_bilinear_samples(b,w,h,safe,dx,dy),scalar_samples(b,w,h,safe,dx,dy))
+        boundary=np.asarray([[0.,w-1],[0.,h-1]])
+        self.assertIsNone(_bilinear_samples(b,w,h,boundary,0,0))
+
+    def test_scalar_search_exact_result_and_rejections(self):
+        ref=frame(7141)
+        glare=ref.copy();ImageDraw.Draw(glare).rectangle((345,305,635,475),fill="white")
+        repeated=Image.new("RGB",ref.size,"white");d=ImageDraw.Draw(repeated)
+        for x in range(0,640,12):
+            for y in range(0,480,12):
+                d.rectangle((x,y,x+5,y+5),fill="black")
+        pairs=[(ref,moved(ref,dx=5,dy=-3,angle=1.5)),(ref,moved(ref,dx=20)),
+               (ref,glare),(ref,frame(8171)),(repeated,repeated.copy())]
+        for reference,observation in pairs:
+            result=align_reference(reference,observation,variable_rects=(VARIABLE,))
+            with patch("reader.alignment._bilinear_samples",scalar_samples):
+                oracle=align_reference(reference,observation,variable_rects=(VARIABLE,))
+            self.assertEqual(result,oracle)
+
 
 class AlignmentTests(unittest.TestCase):
     def test_small_translation_recovers_reference_transform(self):
