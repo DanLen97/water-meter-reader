@@ -17,6 +17,8 @@ from .images import MAX_IMAGE_BYTES, VerifiedJpeg, verify_jpeg
 from .consensus import Reason
 from .operational_identity import V2_OPERATIONAL_POLICY, V2_CONTEXT_POLICY, V2_LAST_CENTER_POLICY, V2_ROLLER_POLICY, V2_BOOTSTRAP_POLICY, parse_r3_identity
 from .volume import MAX_VOLUME_ML, parse_m3
+from .training_schedule import (DEFAULT_CRON, DEFAULT_TIMEZONE, training_slot, next_training_time,
+                                validate_cron, validate_timezone)
 
 MAX_METER_COUNT = 200
 MAX_TOTAL_BYTES = 64 * 1024 * 1024
@@ -440,6 +442,18 @@ _FIELDS="""id,status,revision,attempt_status,attempt_reason,attempt_completed_at
            observation_id,capture_sequence,burst_index,burst_expected_count,burst_actual_count"""
 
 
+def migrate_learning_schedule(db):
+    """v21 -> v22; additive. Existing settings, labels and images remain intact."""
+    columns = {r[1] for r in db.execute("PRAGMA table_info(learning_settings)")}
+    for name, declaration in (
+        ("schedule_cron", "TEXT NOT NULL DEFAULT '*/30 4-21 * * *' CHECK(length(schedule_cron) BETWEEN 1 AND 128)"),
+        ("schedule_timezone", "TEXT NOT NULL DEFAULT 'local' CHECK(length(schedule_timezone) BETWEEN 1 AND 64)"),
+        ("sampled_slot_ms", "INTEGER CHECK(sampled_slot_ms IS NULL OR (typeof(sampled_slot_ms)='integer' AND sampled_slot_ms>=0))"),
+    ):
+        if name not in columns:
+            db.execute(f"ALTER TABLE learning_settings ADD COLUMN {name} {declaration}")
+
+
 def example_dto(row):
     display=row["suggested_display"]
     if (type(display) is not str or len(display)>MAX_DISPLAY_CHARS or
@@ -466,8 +480,20 @@ class LearningStore:
 
     @staticmethod
     def _setting(db,meter):
-        row=db.execute("SELECT enabled,revision FROM learning_settings WHERE meter_id=?",(meter,)).fetchone()
-        return (bool(row["enabled"]),row["revision"]) if row else (False,0)
+        row=db.execute("SELECT enabled,revision,schedule_cron,schedule_timezone,sampled_slot_ms FROM learning_settings WHERE meter_id=?",(meter,)).fetchone()
+        return ((bool(row["enabled"]),row["revision"],row["schedule_cron"],row["schedule_timezone"],row["sampled_slot_ms"])
+                if row else (False,0,DEFAULT_CRON,DEFAULT_TIMEZONE,None))
+
+    @staticmethod
+    def _available_slot(cron,zone,watermark,started_ms,*,capture_times=()):
+        slot=training_slot(cron,zone,started_ms,capture_times=capture_times)
+        return slot if slot is not None and (watermark is None or slot>watermark) else None
+
+    @staticmethod
+    def _sampled(db,meter,slot):
+        # Same transaction as the retained image(s). Deleting the images or a
+        # process restart must not reopen an already-consumed schedule window.
+        db.execute("UPDATE learning_settings SET sampled_slot_ms=? WHERE meter_id=?",(slot,meter))
 
     @staticmethod
     def _usage(db,meter):
@@ -479,9 +505,11 @@ class LearningStore:
 
     def _snapshot(self,db,meter,examples):
         if db.execute("SELECT 1 FROM meters WHERE id=?",(meter,)).fetchone() is None:return None
-        enabled,rev=self._setting(db,meter)
+        enabled,rev,cron,zone,watermark=self._setting(db,meter)
         pending,usage=self._usage(db,meter)
-        result={"meter_id":meter,"enabled":enabled,"revision":rev,"pending_count":pending,"usage":usage}
+        result={"meter_id":meter,"enabled":enabled,"revision":rev,"pending_count":pending,"usage":usage,
+                "schedule_cron":cron,"schedule_timezone":zone,
+                "schedule_next_local":next_training_time(cron,zone,time.time_ns()//1_000_000,after_slot=watermark)}
         if examples:
             # The fallback is display-only, never an optical estimate or label.
             # Only an actual earlier accepted observation for this exact meter
@@ -509,27 +537,34 @@ class LearningStore:
             db.execute("BEGIN")
             return self._snapshot(db,meter,examples)
 
-    def opt_in(self,meter):
+    def opt_in(self,meter,started_ms=None):
         """Nonwaiting optional token sampled before the first capture; fail closed."""
+        if started_ms is None:started_ms=time.time_ns()//1_000_000
         try:
             with self.store.connect(timeout=0) as db:
-                enabled,rev=self._setting(db,meter)
-                return rev if enabled and revision(rev) else None
+                enabled,rev,cron,zone,watermark=self._setting(db,meter)
+                return rev if (enabled and revision(rev) and self._available_slot(cron,zone,watermark,started_ms) is not None) else None
         except Exception:
             return None
 
-    def configure(self,meter,expected_revision,enabled):
+    def configure(self,meter,expected_revision,enabled,schedule_cron=None,schedule_timezone=None):
         if not revision(expected_revision) or type(enabled) is not bool:raise ValueError("Invalid learning setting")
+        if (schedule_cron is None)!=(schedule_timezone is None):raise ValueError("Explicit training schedule and timezone required")
+        if schedule_cron is not None:
+            schedule_cron=validate_cron(schedule_cron);schedule_timezone=validate_timezone(schedule_timezone)
         with self.store.connect() as db:
             db.execute("BEGIN IMMEDIATE")
             if db.execute("SELECT 1 FROM meters WHERE id=?",(meter,)).fetchone() is None:return None
-            previous,rev=self._setting(db,meter)
+            previous,rev,cron,zone,_=self._setting(db,meter)
             if rev!=expected_revision:raise LearningConflict("Learning setting changed; reload")
-            if enabled!=previous:
+            new_cron=cron if schedule_cron is None else schedule_cron
+            new_zone=zone if schedule_timezone is None else schedule_timezone
+            if (enabled,new_cron,new_zone)!=(previous,cron,zone):
                 if rev>=MAX_REVISION:raise LearningConflict("Learning setting revision exhausted")
-                db.execute("""INSERT INTO learning_settings(meter_id,enabled,revision) VALUES(?,?,?)
-                    ON CONFLICT(meter_id) DO UPDATE SET enabled=excluded.enabled,revision=excluded.revision""",
-                    (meter,int(enabled),rev+1))
+                db.execute("""INSERT INTO learning_settings(meter_id,enabled,revision,schedule_cron,schedule_timezone) VALUES(?,?,?,?,?)
+                    ON CONFLICT(meter_id) DO UPDATE SET enabled=excluded.enabled,revision=excluded.revision,
+                        schedule_cron=excluded.schedule_cron,schedule_timezone=excluded.schedule_timezone""",
+                    (meter,int(enabled),rev+1,new_cron,new_zone))
             return self._snapshot(db,meter,False)
 
     def _label_row(self,db,meter,eid):
@@ -656,8 +691,10 @@ class LearningStore:
             meter=fence.snapshot.meter_id
             with self.store.optional_write(deadline,current) as db:
                 if db is None:return False
-                enabled,rev=self._setting(db,meter)
+                enabled,rev,cron,zone,watermark=self._setting(db,meter)
                 if not enabled or rev!=token:return False
+                slot=self._available_slot(cron,zone,watermark,captured_at_ms)
+                if slot is None:return False
                 context=_context(db,meter,fence.generation,fence.layout.capacity_ml)
                 if (context.layout!=fence.layout or context.acquisition_revision!=fence.snapshot.acquisition_revision
                         or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
@@ -742,6 +779,7 @@ class LearningStore:
                      completed_at_ms,sequence,captured_at_ms,int(clock_verified),original.digest,original.width,original.height,
                      original.data,len(original.data),fence.snapshot.calibration_revision,fence.snapshot.acquisition_revision,
                      geometry,policy,normal,visual))
+                self._sampled(db,meter,slot)
                 if not current():db.rollback();return False
                 db.commit()
                 return True
@@ -817,8 +855,11 @@ class LearningStore:
             meter=fence.snapshot.meter_id;observation_id=fence.observation_id
             with self.store.optional_write(deadline,current) as db:
                 if db is None:return False
-                enabled,rev=self._setting(db,meter)
+                enabled,rev,cron,zone,watermark=self._setting(db,meter)
                 if not enabled or rev!=token:return False
+                slot=self._available_slot(cron,zone,watermark,started.utc_ms,
+                    capture_times=tuple(obs.sample.utc_ms for obs in observations))
+                if slot is None:return False
                 context=_context(db,meter,fence.generation,fence.layout.capacity_ml)
                 if (context.layout!=fence.layout or context.acquisition_revision!=fence.snapshot.acquisition_revision
                         or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
@@ -914,6 +955,7 @@ class LearningStore:
                          obs.image.digest,obs.image.width,obs.image.height,obs.image.data,len(obs.image.data),fence.snapshot.calibration_revision,
                          fence.snapshot.acquisition_revision,geometry,policy_id,normal if representative else None,visuals[i],
                          i,parsed['expected_count'],parsed['actual_count'],raw[i]))
+                self._sampled(db,meter,slot)
                 if not current():db.rollback();return False
                 db.commit();return True
         except Exception:return False

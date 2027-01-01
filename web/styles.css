@@ -458,6 +458,12 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 .learning-setting-row{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:5px 12px;padding:14px 0;border-bottom:1px solid var(--line)}
 .learning-setting-row p{grid-column:1/-1}
 .learning-setting-row>.quiet{justify-self:start}
+.learning-schedule{grid-column:1/-1;display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:6px 12px;max-width:740px;margin:6px 0}
+.learning-schedule label{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;font-size:12px;font-weight:550;min-width:0}
+.learning-schedule input{width:100%;min-width:0;font-family:monospace}
+.learning-schedule p,.learning-schedule-actions{grid-column:1/-1;margin:0}
+.learning-schedule-actions{display:flex;gap:6px;flex-wrap:wrap;margin-top:3px}
+@media(max-width:620px){.learning-schedule{grid-template-columns:minmax(0,1fr)}}
 .learning-toggle{display:flex;align-items:center;gap:6px;font-size:12px}
 .learning-toggle input{width:auto;flex:none;accent-color:var(--accent)}
 @media(max-width:620px){.mobile-nav{flex-wrap:wrap}.mobile-settings{display:flex;flex-basis:100%;gap:4px}.mobile-settings button{flex:1;max-width:none}.learning-setting-row{grid-template-columns:minmax(0,1fr)}.learning-example-value{margin-left:0}.learning-controls select{min-width:100px}}

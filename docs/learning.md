@@ -152,6 +152,31 @@ manifest, and 128 KiB ZIP overhead. A changed label, removed/added example, or
 late shadow result during assembly causes a retryable export failure instead of
 mixing snapshots. Download never changes the queue or measurement history.
 
+## Scheduled sampling (training only)
+
+Collection is opt-in per meter. **Settings → Training data** provides a five-field
+numeric cron expression (`minute hour day-of-month month day-of-week`), a timezone,
+and the next scheduled local occurrence. Default: `*/30 4-21 * * *` (every 30 minutes,
+04:00 inclusive to before 22:00). The default timezone `local` uses the actual
+host/container timezone, not the browser; set an explicit IANA timezone (e.g.
+`Europe/Berlin`) or `UTC` if the server runs in a different timezone. Day-of-week
+0 or 7 means Sunday; lists, ranges, wildcards, steps and normal cron day-of-month/
+weekday semantics are supported. No shell is called. A missing timezone database
+rejects unavailable IANA names instead of silently shifting the schedule.
+
+This never initiates a camera request or changes the normal acquisition interval.
+The first eligible regular attempt in each scheduled window can retain its original
+capture group (or actually captured partial group after a failure). The window
+expires 30 minutes after its cron occurrence, or earlier at the next occurrence;
+all captured frames must also be within the permitted local hours/calendar dates.
+A duplicate, expired, failed storage write or capacity refusal does not consume the
+window. The slot is marked only in the same durable transaction as the images;
+restarts, manual photo deletion and settings toggles cannot reopen it. Clock
+rollbacks do not reopen earlier slots. DST gaps do not run; repeated scheduled local
+minutes are distinct UTC occurrences. The preview shows the next cron occurrence,
+not a promise that a measurement will happen or pass retention/deduplication.
+Existing images/labels and exports are retained during upgrade and schedule changes.
+
 ## Training data review
 
 The German UI is named **Trainingsdaten**, the English UI **Training data**.
@@ -170,7 +195,7 @@ authoritative refreshed snapshot, the next pending example opens automatically.
 
 - GET /api/v1/meters/{id}/learning/status — lightweight enabled/revision, pending count and usage
 - GET /api/v1/meters/{id}/learning — same status plus bounded example metadata
-- PATCH /api/v1/meters/{id}/learning — expected_revision and enabled
+- PATCH /api/v1/meters/{id}/learning — expected_revision and enabled; optional explicit schedule_cron and schedule_timezone together; stale revision returns 409 and invalid schedule 422
 - PATCH /api/v1/meters/{id}/learning/examples/{example_id}/label — expected_revision, confirmed/uncertain status, raw label_m3 or null
 - DELETE /api/v1/meters/{id}/learning/examples/{example_id} — expected_revision and confirm_delete true
 - POST /api/v1/meters/{id}/learning/delete-all — confirm_delete true and the complete current list examples [{id,expected_revision}], including all statuses; stale or incomplete lists yield 409

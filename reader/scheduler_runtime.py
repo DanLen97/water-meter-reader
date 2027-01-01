@@ -531,7 +531,7 @@ class AcquisitionRuntime:
                 raise AttemptFailure("snapshot_stale",retryable=False)
             return _Prepared(fence,json.dumps(config,sort_keys=True,separators=(",",":")),_policy(config,fence),started,
                              AttemptStageTimer(self.clock.now),sample_provider,sample_epoch,clock_lease,
-                             self.learning.opt_in(context.plan.meter_id))
+                             self.learning.opt_in(context.plan.meter_id,started.utc_ms))
         value=await _blocking(reserve)
         return PreparedAttempt(context.plan.generation,value)
 

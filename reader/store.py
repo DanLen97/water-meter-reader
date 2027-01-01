@@ -245,8 +245,12 @@ class Store:
                 from .reading_store import create_r3_primary_table
                 create_r3_primary_table(db)
                 version = 21
-                db.execute("PRAGMA user_version = 21")
-            elif version != 21:
+            if version == 21:
+                from .learning_store import migrate_learning_schedule
+                migrate_learning_schedule(db)
+                version = 22
+                db.execute("PRAGMA user_version = 22")
+            elif version != 22:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):

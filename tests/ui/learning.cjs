@@ -46,7 +46,7 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
   const states=new Map([[meter,{revision:0,enabled:false,examples:seeded?rows.map(e=>({...e,sha256:originalDigest,width:widthMeta,height:heightMeta})):[]}],[other,{revision:0,enabled:false,examples:[]}]]);
   const requests=[],mutations=[],errors=[],escaped=[],external=[];
   let badImage=wrongImage,invalidList=false,zipExports=0,burstExports=0;
-  const snapshot=(id,include)=>{const s=states.get(id);const total=[...states.values()].reduce((sum,x)=>sum+x.examples.length*jpeg.length,0);return {meter_id:id,enabled:s.enabled,revision:s.revision,pending_count:s.examples.filter(e=>e.status==='pending').length,usage:{meter_count:s.examples.length,max_meter_count:200,total_image_bytes:total,max_total_image_bytes:67108864,full},...(include?{examples:s.examples}: {})};};
+  const snapshot=(id,include)=>{const s=states.get(id);const total=[...states.values()].reduce((sum,x)=>sum+x.examples.length*jpeg.length,0);return {meter_id:id,enabled:s.enabled,revision:s.revision,schedule_cron:s.schedule_cron??'*/30 4-21 * * *',schedule_timezone:s.schedule_timezone??'local',schedule_next_local:'2027-01-02T04:00+01:00',pending_count:s.examples.filter(e=>e.status==='pending').length,usage:{meter_count:s.examples.length,max_meter_count:200,total_image_bytes:total,max_total_image_bytes:67108864,full},...(include?{examples:s.examples}: {})};};
   const server=http.createServer(async(req,res)=>{
     const reply=(status,data)=>{res.writeHead(status,{'Content-Type':'application/json'});res.end(JSON.stringify(data));};
     const url=new URL(req.url,'http://127.0.0.1');
@@ -77,7 +77,7 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
       }
       const chunks=[];for await(const chunk of req)chunks.push(chunk);const body=JSON.parse(Buffer.concat(chunks).toString('utf8'));mutations.push({method:req.method,route,body,intent:req.headers['x-wmr-intent']});
       if(req.headers['x-wmr-intent']!=='same-origin')return reply(403,{});
-      if(tail==='/learning'&&req.method==='PATCH'){if(body.expected_revision!==s.revision)return reply(409,{});s.enabled=body.enabled;s.revision++;return reply(200,snapshot(id,false));}
+      if(tail==='/learning'&&req.method==='PATCH'){if(body.expected_revision!==s.revision)return reply(409,{});if(body.schedule_cron?.includes('25'))return reply(422,{});s.enabled=body.enabled;if(body.schedule_cron){s.schedule_cron=body.schedule_cron;s.schedule_timezone=body.schedule_timezone;}s.revision++;return reply(200,snapshot(id,false));}
       const item=/^\/learning\/examples\/([^/]+)(\/label)?$/.exec(tail);
       if(item){const row=s.examples.find(e=>e.id===item[1]);if(!row||row.revision!==body.expected_revision)return reply(409,{});
         if(req.method==='PATCH'&&item[2]){Object.assign(row,{status:body.status,label_m3:body.label_m3,revision:row.revision+1});return reply(200,row);}
@@ -124,6 +124,22 @@ test('off by default, global Settings toggles only the selected meter and learni
     assert(page.url().endsWith('#/meter/'+meter+'/learning'));assert.equal(await badge(page).textContent(),'0');
     await page.reload();await page.locator('#tab-learning[aria-selected="true"]').waitFor();await badge(page).getAttribute('data-known');
     assert.equal(mutations.length,1);
+  });
+});
+test('editable cron and timezone, explicit save, next occurrence and invalid setting feedback',async()=>{
+  await withPage({language:'de',width:320,ingress:true,deep:'#/settings/learning'},async({page,states,mutations})=>{
+    const row=page.locator('.learning-setting-row').first(),cron=row.getByLabel('Cron-Zeitplan: Main meter',{exact:true}),zone=row.getByLabel('Zeitzone: Main meter',{exact:true});
+    const save=row.getByRole('button',{name:'Zeitplan speichern'}),cancel=row.getByRole('button',{name:'Änderungen verwerfen'});
+    await page.waitForFunction(()=>document.querySelector('.learning-schedule input')?.disabled===false);
+    assert.equal(await cron.inputValue(),'*/30 4-21 * * *');assert.equal(await zone.inputValue(),'local');
+    assert(await row.getByText('Nächster Cron-Termin: 2027-01-02 04:00+01:00',{exact:false}).isVisible());
+    await cron.fill('0 25 * * *');await save.click();await row.getByText('Ungültiger Cron-Zeitplan oder Zeitzone. Prüfe Zahlenbereiche und Zeitzonenname.').waitFor();
+    assert.equal(states.get(meter).revision,0);assert.equal(await cron.inputValue(),'0 25 * * *');
+    await cancel.click();assert.equal(await cron.inputValue(),'*/30 4-21 * * *');
+    await cron.fill('0 6-20 * * *');await zone.fill('Europe/Vienna');await save.click();await row.getByText('Gespeichert.',{exact:true}).waitFor();
+    assert.deepEqual(mutations.at(-1).body,{expected_revision:0,enabled:false,schedule_cron:'0 6-20 * * *',schedule_timezone:'Europe/Vienna'});
+    assert.equal(states.get(meter).schedule_cron,'0 6-20 * * *');assert.equal(states.get(other).schedule_cron,undefined);
+    assert.equal(states.get(meter).enabled,false);assert.equal(await cron.inputValue(),'0 6-20 * * *');
   });
 });
 test('label actual original image, correct previous label, uncertainty, filters, ZIP without auto-delete and explicit delete',async()=>{

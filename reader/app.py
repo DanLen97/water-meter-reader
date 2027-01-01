@@ -683,9 +683,13 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     async def configure_learning(meter_id:str,request:Request):
         check_meter_id(meter_id)
         body=await json_body(request)
-        if type(body) is not dict or set(body)!={"expected_revision","enabled"}:
+        base={"expected_revision","enabled"};schedule={"schedule_cron","schedule_timezone"}
+        if type(body) is not dict or set(body) not in (base,base|schedule):
             raise HTTPException(422,"Expected revision and explicit enabled setting required")
-        result=await learning_call(learning.configure,meter_id,body["expected_revision"],body["enabled"])
+        if schedule<=set(body) and any(type(body[key]) is not str for key in schedule):
+            raise HTTPException(422,"Explicit training schedule and timezone required")
+        result=await learning_call(learning.configure,meter_id,body["expected_revision"],body["enabled"],
+                                   body.get("schedule_cron"),body.get("schedule_timezone"))
         if result is None:raise HTTPException(404,"Meter not found")
         return result
 
