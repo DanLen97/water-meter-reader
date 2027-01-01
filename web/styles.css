@@ -517,7 +517,7 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
 /* Optional ROI tools do not replace the precision geometry editor. */
 .roi-selection-panel { margin-block:.45rem; padding:.45rem .65rem; border:1px solid var(--border, gray); border-radius:.4rem; }
 .roi-selection-panel summary { cursor:pointer; font-weight:600; }
-.roi-selection-panel .roi-selection-canvas { max-height:380px; width:100%; touch-action:none; cursor:crosshair; }
+.roi-selection-panel .roi-selection-canvas { display:block; width:100%; height:auto; max-height:380px; aspect-ratio:auto; background:var(--rail); border:1px solid var(--line); overflow:hidden; touch-action:none; cursor:crosshair; }
 .roi-selection-panel .selection-region { fill:rgba(50,150,230,.16); stroke:#75cbff; stroke-width:2px; vector-effect:non-scaling-stroke; pointer-events:none; }
 .roi-selection-panel input[type=number] { width:5rem; margin-inline-start:.5rem; }
 /* Calibration viewing tools are UI-only and do not alter region coordinates. */

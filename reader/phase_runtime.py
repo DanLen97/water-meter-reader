@@ -248,7 +248,8 @@ def _align_context_observation(reference,observation,configuration,plan_builder,
             return AlignmentResult(False,reason),None,None
         masks=tuple(_mask(frame,p.context) for p in plan)
         anchors=static_anchor_tuples(configuration.get("static_anchors",[]),frame)
-        prepared=_cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks,anchors)
+        prepared=(_cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks,anchors)
+                  if anchors else _cached_reference_alignment(reference,configuration,frame,geometry,plan_builder,masks))
         upright_obs=oriented_image(observation,configuration["orientation"])
         if on_oriented is not None:
             # Capture only the actual immutable live image reference. An

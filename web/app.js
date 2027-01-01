@@ -1402,7 +1402,7 @@ function anchorRectsValid(rows,frame){return Array.isArray(rows)&&rows.length<=4
 function dragRectImage(entry,rectangles,onDraw,label,{insideSource=false,disabled=false}={}){
   const image=currentImage(entry),frame=currentFrame(entry);
   if(!image||!frame)return paragraph(t("Referenz fehlt.","Reference missing."),"muted small");
-  const svg=svgElement("svg",{class:"calibration-canvas roi-selection-canvas",viewBox:"0 0 "+frame.width+" "+frame.height,role:"img","aria-label":label});
+  const svg=svgElement("svg",{class:"roi-selection-canvas",viewBox:"0 0 "+frame.width+" "+frame.height,role:"img","aria-label":label});
   svg.append(svgElement("g",{transform:"matrix("+frame.matrix.join(" ")+")"},svgElement("image",{href:image.dataUrl,x:0,y:0,width:image.width,height:image.height,preserveAspectRatio:"none"})));
   const layer=svgElement("g",{"aria-hidden":"true"});svg.append(layer);
   const paint=(draft=null)=>{layer.replaceChildren();for(const rect of [...rectangles,...(draft?[draft]:[])])layer.append(svgElement("rect",{x:rect.x/coordinateUnit*frame.width,y:rect.y/coordinateUnit*frame.height,width:rect.width/coordinateUnit*frame.width,height:rect.height/coordinateUnit*frame.height,class:"selection-region"}));};
