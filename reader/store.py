@@ -225,8 +225,12 @@ class Store:
                 from .reading_store import create_bootstrap_evidence_table
                 create_bootstrap_evidence_table(db)
                 version = 16
-                db.execute("PRAGMA user_version = 16")
-            elif version != 16:
+            if version == 16:
+                from .reading_store import create_v3_shadow_table
+                create_v3_shadow_table(db)
+                version = 17
+                db.execute("PRAGMA user_version = 17")
+            elif version != 17:
                 raise RuntimeError("Unsupported database schema version")
 
     def meters(self):

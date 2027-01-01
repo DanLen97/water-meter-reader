@@ -331,6 +331,13 @@ def create_context_evidence_table(db):
         monotonic_ms INTEGER NOT NULL CHECK(typeof(monotonic_ms)='integer' AND monotonic_ms>=0))""")
 
 
+def create_v3_shadow_table(db):
+    """Optional optical-only metadata, never a reading or a proof."""
+    db.execute("""CREATE TABLE IF NOT EXISTS reading_v3_shadow(
+        observation_id TEXT PRIMARY KEY REFERENCES reading_diagnostics(observation_id) ON DELETE CASCADE,
+        metadata TEXT NOT NULL CHECK(typeof(metadata)='text' AND length(CAST(metadata AS BLOB)) BETWEEN 1 AND 16384))""")
+
+
 def create_digit_evidence_table(db):
     """v8 -> v9: attach bounded frame metadata/sheets to retained diagnostics.
 
@@ -1245,6 +1252,48 @@ class ReadingStore:
             # attempt/reading/proof, and no private details are logged.
             return False
 
+    def append_v3_shadow(self,fence,diagnostic,frames,*,completed_at_ms,deadline,allowed):
+        """No mutation to V2 or its retention. Own bounded metadata only."""
+        from .v3_shadow import SCHEMA, MODEL_SHA, MAX_METADATA_BYTES, MAX_TOTAL_BYTES, SHADOW_WRITE_BUDGET_SECONDS, validate_frames
+        # Never retain the comparatively long native-worker startup budget
+        # for the optional SQLite gate or transaction.
+        deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS)
+        def current():return time.monotonic()<deadline and allowed()
+        try:
+            if not current() or self._operational_identity!=V2_OPERATIONAL_POLICY or not self.retention.diagnostic_count:
+                return False
+            if not validate_frames(frames,fence) or frames[-1]['capture_digest']!=diagnostic.original.digest:return False
+            meter_id=fence.snapshot.meter_id;observation_id=fence.observation_id
+            metadata=json.dumps(dict(schema=SCHEMA,model_sha256=MODEL_SHA,meter_id=meter_id,
+                observation_id=observation_id,calibration_revision=fence.snapshot.calibration_revision,
+                acquisition_revision=fence.snapshot.acquisition_revision,reference_digest=fence.reference_digest,
+                geometry_revision=fence.geometry_revision,frames=frames),separators=(',',':'),allow_nan=False)
+            if len(metadata.encode('utf-8'))>MAX_METADATA_BYTES:return False
+            with self.store.optional_write(deadline,current) as db:
+                if db is None:return False
+                context=_context(db,meter_id,fence.generation,fence.layout.capacity_ml,require_enabled=False)
+                if (not context.operational_layout or context.layout!=fence.layout
+                        or context.acquisition_revision!=fence.snapshot.acquisition_revision
+                        or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
+                        or context.manual_event_id!=fence.manual_event_id or context.geometry_revision!=fence.geometry_revision):return False
+                row=db.execute("""SELECT a.completed_at_ms FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
+                    WHERE a.meter_id=? AND a.observation_id=? AND d.original=? AND d.overlay=?""",
+                    (meter_id,observation_id,diagnostic.original.data,diagnostic.overlay.data)).fetchone()
+                if row is None or row['completed_at_ms']!=completed_at_ms or not current():return False
+                total=db.execute('SELECT COALESCE(SUM(length(CAST(metadata AS BLOB))),0) FROM reading_v3_shadow').fetchone()[0]
+                if total+len(metadata.encode('utf-8'))>MAX_TOTAL_BYTES or not current():return False
+                db.execute('INSERT INTO reading_v3_shadow(observation_id,metadata) VALUES(?,?)',(observation_id,metadata))
+                if not current():db.rollback();return False
+                db.commit();return True
+        except Exception:
+            return False
+
+    def v3_shadow(self,meter_id,observation_id):
+        with self.store.connect() as db:
+            row=db.execute("""SELECT s.metadata FROM reading_v3_shadow s JOIN reading_attempts a USING(observation_id)
+                WHERE a.meter_id=? AND s.observation_id=?""",(meter_id,observation_id)).fetchone()
+            return json.loads(row['metadata']) if row else None
+
     def apply_retention(self):
         """Apply configured bounds to existing retained rows at startup."""
         with self.store.connect() as db:
@@ -1322,7 +1371,8 @@ class ReadingStore:
     @staticmethod
     def _attempt_rows(db,meter_id,limit):
         return db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,b.proof AS bootstrap_proof,b.proof_sha256 AS bootstrap_sha256,(d.observation_id IS NOT NULL) AS has_diagnostic,
-                    EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence
+                    EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence,
+                    EXISTS(SELECT 1 FROM reading_v3_shadow s WHERE s.observation_id=a.observation_id) AS has_v3_shadow
                     FROM reading_attempts a LEFT JOIN reading_diagnostics d USING(observation_id)
                     LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
                     LEFT JOIN reading_roller_evidence r ON r.observation_id=a.observation_id AND r.meter_id=a.meter_id
@@ -1338,6 +1388,7 @@ class ReadingStore:
                 "optical_hint_m3":format_m3(row["optical_hint_ml"]),
                 "consecutive_failures":row["consecutive_failures"],"has_diagnostic":bool(row["has_diagnostic"]),
                 "has_digit_evidence":bool(row["has_diagnostic"] and row["has_digit_evidence"])}
+        if "has_v3_shadow" in row.keys() and row["has_v3_shadow"]:result["has_v3_shadow"]=True
         measured=normalize_stages({stage:row[name] for stage,name in _STAGE_COLUMNS.items() if row[name] is not None},row["duration_ms"])
         if measured:
             result["stage_timings_ms"]={**measured,"unmeasured":row["duration_ms"]-sum(measured.values())}

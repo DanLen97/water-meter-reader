@@ -398,12 +398,13 @@ _DIGIT_DETAIL_RESERVE=threading.Lock()
 _DIGIT_DETAIL_BUDGET_SECONDS=1.0
 _LEARNING_RESERVE=threading.Lock()
 _LEARNING_BUDGET_SECONDS=1.0
+_V3_SHADOW_RESERVE=threading.Lock()
 
 
 class AcquisitionRuntime:
     def __init__(self,store,readings:ReadingStore,*,capture,recognize,clock:Clock|None=None,sample=system_sample,
                  image_slots:asyncio.Semaphore|None=None,vision_slots:asyncio.Semaphore|None=None,
-                 limits:SchedulerLimits|None=None,grid_wall_ns:Callable[[],int]|None=time.time_ns):
+                 limits:SchedulerLimits|None=None,grid_wall_ns:Callable[[],int]|None=time.time_ns,v3_shadow_digest=None):
         self.store,self.readings,self.capture_adapter=store,readings,capture
         self._recognize_lock=threading.RLock()
         self._recognize,self._recognize_epoch=recognize,0
@@ -415,6 +416,11 @@ class AcquisitionRuntime:
         self.learning=LearningStore(store)
         self._learning_stop=threading.Event()
         self._learning_idle=threading.Event();self._learning_idle.set()
+        self._v3_shadow_digest=v3_shadow_digest
+        self._v3_shadow_stop=threading.Event()
+        self._v3_shadow_idle=threading.Event();self._v3_shadow_idle.set()
+        self._v3_shadow_worker=None
+        self._v3_shadow_failed=False
         self.limits=limits or SchedulerLimits()
         self.scheduler=Scheduler(prepare=self.prepare,capture=self.capture,evaluate=self.evaluate,record=self.record,
                                  clock=self.clock,limits=self.limits,grid_wall_ns=grid_wall_ns)
@@ -851,6 +857,46 @@ class AcquisitionRuntime:
             _LEARNING_RESERVE.release()
             self._learning_idle.set()
 
+    def stop_v3_shadow(self):
+        self._v3_shadow_stop.set()
+        if self._v3_shadow_worker is not None:self._v3_shadow_worker.close()
+
+    def _schedule_v3_shadow(self,prepared,diagnostic,digit_pending,completed_at_ms):
+        if (not self._v3_shadow_digest or self._v3_shadow_stop.is_set() or self._v3_shadow_failed
+                or not digit_pending):return
+        from .v3_shadow import SHADOW_BUDGET_SECONDS, SHADOW_WRITE_BUDGET_SECONDS, PACKAGE_DIR, ShadowWorker, load_package, frame_evidence
+        if not _V3_SHADOW_RESERVE.acquire(blocking=False):return
+        self._v3_shadow_idle.clear()
+        deadline=time.monotonic()+SHADOW_BUDGET_SECONDS
+        def current():return not self._v3_shadow_stop.is_set() and time.monotonic()<deadline
+        def work():
+            try:
+                if not current():return
+                config=prepared.config
+                if not operational_layout_supported(config):return
+                if self._v3_shadow_worker is None:
+                    artifact=load_package(PACKAGE_DIR,self._v3_shadow_digest)
+                    if not current():return
+                    self._v3_shadow_worker=ShadowWorker(artifact)
+                if not current():return
+                frames=[]
+                for item in digit_pending:
+                    if not current():return
+                    frames.append(frame_evidence(item,config,self._v3_shadow_worker,deadline))
+                if current():self.readings.append_v3_shadow(prepared.fence,diagnostic,frames,
+                    completed_at_ms=completed_at_ms,deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS),allowed=current)
+            except Exception:
+                self._v3_shadow_failed=True
+                if self._v3_shadow_worker is not None:self._v3_shadow_worker.close()
+            finally:
+                try:
+                    if self._v3_shadow_stop.is_set() and self._v3_shadow_worker is not None:self._v3_shadow_worker.close()
+                finally:
+                    _V3_SHADOW_RESERVE.release();self._v3_shadow_idle.set()
+        try:threading.Thread(target=work,name='wmr-v3-shadow',daemon=True).start()
+        except Exception:
+            _V3_SHADOW_RESERVE.release();self._v3_shadow_idle.set()
+
     async def record(self,outcome:AttemptOutcome,lease_check):
         if outcome.context.prepared is None:return False
         prepared=self._prepared(outcome.context)
@@ -904,5 +950,14 @@ class AcquisitionRuntime:
         if recorded is True and diagnostic is not None:
             if digit_pending:
                 self._schedule_digit_evidence(prepared,diagnostic,digit_pending,accepted_digests,completed.utc_ms)
+                # Match every shadow input to the actual captured frame before enqueueing.
+                if self._v3_shadow_digest:
+                    try:
+                        if len(digit_pending)==len(outcome.frames) and all(
+                                type(frame.payload) is _Observation and item.sequence==frame.payload.sequence
+                                and item.capture_digest==frame.payload.image.digest
+                                for item,frame in zip(digit_pending,outcome.frames)):
+                            self._schedule_v3_shadow(prepared,diagnostic,digit_pending,completed.utc_ms)
+                    except Exception:pass
             self._schedule_learning(prepared,diagnostic,outcome,completed.utc_ms,digit_pending)
         return recorded

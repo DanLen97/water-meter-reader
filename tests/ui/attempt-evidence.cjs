@@ -10,7 +10,7 @@ const attempt={observation_id:observation,status:'rejected',reason:'burst_readin
 const legacy={...attempt,observation_id:other,completed_at_ms:1798636700000,reason:'camera_timeout',status:'failed',candidate_raw_m3:null};delete legacy.has_digit_evidence;
 const accepted={observation_id:observation,raw_m3:'12.3',total_m3:'12.3',observed_at_ms:1798636800000,calibration_revision:calibration,acquisition_revision:acquisition};
 
-async function withPage({language='en',width=360,ingress=true,metadata=evidence(),metadataStatus=200,invalidSheet=false,acceptedReading=false,mode='disagreement',historyView=true,contextual=false,latestFailed=false,partial=false,completeIndex=1,retained=true,roller=false,rollerIndex=0,bootstrap=false}={},run){
+async function withPage({language='en',width=360,ingress=true,metadata=evidence(),metadataStatus=200,invalidSheet=false,acceptedReading=false,mode='disagreement',historyView=true,contextual=false,latestFailed=false,partial=false,completeIndex=1,retained=true,roller=false,rollerIndex=0,bootstrap=false,shadow=null}={},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-digit-evidence':'';
   const base='/api/v1/meters/'+meter+'/attempts/'+observation+'/digit-evidence';
   const requests=[],external=[];let newest=false;
@@ -19,6 +19,7 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
   const bootstrapPolicy='own-window-rollover-v2-static-burst-manual-bootstrap-v1';
   const event=bootstrap?{...accepted,operational_policy_id:bootstrapPolicy,manual_bootstrap:true}:roller?{...accepted,operational_policy_id:rollerPolicy,roller_corroboration:true}:partial?{...accepted,operational_policy_id:partialPolicy,partial_corroboration:true}:contextual?{...accepted,operational_policy_id:contextPolicy,context_assisted:true}:accepted;
   const historyAttempt=bootstrap?{...attempt,status:'accepted',reason:'manual_bootstrap_burst',candidate_raw_m3:null,manual_bootstrap:true,bootstrap_weak_score_ppm:885900,bootstrap_strong_score_ppm:952100,bootstrap_capture_index:1,model_score_ppm:null}:roller?{...attempt,status:'accepted',reason:'roller_corroborated_burst',candidate_raw_m3:null,roller_corroboration:true,roller_raw_score_ppm:921234,roller_last_score_ppm:970001,roller_observation_index:rollerIndex,roller_sources:[rollerIndex===0?2:1,3,3,3,3,3,3,rollerIndex===0?1:2],model_score_ppm:null,has_digit_evidence:retained}:partial?{...attempt,status:'accepted',reason:'coherent_complete_burst',partial_corroboration:true,partial_raw_score_ppm:921234,complete_last_score_ppm:970001,complete_capture_index:completeIndex,model_score_ppm:null,has_digit_evidence:retained}:contextual?{...attempt,status:'accepted',reason:'coherent_complete_burst',context_assisted:true,context_raw_score_ppm:731058,model_score_ppm:null}:acceptedReading?{...attempt,status:'accepted',reason:'coherent_complete_burst'}:{...attempt,reason:mode==='incomplete'?'unresolved_region':attempt.reason};
+  const visibleAttempt=shadow?{...historyAttempt,has_v3_shadow:true,has_diagnostic:true}:historyAttempt;
   const server=http.createServer((req,res)=>{
     const url=new URL(req.url,'http://localhost');requests.push({path:url.pathname,method:req.method});
     if(!url.pathname.startsWith(prefix+'/')){res.writeHead(404);return res.end();}
@@ -26,8 +27,9 @@ async function withPage({language='en',width=360,ingress=true,metadata=evidence(
     if(files[local]){res.writeHead(200,{'Content-Type':local.endsWith('.css')?'text/css':'text/javascript'});return res.end(files[local]);}
     if(local==='/'){res.writeHead(200,{'Content-Type':'text/html'});return res.end(`<!doctype html><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><link rel="icon" href="data:,"><link rel="stylesheet" href="./styles.css"><button id="refresh-history">Refresh fixture history</button><main></main><script type="module">import {readingPanel} from './reading-history.mjs';const resourceUrl=p=>new URL('.'+p,location.href).href;document.querySelector('main').append(readingPanel({meterId:'${meter}',language:'${language}',history:${historyView},resourceUrl,registerRefresh:load=>document.querySelector('#refresh-history').onclick=load,request:async(p,method='GET')=>{const r=await fetch(resourceUrl(p),{method});if(!r.ok)throw Error('fixture');return r.json()}}));</script>`);}
     if(local.endsWith('/reading-series')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,points:[]}));}
-    if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:acceptedReading||contextual||partial||roller||bootstrap?[event]:[],attempts:newest?[{...legacy,observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',completed_at_ms:1798636900000},historyAttempt,legacy]:[historyAttempt,legacy]}));}
+    if(local.endsWith('/history')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,readings:acceptedReading||contextual||partial||roller||bootstrap?[event]:[],attempts:newest?[{...legacy,observation_id:'cccccccc-cccc-4ccc-8ccc-cccccccccccc',completed_at_ms:1798636900000},visibleAttempt,legacy]:[visibleAttempt,legacy]}));}
     if(local.endsWith('/reading')){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify({meter_id:meter,last_accepted:event,latest_attempt:latestFailed?legacy:historyAttempt,manual_baseline_m3:'0',manual_baseline_confirmed:true,manual_event_id:1,resume_required:false}));}
+    if(local===base.replace('/digit-evidence','/v3-shadow')&&shadow){res.writeHead(200,{'Content-Type':'application/json'});return res.end(JSON.stringify(shadow));}
     if(local===base&&req.method==='GET'){
       res.writeHead(metadataStatus,{'Content-Type':'application/json'});
       return res.end(JSON.stringify(metadata));
@@ -286,4 +288,31 @@ test('initial optical bootstrap clearly stays local and retains the actual weak 
     assert(await card.getByText(de?'Rohscore: 88,59 / 100':'Raw score: 88.59 / 100',{exact:true}).isVisible());
     assert.equal(await row.locator('.digit-evidence-frame').first().locator('.digit-evidence-complete').count(),0);
   });
+});
+
+
+test('V3 shadow comparison stays lazy, separate from V2, and unconfirmed in German and English',async()=>{
+ const wheels=Array.from({length:8},(_,i)=>({candidate:i===7?null:7,raw_class:7,score_ppm:i===7?810000:950000,reason:i===7?'below_threshold':'visible_digit',exponent:4-i}));
+ const shadow={schema:'wmr-v3-calibrated-wheel-shadow-v1',model_sha256:'91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308',meter_id:meter,observation_id:observation,reference_digest:'c'.repeat(64),calibration_revision:calibration,acquisition_revision:acquisition,geometry_revision:1,frames:[{sequence:42,capture_digest:'a'.repeat(64),reason:'incomplete',wheels},{sequence:43,capture_digest:'b'.repeat(64),reason:'alignment_failed',wheels:[]}]};
+ for(const [language,width,ingress] of [['en',1200,false],['de',320,true]])await withPage({language,width,ingress,shadow},async({page,requests,base})=>{
+   const shadowPath=base.replace('/digit-evidence','/v3-shadow');
+   const row=page.locator('.history-row').first();await row.waitFor();
+   assert.equal(requests.filter(r=>r.path===shadowPath).length,0);
+   await row.locator(':scope > summary').click();
+   const disclosure=row.locator('.v3-shadow-disclosure');await disclosure.waitFor();
+   assert.equal(requests.filter(r=>r.path===shadowPath).length,0);
+   assert((await disclosure.locator('summary').innerText()).includes(language==='de'?'nicht bestätigt':'unconfirmed'));
+   await disclosure.locator('summary').click();
+   await disclosure.getByText(language==='de'?'77777,77? m³':'77777.77? m³',{exact:false}).waitFor();
+   assert(await disclosure.getByText(language==='de'?'77777,777 m³':'77777.777 m³',{exact:false}).isVisible());
+   assert.equal(await disclosure.locator('.digit-evidence-card').count(),8);
+   assert.equal(await disclosure.locator('.digit-evidence-card-failed').count(),1);
+   assert(await disclosure.getByText(language==='de'?'Ausrichtung nicht bestanden':'Alignment failed',{exact:true}).isVisible());
+   assert(await disclosure.locator('.digit-evidence-card-failed').getByText(language==='de'?'Unter Schwelle':'Below threshold',{exact:false}).isVisible());
+   assert.equal(requests.filter(r=>r.path===shadowPath).length,1);
+   assert.equal(requests.filter(r=>r.path===base).length,0);
+   assert(await row.getByText(language==='de'?'Zifferndiagnose pro Aufnahme (V2)':'Digit evidence by capture (V2)',{exact:true}).isVisible());
+   await row.locator(':scope > summary').click();
+   await page.waitForFunction(()=>document.querySelector('.v3-shadow-disclosure .digit-evidence-body').childElementCount===0);
+ });
 });

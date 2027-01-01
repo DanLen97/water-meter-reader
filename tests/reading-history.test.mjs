@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {operationalMetadata,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY} from '../web/recognition-diagnostic.mjs';
-import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText} from '../web/reading-history.mjs';
+import {volumeText,timestampText,readingSnapshot,historySnapshot,reasonText,scheduleSnapshot,attemptEvent,scheduleTimeText,shadowEvidence,shadowDigitText} from '../web/reading-history.mjs';
 const meter='11111111-1111-4111-8111-111111111111';
 const observation='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const accepted={observation_id:observation,raw_m3:'0.000035',total_m3:'1000.000035',observed_at_ms:1798636800000,calibration_revision:'a'.repeat(64),acquisition_revision:'b'.repeat(64)};
@@ -205,4 +205,32 @@ test('manual bootstrap is exact local-only provenance, scores require matching a
   assert.equal(attemptEvent({...attempt,bootstrap_weak_score_ppm:849999}).manual_bootstrap,undefined);
   assert.equal(attemptEvent({...attempt,status:'rejected'}).manual_bootstrap,undefined);
   assert.equal(readingSnapshot({...snapshot,last_accepted:{...event,operational_policy_id:V2_OPERATIONAL_POLICY}},meter).last_accepted.operational_policy_id,undefined);
+});
+
+
+test('V3 shadow flag can only expose independent retained diagnostics',()=>{
+  const a=attemptEvent({...rejected,has_v3_shadow:true});
+  assert.equal(a.has_v3_shadow,true);assert.equal(a.status,'rejected');
+  assert.equal(attemptEvent({...rejected,has_v3_shadow:true,has_diagnostic:false}).has_v3_shadow,undefined);
+  assert.equal(attemptEvent({...rejected,has_v3_shadow:'true'}).has_v3_shadow,undefined);
+});
+
+
+test('V3 shadow exact identity, candidate threshold, sequence, and fixed geometry',()=>{
+ const wheels=Array.from({length:8},(_,i)=>({candidate:2,raw_class:2,score_ppm:950000,reason:'visible_digit',exponent:4-i}));
+ const f={sequence:5,capture_digest:'a'.repeat(64),reason:'complete',wheels};
+ const v={schema:'wmr-v3-calibrated-wheel-shadow-v1',model_sha256:'91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308',meter_id:meter,observation_id:observation,reference_digest:'c'.repeat(64),calibration_revision:'b'.repeat(64),acquisition_revision:'d'.repeat(64),geometry_revision:3,frames:[f]};
+ assert.equal(shadowEvidence(v,meter,observation),v);
+ assert.throws(()=>shadowEvidence({...v,model_sha256:'0'.repeat(64)},meter,observation));
+ assert.throws(()=>shadowEvidence({...v,frames:[f,f]},meter,observation));
+ assert.throws(()=>shadowEvidence({...v,frames:[{...f,wheels:[{...wheels[0],score_ppm:850000},...wheels.slice(1)]}]},meter,observation));
+ assert.throws(()=>shadowEvidence({...v,frames:[{...f,reason:'alignment_failed'}]},meter,observation));
+});
+
+
+test('V3 optical and raw strings retain uncertain positions and exact decimal layout',()=>{
+ const wheels=Array.from({length:8},(_,i)=>({candidate:i===7?null:Number('00288857'[i]),raw_class:Number('00288857'[i]),exponent:4-i}));
+ assert.equal(shadowDigitText(wheels,'candidate','de'),'00288,85? m³');
+ assert.equal(shadowDigitText(wheels,'raw_class','de'),'00288,857 m³');
+ assert.equal(shadowDigitText(wheels,'raw_class','en'),'00288.857 m³');
 });

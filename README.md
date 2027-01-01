@@ -12,6 +12,10 @@ The reader runs as a standalone Docker/Compose service with a local browser setu
 
 For the local V2 roller model, use the [verified model-package setup](docs/development.md#local-v2-model-package). The exact approved V2 package permits normal guarded local measurement attempts for eight confirmed rollers without dials, subject to the model, clock and consensus policy. Home Assistant output still requires separate explicit opt-in. See the [model card](docs/model-card.md) and [training recipe](docs/model-training.md) for model evidence and provenance. See [compatible local model package contracts](docs/model-packages.md) for alternative diagnostic models.
 
+## Optional V3 shadow comparison
+
+For the exact locally supplied V3 Einzelwalzen experimental model, the [shadow comparison guide](docs/v3-shadow.md) describes optional inspection of the same captured images alongside V2 in history. V3 cannot confirm measurements or publish to Home Assistant. It is disabled by default; no model is bundled.
+
 ## Optional demo camera
 
 Start a synthetic standalone JPEG camera for setup and testing without a physical meter. See [the demo camera guide](docs/demo-camera.md) for standalone startup, Reader integration and deterministic settings.

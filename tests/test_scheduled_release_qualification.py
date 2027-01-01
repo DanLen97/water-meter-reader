@@ -173,13 +173,45 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                 async def close_runtime(worker):
                     worker.stop_digit_evidence()
                     worker.stop_learning()
+                    worker.stop_v3_shadow()
                     await worker.scheduler.close()
 
                 try:
-                    first = await run([(9,None),(9,None)], 9, provenance=V2_OPERATIONAL_POLICY)
+                    # V3 receives the very same two aligned images, and is
+                    # deliberately blocked while V2 persists and publishes.
+                    from reader.v3_shadow import optical_candidates
+                    entered=threading.Event();release=threading.Event();shadow_calls=[]
+                    class Shadow:
+                        def __init__(self, _):pass
+                        def infer(self,pixels,deadline):
+                            shadow_calls.append(len(pixels));entered.set()
+                            if not release.wait(5):raise TimeoutError()
+                            logits=np.zeros((8,11),np.float32);logits[:,7]=10 # wrong optical prediction
+                            return optical_candidates(logits)
+                        def close(self):release.set()
+                    runtime._v3_shadow_digest='a'*64
+                    with patch('reader.v3_shadow.load_package',return_value=b'synthetic'),patch('reader.v3_shadow.ShadowWorker',Shadow):
+                        try:
+                            first = await run([(9,None),(9,None)], 9, provenance=V2_OPERATIONAL_POLICY)
+                            self.assertTrue(await asyncio.to_thread(entered.wait,3))
+                            self.assertIsNone(readings.v3_shadow(METER,first.observation_id))
+                            self.assertEqual(len(seen),3) # two captures + original reference
+                            # Another V2 burst must still complete during V3 work.
+                            carried = await run([(10,None),(10,None)], 10, provenance=V2_OPERATIONAL_POLICY)
+                            self.assertEqual(len(seen),5) # no V3 camera calls
+                            self.assertIsNone(readings.v3_shadow(METER,carried.observation_id))
+                        finally:release.set()
+                        self.assertTrue(await asyncio.to_thread(runtime._v3_shadow_idle.wait,5))
+                    evidence=readings.v3_shadow(METER,first.observation_id)
+                    self.assertIsNotNone(evidence)
+                    self.assertEqual(len(evidence['frames']),2)
+                    self.assertEqual(shadow_calls,[8*96*48,8*96*48])
+                    self.assertEqual(evidence['frames'][0]['wheels'][0]['candidate'],7)
+                    self.assertEqual(readings.last_accepted(METER),carried)
+                    self.assertEqual(broker.retained[topic],'0.010000')
+                    runtime.stop_v3_shadow()
                     # Stable complete readings across a lower wheel's 9->0
                     # with coherent higher carry; not phase-head carry proof.
-                    carried = await run([(10,None),(10,None)], 10, provenance=V2_OPERATIONAL_POLICY)
                     self.assertGreater(carried.capture_sequence, first.capture_sequence)
                     rejected = await run([(11,None),(12,None)], 10, "rejected", "burst_reading_disagreement")
                     self.assertEqual(rejected, carried)
@@ -196,8 +228,15 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                     host = sampler()
                     runtime, mqtt = workers(host)
                     self.assertEqual(readings.last_accepted(METER),corroborated)
-                    self.assertEqual(await run([(13,0),(13,7)],12,"rejected"),corroborated)
-                    await run([(13,None),(13,None)],13,provenance=V2_OPERATIONAL_POLICY)
+                    runtime._v3_shadow_digest='b'*64
+                    with patch('reader.v3_shadow.load_package',side_effect=ValueError('bad identity')) as missing:
+                        self.assertEqual(await run([(13,0),(13,7)],12,"rejected"),corroborated)
+                        self.assertTrue(await asyncio.to_thread(runtime._v3_shadow_idle.wait,5))
+                        self.assertTrue(runtime._v3_shadow_failed)
+                        self.assertEqual(missing.call_count,1)
+                        await run([(13,None),(13,None)],13,provenance=V2_OPERATIONAL_POLICY)
+                        self.assertEqual(missing.call_count,1) # no repeated failing package startup
+
                     broker.mode = "no_connack"
                     await run([(14,None),(14,None)],14,publish=False)
                     await asyncio.to_thread(mqtt.tick)

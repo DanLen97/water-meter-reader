@@ -60,6 +60,7 @@ PUBLIC_BUILD_FILES = {
     "reader/phase_model_worker.py",
     "reader/window_model.py",
     "reader/window_worker.py",
+    "reader/v3_shadow.py",
     "reader/operational_identity.py",
     "reader/window_operational.py",
     "reader/host_clock.py",
