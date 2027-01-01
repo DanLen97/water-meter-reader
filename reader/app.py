@@ -909,7 +909,14 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     async def import_portable(request: Request):
         data=await calibration_body(request,reserve_image=True)
         controls={"review_token","confirm_new","acknowledge_conflicts","credentials"}
-        if (data.keys()!=PORTABLE_FIELDS|controls or data["confirm_new"] is not True
+        confirmations={"confirm_calibration","confirm_baseline"}
+        # Legacy import creates an unconfirmed paused copy. The setup wizard
+        # can explicitly review both calibration and manual baseline before
+        # the same atomic import, without weakening portable validation.
+        confirmed=data.keys()==PORTABLE_FIELDS|controls|confirmations
+        if confirmed and (data["confirm_calibration"] is not True or data["confirm_baseline"] is not True):
+            raise CalibrationError("Explicitly confirm calibration and the initial manual baseline")
+        if ((not confirmed and data.keys()!=PORTABLE_FIELDS|controls) or data["confirm_new"] is not True
                 or type(data["acknowledge_conflicts"]) is not bool
                 or not isinstance(data["review_token"],str)
                 or re.fullmatch(r"[0-9a-f]{64}",data["review_token"]) is None):
@@ -917,7 +924,7 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         setup=await run_in_threadpool(validate_portable,{k:v for k,v in data.items() if k in PORTABLE_FIELDS},normalize_name,camera_policy)
         credentials=validate_local_credentials(setup,data["credentials"])
         try:
-            result=await run_in_threadpool(store.import_portable,setup,data["review_token"],data["acknowledge_conflicts"],credentials)
+            result=await run_in_threadpool(store.import_portable,setup,data["review_token"],data["acknowledge_conflicts"],credentials,confirmed=confirmed)
         except OverflowError as exc:
             raise HTTPException(409,str(exc)) from exc
         await refresh_runtime()

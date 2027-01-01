@@ -5,6 +5,38 @@ configuration steps and an atomic completed setup. It does **not** recognize
 readings, run camera schedules, publish MQTT, or create production measurement
 history. A configured and explicitly confirmed demo is still a demo.
 
+## Import an exported configuration
+
+Use **New meter → Import configuration** at the first setup step. Paste the
+versioned JSON or choose a saved file, validate it, and select **Use in
+setup**. The ordinary advanced setup steps are prefilled (camera, image,
+rotation, digit and dial geometry, baseline and operation); every value
+can be reviewed and edited. The new camera is a separate, local draft,
+not an existing camera assignment. Camera credentials are not present
+in exports and must be re-entered locally at final confirmation.
+
+The initial preview does not save anything or contact a camera. Cancelling
+discards the import draft. The last setup step still requires explicit review
+of geometry and the current manual baseline: the exported baseline may be
+outdated; it is not an accepted measurement. At creation, the server
+validates the edited configuration again, including conflicts with existing
+meter names, camera names and URLs. Duplicate matches require an explicit
+acknowledgment to create separate records. The new source and meter are
+created in one transaction, paused and with Home Assistant inclusion off.
+If a creation response cannot be confirmed, check the meter list before
+retrying.
+
+The version-1 JSON format and the original portable API remain compatible.
+POST /api/v1/meters/import/preview is read-only and returns a review token
+bound to the normalized document and the current conflict counts.
+POST /api/v1/meters/import still accepts the original confirmation
+fields and creates an unconfirmed paused copy for older clients. The
+wizard also sends both confirm_calibration: true and
+confirm_baseline: true after the ordinary setup review. Only this
+explicit pair creates a confirmed calibration and manual baseline; both
+paths run the same validation, conflict-token check and atomic commit.
+Neither records an accepted observation or enables acquisition/HA.
+
 ## Geometry and reference identity
 
 The reference is the original JPEG, identified by SHA-256 of exactly its

@@ -91,3 +91,50 @@ class PortableConfigTests(unittest.TestCase):
                 self.assertEqual(self.commit(c,document,preview).status_code,500)
             self.assertEqual(self.counts(c),counts)
             self.assertEqual(self.commit(c,document,preview).status_code,201)
+
+
+    def test_wizard_reviews_edited_document_then_creates_confirmed_paused_copy_atomically(self):
+        with self.client() as c,patch("reader.app.fetch_jpeg",side_effect=AssertionError("no camera I/O")):
+            old,document=self.fixture(c);counts=self.counts(c)
+            original_preview=self.preview(c,document)
+            edited={**document,"name":"Edited meter",
+                    "camera":{**document["camera"],"name":"Edited source","url":"http://192.168.10.3/new.jpg"},
+                    "operation":{**document["operation"],"baseline_m3":"2.4","interval_seconds":600}}
+            preview=self.preview(c,edited)
+            self.assertEqual(preview["conflicts"],{"meter_name":0,"camera_name":0,"camera_url":0})
+            self.assertEqual(self.counts(c),counts)
+            creds={"username":"local-user","password":"local-secret"}
+            def commit(pv=preview,**changes):
+                return c.post("/api/v1/meters/import",json={**edited,"review_token":pv["review_token"],
+                    "confirm_new":True,"acknowledge_conflicts":False,"credentials":creds,
+                    "confirm_calibration":True,"confirm_baseline":True,**changes})
+            for wrong in ({"confirm_calibration":False},{"confirm_baseline":False},{"confirm_calibration":1},{"credentials":None}):
+                self.assertEqual(commit(**wrong).status_code,422)
+            partial={**edited,"review_token":preview["review_token"],"confirm_new":True,
+                     "acknowledge_conflicts":True,"credentials":creds,"confirm_calibration":True}
+            self.assertEqual(c.post("/api/v1/meters/import",json=partial).status_code,422)
+            self.assertEqual(commit(original_preview).status_code,409)
+            self.assertEqual(self.counts(c),counts)
+            with patch.object(Store,"_write_reference",side_effect=RuntimeError("fixture rollback")):
+                self.assertEqual(commit().status_code,500)
+            self.assertEqual(self.counts(c),counts)
+            result=commit();self.assertEqual(result.status_code,201,result.text)
+            new=result.json();self.assertNotEqual(new["id"],old["id"]);self.assertNotEqual(new["source_id"],old["source_id"])
+            self.assertEqual(new["calibration_status"],"confirmed")
+            self.assertEqual(new["confirmed_geometry_revision"],new["geometry_revision"])
+            self.assertTrue(new["operation"]["baseline_confirmed"])
+            self.assertEqual(new["operation"]["baseline_m3"],"2.4")
+            self.assertFalse(new["operation"]["enabled"]);self.assertFalse(new["operation"]["ha_included"])
+            self.assertEqual(new["operation"]["interval_seconds"],600)
+            self.assertIsNone(c.get(f"/api/v1/meters/{new['id']}/reading").json()["last_accepted"])
+            self.assertEqual(c.get(f"/api/v1/meters/{new['id']}/portable").json(),edited)
+            source=c.get(f"/api/v1/sources/{new['source_id']}").json()
+            self.assertEqual((source["name"],source["url"],source["has_credentials"]),("Edited source","http://192.168.10.3/new.jpg",True))
+            self.assertNotIn("local-secret",result.text+json.dumps(source))
+            self.assertEqual(self.counts(c),(counts[0]+1,counts[1]+1))
+            self.assertEqual(commit().status_code,409)
+            retry=self.preview(c,edited)
+            self.assertEqual(retry["conflicts"],{"meter_name":1,"camera_name":1,"camera_url":1})
+            self.assertEqual(commit(retry).status_code,409)
+            self.assertEqual(self.counts(c),(counts[0]+1,counts[1]+1))
+            self.assertEqual(c.get(f"/api/v1/meters/{old['id']}/configuration").json(),old)
