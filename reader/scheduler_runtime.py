@@ -864,7 +864,7 @@ class AcquisitionRuntime:
     def _schedule_v3_shadow(self,prepared,diagnostic,digit_pending,completed_at_ms):
         if (not self._v3_shadow_digest or self._v3_shadow_stop.is_set() or self._v3_shadow_failed
                 or not digit_pending):return
-        from .v3_shadow import SHADOW_BUDGET_SECONDS, PACKAGE_DIR, ShadowWorker, load_package, frame_evidence
+        from .v3_shadow import SHADOW_BUDGET_SECONDS, SHADOW_WRITE_BUDGET_SECONDS, PACKAGE_DIR, ShadowWorker, load_package, frame_evidence
         if not _V3_SHADOW_RESERVE.acquire(blocking=False):return
         self._v3_shadow_idle.clear()
         deadline=time.monotonic()+SHADOW_BUDGET_SECONDS
@@ -884,7 +884,7 @@ class AcquisitionRuntime:
                     if not current():return
                     frames.append(frame_evidence(item,config,self._v3_shadow_worker,deadline))
                 if current():self.readings.append_v3_shadow(prepared.fence,diagnostic,frames,
-                    completed_at_ms=completed_at_ms,deadline=deadline,allowed=current)
+                    completed_at_ms=completed_at_ms,deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS),allowed=current)
             except Exception:
                 self._v3_shadow_failed=True
                 if self._v3_shadow_worker is not None:self._v3_shadow_worker.close()

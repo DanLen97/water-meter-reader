@@ -1254,7 +1254,10 @@ class ReadingStore:
 
     def append_v3_shadow(self,fence,diagnostic,frames,*,completed_at_ms,deadline,allowed):
         """No mutation to V2 or its retention. Own bounded metadata only."""
-        from .v3_shadow import SCHEMA, MODEL_SHA, MAX_METADATA_BYTES, MAX_TOTAL_BYTES, validate_frames
+        from .v3_shadow import SCHEMA, MODEL_SHA, MAX_METADATA_BYTES, MAX_TOTAL_BYTES, SHADOW_WRITE_BUDGET_SECONDS, validate_frames
+        # Never retain the comparatively long native-worker startup budget
+        # for the optional SQLite gate or transaction.
+        deadline=min(deadline,time.monotonic()+SHADOW_WRITE_BUDGET_SECONDS)
         def current():return time.monotonic()<deadline and allowed()
         try:
             if not current() or self._operational_identity!=V2_OPERATIONAL_POLICY or not self.retention.diagnostic_count:

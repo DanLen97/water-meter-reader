@@ -75,7 +75,10 @@ class ShadowTests(unittest.TestCase):
         accepted=f.readings.last_accepted(fixture.METER);series=f.readings.reading_series(fixture.METER)
         self.assertFalse(append([{**frames[0],'sequence':0},*frames[1:]]))
         self.assertFalse(append(diagnostic=DiagnosticPair(images[0],fixture.JPEG)))
-        self.assertTrue(append());self.assertFalse(append())
+        with patch.object(f.store,"optional_write",wraps=f.store.optional_write) as writer:
+            started=time.monotonic();self.assertTrue(append())
+            self.assertLessEqual(writer.call_args.args[0]-started,1.05)
+        self.assertFalse(append())
         after=f.readings.history_snapshot(fixture.METER);self.assertEqual(after['readings'],before['readings'])
         self.assertTrue(after['attempts'][0].pop('has_v3_shadow'));self.assertEqual(after,before)
         self.assertEqual(f.readings.last_accepted(fixture.METER),accepted)
