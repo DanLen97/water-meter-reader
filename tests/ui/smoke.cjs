@@ -247,6 +247,22 @@ async function withPage(width,language,run,fixtureOptions={}){
     assert((await page.evaluate(()=>document.documentElement.scrollWidth))<=width+1,"unexpected horizontal overflow");
   }finally{await browser.close();await f.close();}
 }
+test("shows the installed SemVer at the bottom of desktop and mobile navigation",async()=>{
+  const source=await fs.readFile(path.join(web,"app.js"),"utf8");
+  const version=source.match(/^const APP_VERSION = '([^']+)';$/m)[1];
+  assert.match(version,/^\d+\.\d+\.\d+$/);
+  for(const [width,locale,label] of [[1200,"de-DE","Anwendungsversion "],[320,"en-US","Application version "]]){
+    await withPage(width,locale,async({page})=>{
+      const rail=page.locator(".rail"),badge=rail.locator(".rail-version");
+      await badge.waitFor({state:"visible"});
+      assert.equal(await badge.textContent(),"v"+version);
+      assert.equal(await badge.getAttribute("aria-label"),label+version);
+      if(width>620){const a=await rail.boundingBox(),b=await badge.boundingBox(); assert(a.y+a.height-b.y-b.height<40,"version must sit at bottom of sidebar");}
+      assert.equal(await badge.count(),1);
+    });
+  }
+});
+
 test("loads persisted demo meter and shows exact baseline without inventing a reading",async()=>{
   await withPage(1200,"de-DE",async({page})=>{
     await page.getByRole("heading",{name:"Hauptwasserzähler",exact:true}).waitFor();

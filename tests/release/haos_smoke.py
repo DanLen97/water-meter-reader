@@ -15,6 +15,7 @@ import uuid
 ROOT=Path(__file__).resolve().parents[2]
 sys.path.insert(0,str(ROOT))
 from tools.stage_haos_app import stage
+from tools.version import current_version
 
 HTTP_FIXTURE=r'''
 import base64,io,json,sys,urllib.request,urllib.error
@@ -135,7 +136,7 @@ def main():
     try:
         with tempfile.TemporaryDirectory(prefix="wmr-haos-stage-") as temp:
             destination=stage(Path(temp)/"water_meter_reader")
-            docker("build","--build-arg","BUILD_ARCH=amd64","--build-arg","BUILD_VERSION=0.1.0",
+            docker("build","--build-arg","BUILD_ARCH=amd64","--build-arg",f"BUILD_VERSION={current_version(ROOT)}",
                    "-t",image,str(destination),timeout=900)
             built=True
         docker("network","create","--internal","--subnet","172.30.32.0/29","--gateway","172.30.32.1",network)
@@ -149,6 +150,8 @@ def main():
         started=True
         wait_healthy(container)
         info=json.loads(docker("inspect",container,capture=True))[0]
+        labels=info["Config"]["Labels"]
+        assert labels["org.opencontainers.image.version"]==labels["io.hass.version"]==current_version(ROOT)
         health=info["Config"]["Healthcheck"]
         assert health["Interval"]==10_000_000_000 and health["Timeout"]==8_000_000_000
         assert health["StartPeriod"]==90_000_000_000 and health["Retries"]==3
