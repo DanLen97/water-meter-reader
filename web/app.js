@@ -17,6 +17,7 @@ function appUrl(path){
   return url.href;
 }
 const intentHeaders=method=>method==="GET"||method==="HEAD"?{}:{"X-WMR-Intent":"same-origin"};
+const APP_VERSION = '0.2.0';
 const API = "/api/v1/meters";
 const maxMillilitres = 9223372036854775807n;
 const header = document.querySelector("#header");
@@ -603,7 +604,8 @@ function meterNavigation() {
   for(const meter of state.meters)mobileSelect.append(element("option",{value:meter.id},meter.name));
   mobileSelect.value=state.page==="meter"?state.selectedId||"":"";
   const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",()=>openWizard(),{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,element("div",{className:"mobile-settings"},button("Home Assistant",()=>openIntegration(),{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}),button(t("Trainingsdaten","Training data"),()=>openLearningSettings(),{"aria-label":t("Trainingsdaten Einstellungen","Training data settings"),"aria-current":String(state.page==="learning-settings"),disabled:state.loading||state.mutation||!routesReady})));
-  return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
+  return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile,
+    element("small",{className:"rail-version","aria-label":t("Anwendungsversion ","Application version ")+APP_VERSION},"v"+APP_VERSION));
 }
 // A live scheduler readback can supersede an earlier collection/detail read
 // when another tab pauses or resumes this meter. Update only its navigation

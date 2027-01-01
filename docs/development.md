@@ -23,6 +23,18 @@ stops the service without deleting this volume; `docker compose up -d`
 starts it again and preserves the meter IDs and configuration. Do not use
 `down --volumes` unless you deliberately want to erase the demo database.
 
+## Application version
+
+The bottom of the navigation shows the installed code version. The version is independent of model/recipe IDs and the package.json version of the UI test harness. Every runtime-changing pull request must increment the app version: patch for compatible bug fixes, minor for compatible features, major for incompatible changes. Before committing, use:
+
+```sh
+python tools/version.py bump patch --note "Describe the fix"
+# or bump minor / bump major
+python tools/version.py check
+```
+
+The helper synchronizes the UI, HAOS manifest, Docker build version and changelog. CI checks the exact next SemVer step relative to the PR base and rejects missing bumps for runtime changes or inconsistent metadata. Documentation/test-only changes may keep the existing version. A version bump does not publish an image or imply physical qualification.
+
 ## Workspace links and browser history
 
 The address bar identifies the selected meter and tab, including the active

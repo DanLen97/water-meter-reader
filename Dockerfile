@@ -23,6 +23,11 @@ RUN pip install --no-cache-dir -r requirements.txt \
 COPY reader/ reader/
 COPY web/ web/
 
+# The bundled UI, container label and HAOS app manifest share one release identity.
+ARG BUILD_VERSION=0.2.0
+RUN python -c "import pathlib, sys; expected = 'const APP_VERSION = ' + repr(sys.argv[1]) + ';'; assert expected in pathlib.Path('web/app.js').read_text(encoding='utf-8').splitlines()" "$BUILD_VERSION"
+LABEL org.opencontainers.image.version="${BUILD_VERSION}"
+
 # No model artifact is bundled. A trusted local package is an explicit diagnostic opt-in.
 USER reader
 EXPOSE 8080
@@ -33,7 +38,6 @@ CMD ["uvicorn", "reader.app:app", "--host", "0.0.0.0", "--port", "8080", "--no-p
 # Shared application image, with a tiny Supervisor-specific startup adapter.
 FROM reader-runtime AS haos
 ARG BUILD_ARCH=amd64
-ARG BUILD_VERSION=0.1.0
 LABEL io.hass.type="app" io.hass.arch="${BUILD_ARCH}" io.hass.version="${BUILD_VERSION}"
 USER root
 COPY water_meter_reader/start.py /app/haos_start.py

@@ -6,11 +6,12 @@ import unittest
 from unittest.mock import patch
 from tools.stage_haos_app import stage,ROOT,_Snapshot
 from test_build_context import PUBLIC_BUILD_FILES
+from tools.version import current_version
 
 class HAOSPackageTests(unittest.TestCase):
     def test_release_metadata_has_only_ingress_and_own_readonly_config(self):
         config=(ROOT/"water_meter_reader/config.yaml").read_text()
-        for expected in ("slug: water_meter_reader","version: \"0.1.0\"","ingress: true","ingress_port: 8080",
+        for expected in ("slug: water_meter_reader",f'version: "{current_version(ROOT)}"',"ingress: true","ingress_port: 8080",
                          "panel_admin: true","host_network: false","homeassistant_api: false","hassio_api: false",
                          "supervisor_api_tcp: false",
                          "auth_api: false","docker_api: false","full_access: false","read_only: true",

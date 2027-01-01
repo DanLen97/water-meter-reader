@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.0 (experimental)
+
+- Show the installed application version in the navigation.
+- Synchronize application and image versions, with a SemVer check for runtime updates.
+- Includes accumulated experimental reader improvements since 0.1.0; physical qualification and registry publication remain separate.
+
 ## 0.1.0 (experimental)
 
 - Initial Home Assistant OS app packaging with admin-only Supervisor ingress and persistent private data.
