@@ -1369,7 +1369,7 @@ class ReadingStore:
         return result
 
     @staticmethod
-    def _attempt_rows(db,meter_id,limit):
+    def _attempt_rows(db,meter_id,limit,*,diagnostic_only=False):
         return db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,b.proof AS bootstrap_proof,b.proof_sha256 AS bootstrap_sha256,(d.observation_id IS NOT NULL) AS has_diagnostic,
                     EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence,
                     EXISTS(SELECT 1 FROM reading_v3_shadow s WHERE s.observation_id=a.observation_id) AS has_v3_shadow
@@ -1377,7 +1377,7 @@ class ReadingStore:
                     LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
                     LEFT JOIN reading_roller_evidence r ON r.observation_id=a.observation_id AND r.meter_id=a.meter_id
                     LEFT JOIN reading_bootstrap_evidence b ON b.observation_id=a.observation_id AND b.meter_id=a.meter_id
-                    WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT ?""",(meter_id,limit)).fetchall()
+                    WHERE a.meter_id=? AND (?=0 OR d.observation_id IS NOT NULL) ORDER BY a.rowid DESC LIMIT ?""",(meter_id,diagnostic_only,limit)).fetchall()
 
     @staticmethod
     def _attempt_dto(row):
@@ -1463,16 +1463,10 @@ class ReadingStore:
             manual=db.execute("SELECT id FROM manual_baseline_events WHERE meter_id=? ORDER BY id DESC LIMIT 1",
                               (meter_id,)).fetchone()
             recent=self._attempt_rows(db,meter_id,1)
-            diagnostic=db.execute("""SELECT a.*,d.optical_hint_ml,(SELECT c.raw_score_ppm FROM reading_context_evidence c WHERE c.observation_id=a.observation_id AND c.meter_id=a.meter_id) AS context_score_ppm,l.raw_score_ppm AS partial_raw_score_ppm,l.complete_last_score_ppm,l.complete_capture_index,r.raw_score_ppm AS roller_raw_score_ppm,r.last_score_ppm AS roller_last_score_ppm,r.observation_index AS roller_observation_index,r.sources AS roller_sources,b.proof AS bootstrap_proof,b.proof_sha256 AS bootstrap_sha256,1 AS has_diagnostic,
-                EXISTS(SELECT 1 FROM reading_digit_evidence e WHERE e.observation_id=a.observation_id) AS has_digit_evidence
-                FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
-                LEFT JOIN reading_last_center_evidence l ON l.observation_id=a.observation_id AND l.meter_id=a.meter_id
-                    LEFT JOIN reading_roller_evidence r ON r.observation_id=a.observation_id AND r.meter_id=a.meter_id
-                    LEFT JOIN reading_bootstrap_evidence b ON b.observation_id=a.observation_id AND b.meter_id=a.meter_id
-                WHERE a.meter_id=? ORDER BY a.rowid DESC LIMIT 1""",(meter_id,)).fetchone()
+            diagnostic=self._attempt_rows(db,meter_id,1,diagnostic_only=True)
             result={"meter_id":meter_id,"last_accepted":self._event_dto(_last(db,meter_id)),
                     "latest_attempt":self._attempt_dto(recent[0]) if recent else None,
-                    "latest_diagnostic":self._attempt_dto(diagnostic) if diagnostic else None,
+                    "latest_diagnostic":self._attempt_dto(diagnostic[0]) if diagnostic else None,
                     "manual_baseline_m3":config["operation"]["baseline_m3"],
                     "manual_baseline_confirmed":config["operation"]["baseline_confirmed"],
                     "manual_event_id":manual["id"] if manual else None,

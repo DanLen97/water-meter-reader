@@ -91,6 +91,11 @@ class ShadowTests(unittest.TestCase):
             route=f'/api/v1/meters/{fixture.METER}/attempts/{fence.observation_id}/v3-shadow'
             self.assertEqual(client.get(route).json(),data)
             self.assertEqual(client.get(route.replace(fixture.METER,fixture.SOURCE)).status_code,404)
+            overview=client.get(f'/api/v1/meters/{fixture.METER}/reading')
+            self.assertEqual(overview.status_code,200)
+            snapshot=overview.json()
+            self.assertTrue(snapshot['latest_attempt']['has_v3_shadow'])
+            self.assertEqual(snapshot['latest_attempt'],snapshot['latest_diagnostic'])
         with f.store.connect() as db:db.execute('DELETE FROM reading_diagnostics WHERE observation_id=?',(fence.observation_id,))
         self.assertIsNone(f.readings.v3_shadow(fixture.METER,fence.observation_id))
         self.assertEqual(f.readings.last_accepted(fixture.METER),accepted)
