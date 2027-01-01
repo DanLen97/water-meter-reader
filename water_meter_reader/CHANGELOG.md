@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.1 (experimental)
+
+- Corroborate exact near-identical static alignment without changing the general ambiguity and motion gates.
+
 ## 0.7.0 (experimental)
 
 - Show independent R3 optical burst agreement in retained diagnostics without changing measurement acceptance.

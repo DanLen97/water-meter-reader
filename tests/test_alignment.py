@@ -3,7 +3,7 @@ import random
 import unittest
 from unittest.mock import patch
 import numpy as np
-from PIL import Image,ImageDraw
+from PIL import Image,ImageDraw,ImageFilter
 from reader.alignment import align_reference, _bilinear_samples
 
 def frame(seed=111):
@@ -64,6 +64,69 @@ class VectorizedAlignmentTests(unittest.TestCase):
             with patch("reader.alignment._bilinear_samples",scalar_samples):
                 oracle=align_reference(reference,observation,variable_rects=(VARIABLE,))
             self.assertEqual(result,oracle)
+
+
+def identity_texture(period=52):
+    # Synthetic smooth, textured static structure with a close distinct
+    # basin, independent of any camera or private meter image.
+    x,y=np.meshgrid(np.arange(320),np.arange(240))
+    a=np.clip(127+53*np.sin(2*np.pi*x/period)+44*np.cos(2*np.pi*y/(period*.91))
+              +25*np.sin(2*np.pi*(x+y)/(period*1.1)),0,255).astype(np.uint8)
+    return Image.fromarray(a).convert('RGB')
+
+
+class CorroboratedIdentityTests(unittest.TestCase):
+    def test_exact_identity_with_close_alternative_and_small_photometric_noise(self):
+        ref=identity_texture()
+        # Verify this is the specific reject recovered by the new narrow gate.
+        with patch("reader.alignment._corroborated_identity",return_value=False):
+            prior=align_reference(ref,ref.copy(),variable_rects=(VARIABLE,))
+        self.assertEqual(prior.reason,"ambiguous_static_match")
+        self.assertGreaterEqual(prior.correlation,.999)
+        self.assertGreaterEqual(prior.correlation-prior.runner_up,.04)
+        self.assertLess(prior.correlation-prior.runner_up,.055)
+        obs=Image.fromarray(np.clip(np.asarray(ref,dtype=np.int16)+4,0,255).astype(np.uint8))
+        for image in (ref.copy(),obs):
+            res=align_reference(ref,image,variable_rects=(VARIABLE,))
+            self.assertTrue(res.accepted,res);self.assertEqual((res.dx,res.dy,res.clockwise_degrees),(0,0,0))
+
+    def test_no_exception_for_large_absolute_residual_or_local_occlusion(self):
+        ref=identity_texture()
+        bright=Image.fromarray(np.clip(np.asarray(ref,dtype=np.int16)+20,0,255).astype(np.uint8))
+        res=align_reference(ref,bright,variable_rects=(VARIABLE,))
+        self.assertFalse(res.accepted,res)
+        damaged=ref.copy();dr=ImageDraw.Draw(damaged);dr.rectangle((32,32,89,80),fill=(160,160,160))
+        result=align_reference(ref,damaged,variable_rects=(VARIABLE,))
+        # New exception must not change the original decision on this case.
+        with patch("reader.alignment._corroborated_identity",return_value=False):
+            prior=align_reference(ref,damaged,variable_rects=(VARIABLE,))
+        self.assertEqual(result,prior)
+
+    def test_no_exception_for_nonzero_transform_or_repeated_patterns(self):
+        ref=identity_texture()
+        for candidate in (moved(ref,dx=3),moved(ref,dy=-3),moved(ref,angle=1),moved(ref,dx=20)):
+            res=align_reference(ref,candidate,variable_rects=(VARIABLE,))
+            with patch("reader.alignment._corroborated_identity",return_value=False):
+                prior=align_reference(ref,candidate,variable_rects=(VARIABLE,))
+            self.assertEqual(res,prior)
+        repeating=Image.new("RGB",(320,240),"white")
+        drawer=ImageDraw.Draw(repeating)
+        for x in range(0,320,6):
+            for y in range(0,240,6):drawer.rectangle((x,y,x+2,y+2),fill="black")
+        res=align_reference(repeating,repeating.copy(),variable_rects=(VARIABLE,))
+        self.assertFalse(res.accepted,res)
+
+    def test_near_identical_global_match_alone_is_not_enough(self):
+        from reader.alignment import _corroborated_identity,_prepare_alignment_reference
+        ref=identity_texture();prepared=_prepare_alignment_reference(ref,(VARIABLE,))
+        pixels=np.asarray(ref.resize((prepared.w,prepared.h),Image.Resampling.BILINEAR)
+            .convert('L').filter(ImageFilter.GaussianBlur(.35))).reshape(-1).copy()
+        self.assertTrue(_corroborated_identity(prepared,pixels,(0,0,0),.9998,.951))
+        for best,ncc,second in [((0,0,.5),1.,.951),((1,0,0),1.,.951),((0,0,0),.9989,.951),((0,0,0),1.,.961),((0,0,0),.999,.960)]:
+            self.assertFalse(_corroborated_identity(prepared,pixels,best,ncc,second))
+        x,y,v,q=prepared.samples[0]
+        pixels[y*prepared.w+x]=0 if v>128 else 255
+        self.assertFalse(_corroborated_identity(prepared,pixels,(0,0,0),.9998,.951))
 
 
 class AlignmentTests(unittest.TestCase):
