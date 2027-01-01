@@ -294,7 +294,7 @@ test('initial optical bootstrap clearly stays local and retains the actual weak 
 test('V3 shadow comparison stays lazy, separate from V2, and unconfirmed in German and English',async()=>{
  const wheels=Array.from({length:8},(_,i)=>({candidate:i===7?null:7,raw_class:7,score_ppm:i===7?810000:950000,reason:i===7?'below_threshold':'visible_digit',exponent:4-i}));
  const shadow={schema:'wmr-v3-calibrated-wheel-shadow-v1',model_sha256:'91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308',meter_id:meter,observation_id:observation,reference_digest:'c'.repeat(64),calibration_revision:calibration,acquisition_revision:acquisition,geometry_revision:1,frames:[{sequence:42,capture_digest:'a'.repeat(64),reason:'incomplete',wheels},{sequence:43,capture_digest:'b'.repeat(64),reason:'alignment_failed',wheels:[]}]};
- for(const [language,width,ingress] of [['en',1200,false],['de',320,true]])await withPage({language,width,ingress,shadow},async({page,requests,base})=>{
+ for(const [language,width,ingress] of [['en',1200,false],['de',320,true]])for(const threshold of [undefined,850000])await withPage({language,width,ingress,shadow:threshold===undefined?shadow:{...shadow,threshold_ppm:threshold}},async({page,requests,base})=>{
    const shadowPath=base.replace('/digit-evidence','/v3-shadow');
    const row=page.locator('.history-row').first();await row.waitFor();
    assert.equal(requests.filter(r=>r.path===shadowPath).length,0);
@@ -304,6 +304,7 @@ test('V3 shadow comparison stays lazy, separate from V2, and unconfirmed in Germ
    assert((await disclosure.locator('summary').innerText()).includes(language==='de'?'nicht bestätigt':'unconfirmed'));
    await disclosure.locator('summary').click();
    await disclosure.getByText(language==='de'?'77777,77? m³':'77777.77? m³',{exact:false}).waitFor();
+   assert(await disclosure.getByText((language==='de'?'optische Schwelle ':'optical threshold ')+(threshold===undefined?90:85)+'/100.',{exact:false}).isVisible());
    assert(await disclosure.getByText(language==='de'?'77777,777 m³':'77777.777 m³',{exact:false}).isVisible());
    assert.equal(await disclosure.locator('.digit-evidence-card').count(),8);
    assert.equal(await disclosure.locator('.digit-evidence-card-failed').count(),1);
@@ -314,5 +315,22 @@ test('V3 shadow comparison stays lazy, separate from V2, and unconfirmed in Germ
    assert(await row.getByText(language==='de'?'Zifferndiagnose pro Aufnahme (V2)':'Digit evidence by capture (V2)',{exact:true}).isVisible());
    await row.locator(':scope > summary').click();
    await page.waitForFunction(()=>document.querySelector('.v3-shadow-disclosure .digit-evidence-body').childElementCount===0);
+ });
+});
+
+
+test('R3 shadow shows actual 85 threshold and fixed independent quality rejection',async()=>{
+ const wheels=Array.from({length:8},(_,i)=>({candidate:i===7?null:7,raw_class:7,score_ppm:870000,quality_known_ppm:i===7?960000:990000,reason:i===7?'quality_rejected':'visible_digit',exponent:4-i}));
+ const shadow={schema:'wmr-v3-target-r3-shadow-v1',model_id:'own-target-wheel-v3-r3-experimental',recipe_id:'reduce-target-raw-chroma-mean-t1.5-quality-cnn-v1',model_sha256:'a'.repeat(64),quality_model_sha256:'b'.repeat(64),manifest_sha256:'c'.repeat(64),quality_threshold_ppm:970000,threshold_ppm:850000,meter_id:meter,observation_id:observation,reference_digest:'d'.repeat(64),calibration_revision:calibration,acquisition_revision:acquisition,geometry_revision:1,frames:[{sequence:42,capture_digest:'e'.repeat(64),reason:'incomplete',wheels}]};
+ for(const [language,width,ingress] of [['en',1200,false],['de',320,true]])await withPage({language,width,ingress,shadow},async({page,requests,base})=>{
+   const row=page.locator('.history-row').first();await row.waitFor();await row.locator(':scope > summary').click();
+   const disclosure=row.locator('.v3-shadow-disclosure');await disclosure.locator('summary').click();
+   await disclosure.getByText(language==='de'?'77777,77? m³':'77777.77? m³',{exact:false}).waitFor();
+   assert(await disclosure.getByText(language==='de'?'optische Schwelle 85/100.':'optical threshold 85/100.',{exact:false}).isVisible());
+   assert(await disclosure.getByText(language==='de'?'V3 R3 · unabhängige Qualitätsprüfung: 97/100':'V3 R3 · independent quality check: 97/100',{exact:true}).isVisible());
+   const failed=disclosure.locator('.digit-evidence-card-failed');assert.equal(await failed.count(),1);
+   assert(await failed.getByText(language==='de'?'Qualitätsprüfung nicht bestanden':'Quality check failed',{exact:false}).isVisible());
+   assert(await failed.getByText(language==='de'?'Qualität: 96 / 100':'Quality: 96 / 100',{exact:true}).isVisible());
+   assert.equal(requests.filter(r=>r.path===base.replace('/digit-evidence','/v3-shadow')).length,1);
  });
 });

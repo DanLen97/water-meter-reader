@@ -63,3 +63,4 @@
 !reader/portable_config.py
 
 !reader/v3_shadow.py
+!reader/v3_shadow_r3.py

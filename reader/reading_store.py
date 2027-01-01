@@ -1252,7 +1252,7 @@ class ReadingStore:
             # attempt/reading/proof, and no private details are logged.
             return False
 
-    def append_v3_shadow(self,fence,diagnostic,frames,*,completed_at_ms,deadline,allowed):
+    def append_v3_shadow(self,fence,diagnostic,frames,*,completed_at_ms,deadline,allowed,threshold_ppm=900000,r3_spec=None):
         """No mutation to V2 or its retention. Own bounded metadata only."""
         from .v3_shadow import SCHEMA, MODEL_SHA, MAX_METADATA_BYTES, MAX_TOTAL_BYTES, SHADOW_WRITE_BUDGET_SECONDS, validate_frames
         # Never retain the comparatively long native-worker startup budget
@@ -1262,12 +1262,17 @@ class ReadingStore:
         try:
             if not current() or self._operational_identity!=V2_OPERATIONAL_POLICY or not self.retention.diagnostic_count:
                 return False
-            if not validate_frames(frames,fence) or frames[-1]['capture_digest']!=diagnostic.original.digest:return False
+            identity={'schema':SCHEMA,'model_sha256':MODEL_SHA};quality_threshold=None
+            if r3_spec is not None:
+                from .v3_shadow_r3 import R3Spec,QUALITY_THRESHOLD_PPM
+                if type(r3_spec) is not R3Spec or r3_spec.reference_digest!=fence.reference_digest:return False
+                identity=r3_spec.metadata();quality_threshold=QUALITY_THRESHOLD_PPM
+            if not validate_frames(frames,fence,threshold_ppm,quality_threshold_ppm=quality_threshold) or frames[-1]['capture_digest']!=diagnostic.original.digest:return False
             meter_id=fence.snapshot.meter_id;observation_id=fence.observation_id
-            metadata=json.dumps(dict(schema=SCHEMA,model_sha256=MODEL_SHA,meter_id=meter_id,
+            metadata=json.dumps(dict(**identity,meter_id=meter_id,
                 observation_id=observation_id,calibration_revision=fence.snapshot.calibration_revision,
                 acquisition_revision=fence.snapshot.acquisition_revision,reference_digest=fence.reference_digest,
-                geometry_revision=fence.geometry_revision,frames=frames),separators=(',',':'),allow_nan=False)
+                geometry_revision=fence.geometry_revision,frames=frames,threshold_ppm=threshold_ppm),separators=(',',':'),allow_nan=False)
             if len(metadata.encode('utf-8'))>MAX_METADATA_BYTES:return False
             with self.store.optional_write(deadline,current) as db:
                 if db is None:return False
@@ -1276,6 +1281,10 @@ class ReadingStore:
                         or context.acquisition_revision!=fence.snapshot.acquisition_revision
                         or context.source_revision!=fence.source_revision or context.reference_digest!=fence.reference_digest
                         or context.manual_event_id!=fence.manual_event_id or context.geometry_revision!=fence.geometry_revision):return False
+                if r3_spec is not None:
+                    meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
+                    config=configuration_record(db,meter,load_state(db,meter_id),reference_meta(db,meter_id))
+                    if not r3_spec.matches(config,fence.reference_digest):return False
                 row=db.execute("""SELECT a.completed_at_ms FROM reading_attempts a JOIN reading_diagnostics d USING(observation_id)
                     WHERE a.meter_id=? AND a.observation_id=? AND d.original=? AND d.overlay=?""",
                     (meter_id,observation_id,diagnostic.original.data,diagnostic.overlay.data)).fetchone()

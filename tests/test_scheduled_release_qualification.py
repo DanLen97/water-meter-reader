@@ -129,9 +129,9 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                        side_effect=lambda candidate: candidate is model and model.available):
                 vision = WindowOperationalVision(model)
 
-                def workers(host):
+                def workers(host,threshold_env=None,model_env=None):
                     runtime = AcquisitionRuntime(store, readings, capture=capture, recognize=vision,
-                                                 clock=clock, sample=host, grid_wall_ns=None)
+                                                 clock=clock, sample=host, grid_wall_ns=None,v3_shadow_threshold_env=threshold_env,v3_shadow_model_env=model_env)
                     mqtt = MqttRuntime(settings, qualified=lambda _: model.available and host.ready,
                                        operational_identity=V2_OPERATIONAL_POLICY,
                                        qualification_lease=host.qualification_lease, qualification_sample=host,
@@ -139,7 +139,7 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                     return runtime, mqtt
 
                 host = sampler()
-                runtime, mqtt = workers(host)
+                runtime, mqtt = workers(host,'850000','r3')
                 self.assertEqual(broker.connections, 0)
                 self.assertIsNone(readings.last_accepted(METER))
                 await asyncio.to_thread(mqtt.tick)
@@ -179,18 +179,23 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                 try:
                     # V3 receives the very same two aligned images, and is
                     # deliberately blocked while V2 persists and publishes.
-                    from reader.v3_shadow import optical_candidates
+                    from reader import v3_shadow_r3 as r3
+                    config=store.get_configuration(METER)
+                    spec=r3.R3Spec('a'*64,config['reference']['digest'],r3.geometry_fingerprint(config),'b'*64,'c'*64)
                     entered=threading.Event();release=threading.Event();shadow_calls=[]
                     class Shadow:
-                        def __init__(self, _):pass
+                        def __init__(self, spec, _, *, threshold_ppm):self.threshold_ppm=threshold_ppm
                         def infer(self,pixels,deadline):
                             shadow_calls.append(len(pixels));entered.set()
                             if not release.wait(5):raise TimeoutError()
-                            logits=np.zeros((8,11),np.float32);logits[:,7]=10 # wrong optical prediction
-                            return optical_candidates(logits)
+                            # Wrong optical prediction clearing 85 but not 90;
+                            # independent 97 quality check still rejects one wheel.
+                            probs=np.full((8,11),.013,np.float32);probs[:,7]=.87
+                            known=np.full(8,.99,np.float32);known[7]=.96
+                            return r3.optical_candidates(probs,known,self.threshold_ppm)
                         def close(self):release.set()
                     runtime._v3_shadow_digest='a'*64
-                    with patch('reader.v3_shadow.load_package',return_value=b'synthetic'),patch('reader.v3_shadow.ShadowWorker',Shadow):
+                    with patch.object(r3,'load_spec',return_value=spec),patch.object(r3,'load_artifacts',return_value=(b'synthetic',b'synthetic')),patch.object(r3,'R3Worker',Shadow):
                         try:
                             first = await run([(9,None),(9,None)], 9, provenance=V2_OPERATIONAL_POLICY)
                             self.assertTrue(await asyncio.to_thread(entered.wait,3))
@@ -205,8 +210,13 @@ class ScheduledReleaseQualification(unittest.IsolatedAsyncioTestCase):
                     evidence=readings.v3_shadow(METER,first.observation_id)
                     self.assertIsNotNone(evidence)
                     self.assertEqual(len(evidence['frames']),2)
-                    self.assertEqual(shadow_calls,[8*96*48,8*96*48])
+                    self.assertEqual(shadow_calls,[r3.RGB_BYTES,r3.RGB_BYTES])
                     self.assertEqual(evidence['frames'][0]['wheels'][0]['candidate'],7)
+                    self.assertEqual(evidence['threshold_ppm'],850000)
+                    self.assertEqual(evidence['schema'],r3.EVIDENCE_SCHEMA)
+                    self.assertEqual(evidence['frames'][0]['wheels'][-1]['reason'],'quality_rejected')
+                    self.assertEqual(evidence['quality_threshold_ppm'],970000)
+                    self.assertLess(evidence['frames'][0]['wheels'][0]['score_ppm'],900000)
                     self.assertEqual(readings.last_accepted(METER),carried)
                     self.assertEqual(broker.retained[topic],'0.010000')
                     runtime.stop_v3_shadow()

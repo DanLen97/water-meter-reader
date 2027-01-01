@@ -90,10 +90,17 @@ export function attemptEvent(value){
 }
 // A V3 optical result can never be converted into a confirmed volume.
 export function shadowEvidence(v,meter,observation){
-  if(!object(v)||v.schema!=='wmr-v3-calibrated-wheel-shadow-v1'||v.model_sha256!=='91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308'||
+  if(!object(v)||
     v.meter_id!==meter||v.observation_id!==observation||!idPattern.test(meter)||!idPattern.test(observation)||
     !token(v.reference_digest)||!token(v.calibration_revision)||!token(v.acquisition_revision)||!integer(v.geometry_revision)||
     !Array.isArray(v.frames)||v.frames.length<1||v.frames.length>10)throw new Error('invalid shadow identity');
+  const r3=v.schema==='wmr-v3-target-r3-shadow-v1';
+  if(r3){
+    if(v.model_id!=='own-target-wheel-v3-r3-experimental'||v.recipe_id!=='reduce-target-raw-chroma-mean-t1.5-quality-cnn-v1'||
+      !token(v.model_sha256)||!token(v.quality_model_sha256)||!token(v.manifest_sha256)||v.quality_threshold_ppm!==970000||!Object.hasOwn(v,'threshold_ppm'))throw new Error('invalid R3 identity');
+  }else if(v.schema!=='wmr-v3-calibrated-wheel-shadow-v1'||v.model_sha256!=='91d0b8ecab4b146e778a56d90b1205f001bf1c2ce2c9dc121d26e9d289593308'||
+    ['quality_model_sha256','quality_threshold_ppm','recipe_id','model_id','manifest_sha256'].some(k=>Object.hasOwn(v,k)))throw new Error('invalid legacy shadow identity');
+  const threshold=shadowThreshold(v);
   let previous=null,exponents=null;
   for(const f of v.frames){
     if(!object(f)||!integer(f.sequence)||f.sequence<1||!token(f.capture_digest)||(previous!==null&&f.sequence!==previous+1)||!Array.isArray(f.wheels))throw new Error('invalid shadow frame');
@@ -103,16 +110,24 @@ export function shadowEvidence(v,meter,observation){
     for(const [i,w] of f.wheels.entries()){
       if(!object(w)||!integer(w.score_ppm,1000000)||!Number.isInteger(w.exponent)||w.exponent< -6||w.exponent>12||
         (i>0&&w.exponent!==f.wheels[i-1].exponent-1)||!(w.raw_class===null||integer(w.raw_class,10))||!(w.candidate===null||integer(w.candidate,9)))throw new Error('invalid shadow wheel');
-      if(w.reason==='visible_digit'){if(w.candidate===null||w.candidate!==w.raw_class||w.score_ppm<900000)throw new Error('invalid visible digit');}
+      if(r3?!integer(w.quality_known_ppm,1000000):Object.hasOwn(w,'quality_known_ppm'))throw new Error('invalid quality score');
+      if(w.reason==='visible_digit'){if(w.candidate===null||w.candidate!==w.raw_class||w.score_ppm<threshold||(r3&&w.quality_known_ppm<970000))throw new Error('invalid visible digit');}
       else if(w.reason==='unknown_class'){if(w.candidate!==null||w.raw_class!==10)throw new Error('invalid unknown');}
       else if(w.reason==='tied_class'){if(w.candidate!==null||w.raw_class!==null)throw new Error('invalid tie');}
-      else if(w.reason==='below_threshold'){if(w.candidate!==null||!integer(w.raw_class,9)||w.score_ppm>=900000)throw new Error('invalid threshold');}
+      else if(w.reason==='below_threshold'){if(w.candidate!==null||!integer(w.raw_class,9)||w.score_ppm>=threshold)throw new Error('invalid threshold');}
+      else if(w.reason==='quality_rejected'){if(!r3||w.candidate!==null||!integer(w.raw_class,9)||w.score_ppm<threshold||w.quality_known_ppm>=970000)throw new Error('invalid quality rejection');}
       else throw new Error('invalid optical reason');
     }
     if((f.reason==='complete')!==f.wheels.every(w=>w.candidate!==null))throw new Error('invalid shadow completeness');
     const positions=f.wheels.map(w=>w.exponent).join(',');if(exponents!==null&&positions!==exponents)throw new Error('mismatched shadow geometry');exponents=positions;
   }
   return v;
+}
+// Legacy comparisons predate the optional threshold and always used 90/100.
+export function shadowThreshold(v){
+  const value=Object.hasOwn(v,'threshold_ppm')?v.threshold_ppm:900000;
+  if(value!==850000&&value!==900000)throw new Error('invalid shadow threshold');
+  return value;
 }
 // Exact display strings only. Unknown wheels stay question marks, and no
 // physical total or carry is inferred from this optical classification.
@@ -452,20 +467,23 @@ export function readingPanel({meterId,language='en',history=false,request,resour
         const raw=await request(path+'/attempts/'+encodeURIComponent(attempt.observation_id)+'/v3-shadow','GET',undefined,session.signal);
         if(!live())return;
         const v=shadowEvidence(raw,meterId,attempt.observation_id);
-        const note=node('p',t('Nur optischer Vergleich desselben Bildes. V2 entscheidet weiterhin über Messwert und Home Assistant. V3 hat keinen Mittenscore; optische Schwelle 90/100.','Optical comparison of the same image only. V2 still determines readings and Home Assistant output. V3 has no centre score; optical threshold 90/100.'),'muted small');
+        const r3=v.schema==='wmr-v3-target-r3-shadow-v1';
+        const note=node('p',t('Nur optischer Vergleich desselben Bildes. V2 entscheidet weiterhin über Messwert und Home Assistant. V3 hat keinen Mittenscore; optische Schwelle ','Optical comparison of the same image only. V2 still determines readings and Home Assistant output. V3 has no centre score; optical threshold ')+shadowThreshold(v)/10000+'/100.','muted small');
         const nodes=[note];
+        if(r3)nodes.push(node('p',t('V3 R3 · unabhängige Qualitätsprüfung: 97/100','V3 R3 · independent quality check: 97/100'),'muted small'));
         for(const [index,f] of v.frames.entries()){
           const box=node('section',undefined,'history-detail');
           box.append(node('h4',t('Aufnahme ','Capture ')+(index+1)+' · '+t('Sequenz ','Sequence ')+f.sequence));
           if(!f.wheels.length){box.append(node('p',f.reason==='alignment_failed'?t('Ausrichtung nicht bestanden','Alignment failed'):t('Ausgerichtetes Bild nicht verfügbar','Aligned image unavailable'),'muted small'));nodes.push(box);continue;}
-          const labels={visible_digit:t('Optisch erkannt','Optically recognised'),below_threshold:t('Unter Schwelle','Below threshold'),unknown_class:t('Unbekannte Klasse','Unknown class'),tied_class:t('Mehrdeutige Klasse','Tied class')};
+          const labels={visible_digit:t('Optisch erkannt','Optically recognised'),below_threshold:t('Unter Schwelle','Below threshold'),unknown_class:t('Unbekannte Klasse','Unknown class'),tied_class:t('Mehrdeutige Klasse','Tied class'),quality_rejected:t('Qualitätsprüfung nicht bestanden','Quality check failed')};
           const summary=shadowDigitText(f.wheels,'candidate',language),rawSummary=shadowDigitText(f.wheels,'raw_class',language);
-          box.append(node('p',t('Optische Ziffernfolge (über Schwelle): ','Optical digit sequence (above threshold): ')+summary));
-          if(rawSummary!==summary)box.append(node('p',t('Rohziffern (auch unter Schwelle): ','Raw digit sequence (including below threshold): ')+rawSummary,'muted small'));
+          box.append(node('p',(r3?t('Optische Ziffernfolge (nach Prüfungen): ','Optical digit sequence (after checks): '):t('Optische Ziffernfolge (über Schwelle): ','Optical digit sequence (above threshold): '))+summary));
+          if(rawSummary!==summary)box.append(node('p',(r3?t('Rohziffern (auch abgelehnte): ','Raw digit sequence (including rejected): '):t('Rohziffern (auch unter Schwelle): ','Raw digit sequence (including below threshold): '))+rawSummary,'muted small'));
           const grid=node('div',undefined,'digit-evidence-grid');
           for(const [i,w] of f.wheels.entries()){
             const item=node('div',undefined,'digit-evidence-card'+(w.reason==='visible_digit'?'':' digit-evidence-card-failed'));
             item.append(node('strong',t('Walze ','Roller ')+(i+1)),node('p',t('Rohklasse: ','Raw class: ')+(w.raw_class===null?'—':w.raw_class===10?'?':w.raw_class)),node('p',formattedRawScore(w.score_ppm)+' · '+labels[w.reason],'small'));
+            if(r3)item.append(node('p',t('Qualität: ','Quality: ')+formattedRawScore(w.quality_known_ppm),'small'));
             grid.append(item);
           }
           box.append(grid);nodes.push(box);
