@@ -49,11 +49,24 @@ async function fixture(options={}) {
     res.setHeader("Content-Security-Policy", "default-src 'self'; img-src 'self' data:; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
     if(options.portable&&req.method==='GET'&&url.pathname===`/api/v1/meters/${initial.id}/portable`)return reply(200,options.portable);
     if(options.portable&&req.method==='POST'&&['/api/v1/meters/import/preview','/api/v1/meters/import'].includes(url.pathname)){
-      const chunks=[];for await(const chunk of req)chunks.push(chunk);const raw=Buffer.concat(chunks).toString('utf8');const body=JSON.parse(raw);calls.push({method:req.method,body,raw,path:url.pathname});
-      if(url.pathname.endsWith('/preview'))return reply(200,{review_token:'a'.repeat(64),name:body.name,camera:body.camera,image:{width:4,height:3},digits:1,dials:0,baseline_m3:'0',conflicts:{meter_name:1,camera_name:1,camera_url:1}});
-      if(body.confirm_new!==true||body.acknowledge_conflicts!==true)return reply(409,{detail:'explicit confirmation required'});
+      const chunks=[];for await(const chunk of req)chunks.push(chunk);const raw=Buffer.concat(chunks).toString('utf8');let body;
+      try{body=JSON.parse(raw);}catch{return reply(422,{detail:'invalid JSON'});}
+      calls.push({method:req.method,body,raw,path:url.pathname});
+      if(url.pathname.endsWith('/preview')){
+        if(body?.schema!==1||!body.camera||!body.operation||!body.reference_jpeg_base64||!Array.isArray(body.digits)||!Array.isArray(body.dials))return reply(422,{detail:'invalid portable'});
+        return reply(200,{review_token:'a'.repeat(64),name:body.name,camera:body.camera,image:{width:4,height:3},digits:body.digits.length,dials:body.dials.length,baseline_m3:body.operation.baseline_m3,conflicts:{meter_name:1,camera_name:1,camera_url:1}});
+      }
+      if(body.confirm_new!==true||body.acknowledge_conflicts!==true||body.confirm_calibration!==true||body.confirm_baseline!==true)return reply(409,{detail:'explicit confirmation required'});
       if(options.portableHold)await options.portableHold();if(options.portableCommitError)return reply(500,{detail:"uncertain fixture"});
-      const id='22222222-2222-4222-8222-222222222222';meterRecords.set(id,{...initial,id,name:body.name,baseline_m3:'0',acquisition_enabled:false});return reply(201,configFor(id));
+      if(options.portableRefuse&&options.portableRefuse())return reply(409,{detail:"conflicts changed"});
+      const id='22222222-2222-4222-8222-222222222222',sourceId='55555555-5555-4555-8555-555555555555';
+      const bytes=Buffer.from(body.reference_jpeg_base64,'base64'),digest=createHash('sha256').update(bytes).digest('hex');
+      sourceRecords.set(sourceId,{id:sourceId,name:body.camera.name,url:body.camera.url,has_credentials:!!body.credentials,revision:0});
+      references.set(id,bytes);
+      const c={id,name:body.name,source_id:sourceId,source_revision:0,revision:1,geometry_revision:1,confirmed_geometry_revision:1,calibration_status:"confirmed",
+        reference:{digest,width:4,height:3},orientation:body.orientation,digits:body.digits.map((r,i)=>({...r,id:"created-digit-"+i})),
+        dials:body.dials.map((r,i)=>({...r,id:"created-dial-"+i})),operation:{...body.operation,baseline_confirmed:true,ha_included:false,enabled:false},resolution_ml:"100000"};
+      configurations.set(id,c);syncMeter(c);return reply(201,c);
     }
     if(url.pathname==='/api/v1/recognition-engine'&&req.method==='GET'&&options.modelStatus){
       const available=phaseResult!=='unavailable';
@@ -2218,38 +2231,134 @@ test('History chart tooltip anchors exact retained point on hover, keyboard and 
   },{ingress,clock:true,timezoneId:'Europe/Vienna',hasTouch:touch});
 });
 
-test('portable configuration export and explicit import confirmation stay local in DE and EN ingress',async()=>{
-  const portable={schema:1,name:'Imported synthetic',camera:{name:'Synthetic camera',url:'http://192.168.10.8/snapshot.jpg',requires_credentials:true},reference_jpeg_base64:testJpeg.toString('base64'),orientation:{quarter_turns:0,fine_millidegrees:0},digits:[{rect:{x:0,y:0,width:500000,height:500000},exponent:0}],dials:[],operation:{baseline_m3:'0',interval_seconds:300,frames_per_attempt:3,retry_count:2,max_rate_m3_per_hour:'1',rollover_capacity_m3:null}};
-  for(const [width,locale,labels] of [[1200,'de-DE',{menu:'Zähleraktionen: ',export:'Konfiguration exportieren',area:'Portable Konfiguration',close:'Schließen',import:'Importieren',paste:'Konfiguration einfügen',preview:'Vorschau prüfen',commit:'Neuen Zähler importieren',user:'Kamera Benutzername',pass:'Kamera Passwort'}],[340,'en-US',{menu:'Meter actions: ',export:'Export configuration',area:'Portable configuration',close:'Close',import:'Import configuration',paste:'Paste configuration',preview:'Validate preview',commit:'Import new meter',user:'Camera username',pass:'Camera password'}]]){
-    await withPage(width,locale,async({page,calls})=>{
+const portableSeed={schema:1,name:'Imported synthetic',camera:{name:'Synthetic camera',url:'http://192.168.10.8/snapshot.jpg',requires_credentials:true},
+  reference_jpeg_base64:testJpeg.toString('base64'),orientation:{quarter_turns:1,fine_millidegrees:0},
+  digits:[{rect:{x:0,y:0,width:500000,height:1000000},exponent:0}],
+  dials:[{rect:{x:500000,y:0,width:500000,height:1000000},exponent:-1,center:{x:750000,y:500000},zero:{x:750000,y:0},direction:'cw'}],
+  operation:{baseline_m3:'2.3',interval_seconds:300,frames_per_attempt:3,retry_count:2,max_rate_m3_per_hour:'1',rollover_capacity_m3:'10'}};
+const portableLabels={
+  de:{menu:'Zähleraktionen: ',export:'Konfiguration exportieren',area:'Portable Konfiguration',close:'Schließen',newMeter:'Neuer Zähler',import:'Konfiguration importieren',paste:'Konfiguration einfügen',preview:'Vorschau prüfen',use:'Im Assistenten übernehmen',next:'Weiter',commit:'Neuen Zähler importieren',create:'Zähler hinzufügen',user:'Kamera Benutzername',pass:'Kamera Passwort',cancel:'Abbrechen'},
+  en:{menu:'Meter actions: ',export:'Export configuration',area:'Portable configuration',close:'Close',newMeter:'New meter',import:'Import configuration',paste:'Paste configuration',preview:'Validate preview',use:'Use in setup',next:'Continue',commit:'Import new meter',create:'Add meter',user:'Camera username',pass:'Camera password',cancel:'Cancel'}
+};
+async function beginImported(page,labels,document=portableSeed,{fromFile=false}={}){
+  await page.getByRole('button',{name:labels.import,exact:true}).click();
+  const dialog=page.getByRole('dialog');
+  if(fromFile)await dialog.getByLabel("Configuration file").setInputFiles({name:"synthetic.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(document))});
+  else await dialog.getByLabel(labels.paste).fill(JSON.stringify(document));
+  assert(await dialog.getByRole('button',{name:labels.use}).isDisabled());
+  await dialog.getByRole('button',{name:labels.preview}).click();await dialog.getByText(document.name,{exact:true}).waitFor();
+  await dialog.getByRole('button',{name:labels.use}).click();await dialog.waitFor({state:'detached'});
+}
+async function advanceImported(page,labels){
+  for(let i=0;i<4;i++)await page.getByRole('button',{name:labels.next,exact:true}).click();
+  await page.locator('#confirm-geometry').check();await page.locator('#confirm-baseline').check();
+}
+test('portable export and editable import through ordinary wizard stay local in DE and mobile EN ingress',async()=>{
+  for(const [width,locale,labels] of [[1200,'de-DE',portableLabels.de],[340,'en-US',portableLabels.en]]){
+    await withPage(width,locale,async({page,calls,requests,meterRecords})=>{
       await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
       const nav=page.locator(width<620?'.mobile-nav':'.desktop-nav');
+      assert.equal(await nav.getByRole('button',{name:labels.import,exact:true}).count(),0);
       await nav.getByRole('button',{name:labels.menu+initial.name,exact:true}).click();await page.getByRole('button',{name:labels.export,exact:true}).click();
       const dialog=page.getByRole('dialog');await dialog.getByLabel(labels.area).waitFor();await page.waitForFunction(()=>document.querySelector('.portable-dialog textarea')?.value?.startsWith('{'));
-      assert.deepEqual(JSON.parse(await dialog.getByLabel(labels.area).inputValue()),portable); const download=page.waitForEvent("download");await dialog.getByRole("button",{name:locale==="de-DE"?"Datei speichern":"Download file"}).click();assert.equal((await download).suggestedFilename(),"meter-configuration.json");await dialog.getByRole('button',{name:labels.close}).click();
-      await nav.getByRole('button',{name:labels.import,exact:true}).click();if(locale==="de-DE")await dialog.getByLabel(labels.paste).fill(JSON.stringify(portable));else await dialog.getByLabel("Configuration file").setInputFiles({name:"synthetic.json",mimeType:"application/json",buffer:Buffer.from(JSON.stringify(portable))});
-      assert(await dialog.getByRole('button',{name:labels.commit}).isDisabled());assert.equal(calls.length,0);
-      await dialog.getByRole('button',{name:labels.preview}).click();await dialog.getByText('Imported synthetic',{exact:true}).waitFor();
-      assert.equal(calls.length,1);assert(!("credentials" in calls[0].body));assert(await dialog.getByRole('button',{name:labels.commit}).isDisabled());
-      await dialog.getByLabel(labels.user).fill('test-user');await dialog.getByLabel(labels.pass).fill('test-password');await dialog.locator('input[type=checkbox]').check();
-      await dialog.getByRole('button',{name:labels.commit}).click();await page.getByRole('heading',{name:'Imported synthetic',exact:true}).waitFor();
-      assert.equal(calls.length,2);assert.equal(calls[1].body.confirm_new,true);assert.equal(calls[1].body.acknowledge_conflicts,true);assert.equal(calls[1].body.credentials.password,'test-password');
-      assert(!await page.locator('.portable-dialog').count());assert(page.url().includes('/config/reference'));
-    },{portable,ingress:true});
+      assert.deepEqual(JSON.parse(await dialog.getByLabel(labels.area).inputValue()),portableSeed);
+      const download=page.waitForEvent("download");await dialog.getByRole("button",{name:locale==="de-DE"?"Datei speichern":"Download file"}).click();assert.equal((await download).suggestedFilename(),"meter-configuration.json");
+      await dialog.getByRole('button',{name:labels.close}).click();
+      await nav.getByRole('button',{name:labels.newMeter,exact:true}).click();
+      await beginImported(page,labels,portableSeed,{fromFile:locale==="en-US"});
+      assert.equal(calls.length,1);assert(!("credentials" in calls[0].body));assert.equal(meterRecords.size,1);
+      assert.equal(await page.locator('#meter-name').inputValue(),portableSeed.name);
+      assert.equal(await page.locator('#import-camera-name').inputValue(),portableSeed.camera.name);
+      assert.equal(await page.locator('#import-camera-url').inputValue(),portableSeed.camera.url);
+      assert.equal(await page.locator('#import-camera-auth').inputValue(),'required');
+      await page.locator('#meter-name').fill('Edited imported meter');
+      await page.locator('#import-camera-name').fill('Edited source');
+      await page.locator('#import-camera-url').fill('http://192.168.10.8/changed.jpg');
+      await page.getByRole('button',{name:labels.next,exact:true}).click();
+      assert(await page.getByRole('button',{name:locale==="de-DE"?"Kamerabild als Referenz laden":"Capture reference image"}).isDisabled());
+      assert.equal(await page.locator('#fine-angle').inputValue(),"0");
+      assert(await page.locator('.calibration-canvas').count());
+      await page.getByRole('button',{name:labels.next,exact:true}).click();
+      assert.equal(await page.locator('#region-exponent').inputValue(),'0');
+      assert.equal(await page.locator('#region-width').inputValue(),'50');
+      await page.locator('#region-width').fill('45');
+      await page.getByRole('button',{name:labels.next,exact:true}).click();
+      assert.equal(await page.locator('#region-exponent').inputValue(),'-1');
+      assert.equal(await page.locator('#dial-direction').inputValue(),'cw');
+      await page.locator('#dial-direction').selectOption('ccw');
+      await page.getByRole('button',{name:labels.next,exact:true}).click();
+      assert.equal(await page.locator('#op-interval_seconds').inputValue(),'300');
+      assert.equal(await page.locator('#op-baseline_m3').inputValue(),locale==="de-DE"?'2,3':'2.3');
+      assert.equal(await page.locator('#op-rollover_capacity_m3').inputValue(),'10');
+      await page.locator('#op-baseline_m3').fill(locale==="de-DE"?'2,4':'2.4');
+      await page.locator('#op-interval_seconds').fill('600');
+      assert(!await page.locator('#confirm-geometry').isChecked());assert(!await page.locator('#confirm-baseline').isChecked());
+      assert(await page.locator('#include-ha').isDisabled());assert(!await page.locator('#include-ha').isChecked());
+      await page.getByRole('button',{name:labels.create,exact:true}).click();assert.equal(calls.length,1);
+      await page.locator('#confirm-geometry').check();await page.getByRole('button',{name:labels.create,exact:true}).click();assert.equal(calls.length,1);
+      await page.locator('#confirm-baseline').check();await page.getByRole('button',{name:labels.create,exact:true}).click();
+      await dialog.getByText('Edited imported meter',{exact:true}).waitFor();assert.equal(calls.length,2);
+      assert.deepEqual(calls[1].body,{...portableSeed,name:'Edited imported meter',camera:{...portableSeed.camera,name:'Edited source',url:'http://192.168.10.8/changed.jpg'},
+        digits:[{...portableSeed.digits[0],rect:{...portableSeed.digits[0].rect,width:450000}}],dials:[{...portableSeed.dials[0],direction:'ccw'}],
+        operation:{...portableSeed.operation,baseline_m3:'2.4',interval_seconds:600}});
+      assert(await dialog.getByRole('button',{name:labels.commit}).isDisabled());assert.equal(meterRecords.size,1);
+      assert(!requests.some(r=>r.path.includes('/capture')||r.path==='/api/v1/sources'&&r.method==='POST'||r.path==='/api/v1/meters/setup'&&r.method==='POST'));
+      await dialog.locator('input[type=checkbox]').check();await dialog.getByRole('button',{name:labels.commit}).click();assert.equal(calls.length,2);
+      await dialog.getByLabel(labels.user).fill('test-user');await dialog.getByLabel(labels.pass).fill('test-password');
+      await dialog.getByRole('button',{name:labels.commit}).click();await page.getByRole('heading',{name:'Edited imported meter',exact:true}).waitFor();
+      assert.equal(calls.length,3);assert.equal(calls[2].body.confirm_new,true);assert.equal(calls[2].body.confirm_calibration,true);assert.equal(calls[2].body.confirm_baseline,true);
+      assert.equal(calls[2].body.acknowledge_conflicts,true);assert.equal(calls[2].body.credentials.password,'test-password');
+      assert(!await page.locator('.portable-dialog').count());assert(page.url().includes('/overview'));assert.equal(meterRecords.size,2);
+    },{portable:portableSeed,ingress:true});
   }
 });
+test('invalid input and cancelling imported wizard do not create a meter or source',async()=>{
+  const labels=portableLabels.en;
+  await withPage(340,'en-US',async({page,calls,requests,meterRecords})=>{
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    await page.locator('.mobile-nav').getByRole('button',{name:labels.newMeter,exact:true}).click();
+    await page.getByRole('button',{name:labels.import,exact:true}).click();const dialog=page.getByRole('dialog');
+    await dialog.getByLabel(labels.paste).fill('{broken');await dialog.getByRole('button',{name:labels.preview}).click();
+    await dialog.getByText('Configuration invalid or unavailable.',{exact:true}).waitFor();
+    assert(await dialog.getByRole('button',{name:labels.use}).isDisabled());
+    await dialog.getByRole('button',{name:labels.close}).click();
+    await beginImported(page,labels);
+    await page.getByRole('button',{name:labels.next,exact:true}).click();
+    await page.getByRole('button',{name:labels.cancel,exact:true}).click();await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
+    assert.equal(meterRecords.size,1);assert(!calls.some(c=>c.path?.endsWith('/import')));
+    assert(!requests.some(r=>r.path.includes('/capture')||r.path==='/api/v1/sources'&&r.method==='POST'));
+  },{portable:portableSeed,ingress:true});
+});
+test('final import conflict preserves editable draft and new preview is required',async()=>{
+  const labels=portableLabels.en;let refuse=true;
+  await withPage(1200,'en-US',async({page,calls,meterRecords})=>{
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();await page.locator('.desktop-nav').getByRole('button',{name:labels.newMeter,exact:true}).click();
+    await beginImported(page,labels,{...portableSeed,camera:{...portableSeed.camera,requires_credentials:false}});
+    await advanceImported(page,labels);await page.getByRole('button',{name:labels.create,exact:true}).click();
+    const dialog=page.getByRole('dialog');
+    await dialog.getByText('Validated. Nothing has been saved.').waitFor();
+    assert(!await dialog.getByLabel(labels.user).isVisible());await dialog.locator('input[type=checkbox]').check();await dialog.getByRole('button',{name:labels.commit}).click();
+    await dialog.getByText(/Import refused/).waitFor();assert.equal(meterRecords.size,1);assert(await dialog.getByRole('button',{name:labels.commit}).isDisabled());
+    await dialog.getByRole('button',{name:labels.close}).click();refuse=false;
+    assert.equal(await page.locator('#op-baseline_m3').inputValue(),'2.3');
+    await page.getByRole('button',{name:labels.create,exact:true}).click();await dialog.getByText('Validated. Nothing has been saved.').waitFor();
+    assert(await dialog.getByRole('button',{name:labels.commit}).isDisabled());await dialog.locator('input[type=checkbox]').check();
+    await dialog.getByRole('button',{name:labels.commit}).click();await page.getByRole('heading',{name:portableSeed.name,exact:true}).waitFor();
+    assert.equal(calls.filter(c=>c.path==='/api/v1/meters/import/preview').length,3);assert.equal(calls.at(-1).body.credentials,null);
+  },{portable:portableSeed,portableRefuse:()=>refuse});
+});
 test('portable confirmation retains busy fence and uncertain Escape reloads meter list',async()=>{
-  const portable={schema:1,name:'Held import',camera:{name:'Synthetic camera',url:'http://192.168.10.8/snapshot.jpg',requires_credentials:true},reference_jpeg_base64:testJpeg.toString('base64'),orientation:{quarter_turns:0,fine_millidegrees:0},digits:[{rect:{x:0,y:0,width:500000,height:500000},exponent:0}],dials:[],operation:{baseline_m3:'0',interval_seconds:300,frames_per_attempt:3,retry_count:2,max_rate_m3_per_hour:'1',rollover_capacity_m3:null}};
+  const labels=portableLabels.en,portable={...portableSeed,name:'Held import'};
   let release,entered;const gate=new Promise(resolve=>release=resolve),started=new Promise(resolve=>entered=resolve);
   try{await withPage(340,'en-US',async({page,calls,requests})=>{
-    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();await page.locator('.mobile-nav').getByRole('button',{name:'Import configuration',exact:true}).click();
-    const dialog=page.getByRole('dialog'),submit=dialog.getByRole('button',{name:'Import new meter'}),ack=dialog.locator('input[type=checkbox]'),user=dialog.getByLabel('Camera username'),pass=dialog.getByLabel('Camera password');
-    await dialog.getByLabel('Paste configuration').fill(JSON.stringify(portable));await dialog.getByRole('button',{name:'Validate preview'}).click();await dialog.getByText('Held import',{exact:true}).waitFor();
+    await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();await page.locator('.mobile-nav').getByRole('button',{name:labels.newMeter,exact:true}).click();
+    await beginImported(page,labels,portable);await advanceImported(page,labels);await page.getByRole('button',{name:labels.create,exact:true}).click();
+    const dialog=page.getByRole('dialog'),submit=dialog.getByRole('button',{name:labels.commit}),ack=dialog.locator('input[type=checkbox]'),user=dialog.getByLabel(labels.user),pass=dialog.getByLabel(labels.pass);
+    await dialog.getByText('Held import',{exact:true}).waitFor();
     await user.fill('fixture-user');await pass.fill('fixture-password');await ack.check();await submit.click();await started;
     try{assert(await ack.isDisabled());assert(await user.isDisabled());assert(await pass.isDisabled());assert(await submit.isDisabled());
-    // Even an adversarial dispatched change cannot unlock the in-flight fence.
-    await ack.evaluate(el=>{el.checked=false;el.dispatchEvent(new Event('change',{bubbles:true}));el.checked=true;el.dispatchEvent(new Event('change',{bubbles:true}));});
-    assert(await submit.isDisabled());await submit.evaluate(el=>el.click());await page.keyboard.press('Escape');assert(await dialog.isVisible());assert.equal(calls.filter(c=>c.path.endsWith('/import')).length,1);
+      await ack.evaluate(el=>{el.checked=false;el.dispatchEvent(new Event('change',{bubbles:true}));el.checked=true;el.dispatchEvent(new Event('change',{bubbles:true}));});
+      assert(await submit.isDisabled());await submit.evaluate(el=>el.click());await page.keyboard.press('Escape');assert(await dialog.isVisible());assert.equal(calls.filter(c=>c.path.endsWith('/import')).length,1);
     }finally{release();}
     await dialog.getByText(/Import status uncertain/).waitFor();const before=requests.filter(r=>r.path=='/api/v1/meters'&&r.method=='GET').length;
     assert(await submit.isDisabled());await page.keyboard.press('Escape');await dialog.waitFor({state:'detached'});await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();

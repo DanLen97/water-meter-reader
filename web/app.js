@@ -124,6 +124,7 @@ function writeRoute(mode="push"){
 }
 function exitWizard(){
   if(!state.wizard)return;
+  if(portableDialog?.wizardDraft===state.wizard)closePortable(portableDialog);
   invalidateProposals(state.wizard);state.wizard=null;cameraState.editor=null;cameraState.capture=null;
 }
 async function applyRoute(){
@@ -353,8 +354,9 @@ function meterActionDialog(){
       action.error?button(t("Liste neu laden","Reload meter list"),()=>{state.meterAction=null;loadMeters();},{disabled:state.mutation}):button(label,()=>confirmMeterAction(action),{className:kind==="delete"?"danger-button":"primary",disabled:state.mutation||action.loading||!config||!!prerequisite})));
   dialog.addEventListener("cancel",event=>{event.preventDefault();closeMeterAction();});return dialog;
 }
-// Portable configuration is intentionally transient: no browser persistence,
-// no automatic camera acquisition and no client reinterpretation of JSON.
+// Portable configuration is intentionally transient: no browser persistence
+// or automatic camera acquisition. Only server-validated input can prefill
+// a wizard; every edited document is revalidated before the atomic import.
 const PORTABLE_LIMIT=Math.ceil(5*1024*1024/3)*4+65536;
 let portableDialog=null;
 function portableModal(title){
@@ -387,46 +389,179 @@ async function portablePost(path,text){
     if(!response.headers.get("content-type")?.toLowerCase().includes("application/json"))throw new Error("invalid response");return await response.json();
   }finally{clearTimeout(timeout);}
 }
+function portableReview(result){
+  if(!/^[a-f0-9]{64}$/.test(result?.review_token)||typeof result.name!=="string"||!result.name.trim()||
+    result.name!==result.name.trim()||Array.from(result.name).length>100||/[\p{Cc}\p{Cs}]/u.test(result.name)||
+    !result.camera||typeof result.camera.name!=="string"||!result.camera.name.trim()||
+    result.camera.name!==result.camera.name.trim()||Array.from(result.camera.name).length>100||/[\p{Cc}\p{Cs}]/u.test(result.camera.name)||
+    !cameraUrlValid(result.camera.url)||typeof result.camera.requires_credentials!=="boolean"||
+    !result.image||!Number.isInteger(result.image.width)||!Number.isInteger(result.image.height)||
+    result.image.width<1||result.image.height<1||result.image.width>4096||result.image.height>4096||result.image.width*result.image.height>4000000||
+    !Number.isInteger(result.digits)||result.digits<1||result.digits>19||!Number.isInteger(result.dials)||result.dials<0||result.dials>4||
+    typeof result.baseline_m3!=="string"||canonicalDecimal(result.baseline_m3)!==result.baseline_m3||
+    !result.conflicts||Object.keys(result.conflicts).length!==3||
+    ["meter_name","camera_name","camera_url"].some(key=>!Number.isSafeInteger(result.conflicts[key])||result.conflicts[key]<0))throw new Error("invalid portable preview");
+  return result;
+}
+const portableMatches=review=>Object.values(review.conflicts).some(count=>count>0);
+function portableConflictText(review){
+  return t("Vorhandene Treffer: ","Existing matches: ")+t("Zählername","meter name")+" "+review.conflicts.meter_name+
+    ", "+t("Kameraname","camera name")+" "+review.conflicts.camera_name+", URL "+review.conflicts.camera_url;
+}
+async function portableWizardDraft(raw,review){
+  // The raw JSON was validated by the server *before* interpretation here:
+  // duplicate keys, unknown fields, image bounds and geometry are checked by
+  // the existing portable-config rules. Do not copy instance IDs or flags.
+  const value=JSON.parse(raw),reference=value.reference_jpeg_base64;
+  if(value.schema!==1||typeof reference!=="string"||reference.length>Math.ceil(IMAGE_LIMIT/3)*4||
+     reference.length%4!==0||!/^[A-Za-z0-9+/]+={0,2}$/.test(reference))throw new Error("invalid import image");
+  const binary=atob(reference);if(binary.length>IMAGE_LIMIT)throw new Error("invalid import image");
+  jpegHeaderDimensions(Uint8Array.from(binary,ch=>ch.charCodeAt(0)));
+  const dataUrl="data:image/jpeg;base64,"+reference,img=new Image();img.src=dataUrl;await img.decode();
+  if(img.naturalWidth!==review.image.width||img.naturalHeight!==review.image.height)throw new Error("import image dimensions mismatch");
+  const image={dataUrl,width:img.naturalWidth,height:img.naturalHeight};
+  const geometry={digits:value.digits.map((r,index)=>({id:"import-digit-"+index,rect:clone(r.rect),exponent:r.exponent})),
+    dials:value.dials.map((r,index)=>({id:"import-dial-"+index,rect:clone(r.rect),exponent:r.exponent,center:clone(r.center),zero:clone(r.zero),direction:r.direction}))};
+  const orientation=clone(value.orientation),frame=orientationFrame(image,orientation);
+  if(geometry.digits.length!==review.digits||geometry.dials.length!==review.dials||!completeGeometryValid(geometry,frame))throw new Error("invalid import geometry");
+  const operation=operationFromConfig({operation:{interval_seconds:value.operation.interval_seconds,frames_per_attempt:value.operation.frames_per_attempt,
+    retry_count:value.operation.retry_count,max_rate_m3_per_hour:canonicalDecimal(value.operation.max_rate_m3_per_hour),
+    baseline_m3:review.baseline_m3,rollover_capacity_m3:value.operation.rollover_capacity_m3===null?null:canonicalDecimal(value.operation.rollover_capacity_m3),
+    enabled:false,ha_included:false}});
+  return {name:review.name,importCamera:{name:review.camera.name,url:review.camera.url,requires_credentials:review.camera.requires_credentials},
+    image,orientation,geometry,operation};
+}
 function importPortable(){
+  const draft=state.wizard;
+  if(!draft||draft.step!==0||draft.uncertain)return;
   const dialog=portableModal(t("Konfiguration importieren","Import configuration"));if(!dialog)return;
-  let busy=false,review=null,reviewedText=null,uncertain=false;
+  dialog.wizardDraft=draft;
+  let busy=false,prepared=null;
   const status=paragraph("","muted"),summary=element("div",{className:"notice"}),area=element("textarea",{rows:5,maxlength:PORTABLE_LIMIT,"aria-label":t("Konfiguration einfügen","Paste configuration"),spellcheck:"false"});
   const file=element("input",{type:"file",accept:".json,application/json,text/plain","aria-label":t("Konfigurationsdatei","Configuration file")});
+  const current=()=>portableDialog===dialog&&state.wizard===draft&&draft.step===0;
+  const dismiss=()=>{if(!busy)closePortable(dialog);};
+  const close=button(t("Schließen","Close"),dismiss);
+  const reset=()=>{prepared=null;summary.replaceChildren();use.disabled=true;};
+  const setBusy=value=>{busy=value;close.disabled=area.disabled=file.disabled=preview.disabled=value;use.disabled=value||!prepared;};
+  const preview=button(t("Vorschau prüfen","Validate preview"),async()=>{
+    if(busy||!current())return;reset();const raw=area.value.trim();if(!raw||raw.length>PORTABLE_LIMIT||new TextEncoder().encode(raw).length>PORTABLE_LIMIT){status.textContent=t("Ungültige oder zu große Datei.","Invalid or oversized document.");return;}
+    setBusy(true);status.textContent=t("Wird geprüft…","Validating…");
+    try{
+      const review=portableReview(await portablePost(API+"/import/preview",raw));if(!current())return;
+      prepared=await portableWizardDraft(raw,review);if(!current())return;
+      summary.replaceChildren(element("strong",{},review.name),paragraph(review.camera.name+": "+review.camera.url),
+        paragraph(review.image.width+" × "+review.image.height+" · "+review.digits+" "+t("Ziffern","digits")+" · "+review.dials+" "+t("Zeiger","dials")),
+        portableMatches(review)?paragraph(portableConflictText(review)):null,
+        paragraph(t("Prüfe und bearbeite alle Werte im Assistenten. Vor dem Anlegen werden vorhandene Treffer erneut geprüft.","Review and edit every value in the wizard. Existing matches will be checked again before creation."),"small"));
+      status.textContent=t("Prüfung erfolgreich. Noch nichts gespeichert.","Validated. Nothing has been saved.");
+    }catch{prepared=null;status.textContent=t("Konfiguration ungültig oder nicht verfügbar.","Configuration invalid or unavailable.");}finally{setBusy(false);}
+  });
+  const use=button(t("Im Assistenten übernehmen","Use in setup"),()=>{
+    if(busy||!current()||!prepared)return;
+    invalidateProposals(draft);cameraState.editor=null;cameraState.capture=null;
+    Object.assign(draft,prepared,{setupMode:"advanced",source_id:null,sourceRevision:null,sourceReviewRequired:false,sourceFieldConflict:null,
+      pendingImage:null,selection:{},drawRegion:null,adoptedSuggestionIds:new Set(),rotationAnchor:null,tentative:null,
+      rotationPreviewUnavailable:false,referenceError:null,confirmGeometry:false,pointerReviewed:new Set(),guidedRotationReview:false,guidedRotationReviewed:false});
+    state.formError=null;closePortable(dialog);render();
+  },{className:"primary",disabled:true});
+  area.addEventListener("input",()=>{if(!busy&&current()){reset();status.textContent="";}});
+  file.addEventListener("change",async()=>{if(busy||!current())return;reset();const chosen=file.files?.[0];file.value="";if(!chosen)return;try{if(chosen.size>PORTABLE_LIMIT)throw new Error();setBusy(true);area.value=await chosen.text();status.textContent="";}catch{status.textContent=t("Datei zu groß oder nicht lesbar.","File too large or unreadable.");}finally{setBusy(false);}});
+  dialog.append(paragraph(t("JSON einfügen oder Datei auswählen. Es wird keine Kamera kontaktiert.","Paste JSON or choose a file. No camera will be contacted."),"muted small"),file,area,status,summary,element("div",{className:"form-footer"},close,preview,use));
+  dialog.addEventListener("cancel",event=>{event.preventDefault();dismiss();});
+}
+function importCameraView(draft){
+  const camera=draft.importCamera;
+  const change=(key,value)=>{camera[key]=value;invalidateProposals(draft);draft.confirmGeometry=false;draft.operation.confirmBaseline=false;};
+  const auth=element("select",{id:"import-camera-auth",onChange:e=>change("requires_credentials",e.target.value==="required"),disabled:state.mutation},
+    element("option",{value:"none"},t("Keine Anmeldedaten","No credentials")),element("option",{value:"required"},t("Anmeldedaten eingeben","Enter credentials")));
+  auth.value=camera.requires_credentials?"required":"none";
+  return element("div",{className:"form-area"},
+    element("h2",{},t("Bildquelle","Image source")),meterNameField(draft),
+    element("h3",{},t("Neue Kameraquelle","New camera source")),
+    field(t("Kameraname","Camera name"),"import-camera-name",camera.name,v=>change("name",v),{autocomplete:"off",maxlength:400}),
+    field(t("Snapshot-URL","Snapshot URL"),"import-camera-url",camera.url,v=>change("url",v),{autocomplete:"off",maxlength:1024}),
+    element("div",{className:"field"},element("label",{for:"import-camera-auth"},t("Anmeldedaten","Credentials")),auth),
+    paragraph(t("Die neue Kameraquelle wird erst zusammen mit dem Zähler angelegt. Zugangsdaten bei Bedarf am Ende lokal eingeben; kein Kamerazugriff vor dem Anlegen.","The new camera source is created only together with the meter. Enter credentials locally at the end if required; no camera contact before creation."),"notice"));
+}
+function portableDocument(draft,desired){
+  const omitId=({id,...region})=>region;
+  const {enabled,ha_included,...operation}=desired.operation;
+  return {schema:1,name:desired.name,camera:{name:draft.importCamera.name.trim(),url:normalizeCameraUrl(draft.importCamera.url.trim()),
+    requires_credentials:draft.importCamera.requires_credentials},reference_jpeg_base64:desired.reference_jpeg_base64,
+    orientation:desired.orientation,digits:desired.digits.map(omitId),dials:desired.dials.map(omitId),operation};
+}
+async function finishImportedWizard(draft,desired){
+  const dialog=portableModal(t("Neuen Zähler anlegen","Create new meter"));if(!dialog)return;
+  dialog.wizardDraft=draft;
+  const documentValue=portableDocument(draft,desired),text=JSON.stringify(documentValue);
+  let busy=true,review=null,uncertain=false;
+  const status=paragraph(t("Wird geprüft…","Validating…"),"muted"),summary=element("div",{className:"notice"});
   const user=element("input",{type:"text",autocomplete:"off",maxlength:128,"aria-label":t("Kamera Benutzername","Camera username")});
   const pass=element("input",{type:"password",autocomplete:"new-password",maxlength:256,"aria-label":t("Kamera Passwort","Camera password")});
-  const auth=element("div",{},paragraph(t("Kamera-Zugangsdaten lokal erneut eingeben.","Re-enter camera credentials locally.")),user,pass);auth.hidden=true;
+  const auth=element("div",{},paragraph(t("Kamera-Zugangsdaten lokal erneut eingeben.","Re-enter camera credentials locally.")),user,pass);auth.hidden=!documentValue.camera.requires_credentials;
   const ack=element("input",{type:"checkbox"}),conflict=element("label",{},ack,t("Trotz bestehender Treffer separate Einträge erstellen","Create separate records despite existing matches"));conflict.hidden=true;
-  const dismiss=()=>{if(busy)return;closePortable(dialog);if(uncertain)loadMeters();};
-  const close=button(t("Schließen","Close"),dismiss);
-  const reset=()=>{review=null;reviewedText=null;summary.replaceChildren();auth.hidden=true;conflict.hidden=true;ack.checked=false;user.value="";pass.value="";commit.disabled=true;};
+  const dismiss=()=>{
+    if(busy)return;
+    state.mutation=false;closePortable(dialog);
+    if(uncertain){const previousHash=draft.previousHash;exitWizard();history.replaceState(null,"",previousHash);loadMeters();}
+    else render();
+  };
+  const close=button(t("Schließen","Close"),dismiss,{disabled:true});
   const updateCommit=()=>{commit.disabled=busy||!review||(!conflict.hidden&&!ack.checked)||uncertain;};
-  const setBusy=value=>{busy=value;close.disabled=value;area.disabled=file.disabled=preview.disabled=ack.disabled=user.disabled=pass.disabled=value||uncertain;updateCommit();};
-  const preview=button(t("Vorschau prüfen","Validate preview"),async()=>{
-    if(busy||uncertain)return;reset();const raw=area.value.trim();if(!raw||raw.length>PORTABLE_LIMIT||new TextEncoder().encode(raw).length>PORTABLE_LIMIT){status.textContent=t("Ungültige oder zu große Datei.","Invalid or oversized document.");return;}
-    setBusy(true);status.textContent=t("Wird geprüft…","Validating…");
-    try{const result=await portablePost(API+"/import/preview",raw);if(portableDialog!==dialog)return;
-      if(!/^[a-f0-9]{64}$/.test(result?.review_token)||!result.camera||!result.conflicts)throw new Error("invalid preview");
-      review=result;reviewedText=raw;auth.hidden=!result.camera.requires_credentials;const matches=Object.values(result.conflicts).reduce((a,b)=>a+b,0);conflict.hidden=matches===0;
-      summary.replaceChildren(element("strong",{},result.name),paragraph(`${result.camera.name}: ${result.camera.url}`),paragraph(`${result.image.width} × ${result.image.height} · ${result.digits} ${t("Ziffern","digits")} · ${result.dials} ${t("Zeiger","dials")}`),paragraph(`${t("Basiswert","Baseline")}: ${result.baseline_m3} m³`),matches?paragraph(t("Vorhandene Treffer: ","Existing matches: ")+`${t("Zählername","meter name")} ${result.conflicts.meter_name}, ${t("Kameraname","camera name")} ${result.conflicts.camera_name}, URL ${result.conflicts.camera_url}`):null,paragraph(t("Neue, getrennte Kamera und pausierter Zähler. Geometrie und Basiswert anschließend bestätigen; HA bleibt aus.","New separate camera and paused meter. Review geometry and baseline afterwards; HA stays off."),"small"));
-      status.textContent=t("Prüfung erfolgreich. Noch nichts gespeichert.","Validated. Nothing has been saved.");
-    }catch{status.textContent=t("Konfiguration ungültig oder nicht verfügbar.","Configuration invalid or unavailable.");}finally{setBusy(false);}
-  });
+  const setBusy=value=>{busy=value;close.disabled=value;ack.disabled=user.disabled=pass.disabled=value||uncertain;updateCommit();};
   const commit=button(t("Neuen Zähler importieren","Import new meter"),async()=>{
-    if(busy||!review||uncertain||(!conflict.hidden&&!ack.checked))return;
-    if(!auth.hidden&&(!user.value||!pass.value)){status.textContent=t("Kamera-Zugangsdaten fehlen.","Camera credentials required.");return;}
-    const controls={review_token:review.review_token,confirm_new:true,acknowledge_conflicts:ack.checked,credentials:auth.hidden?null:{username:user.value,password:pass.value}};
-    // Preserve the exact validated original JSON text, including duplicate-key
-    // and lexical checks. Only append the separate confirmation fields.
-    const payload=reviewedText.slice(0,-1)+","+JSON.stringify(controls).slice(1);user.value="";pass.value="";
-    setBusy(true);state.mutation=true;status.textContent=t("Wird importiert…","Importing…");
-    try{const result=await portablePost(API+"/import",payload);if(!isId(result?.id))throw new Error("invalid import");
-      state.mutation=false;closePortable(dialog);history.pushState(null,"","#/meter/"+result.id+"/config/reference");await loadMeters();showToast(t("Importiert. Bitte Geometrie und Basiswert prüfen.","Imported. Review geometry and baseline."));
-    }catch(error){state.mutation=false;if(error.status&&error.status<500){reset();status.textContent=t("Import abgelehnt. Bitte Vorschau neu prüfen.","Import refused. Validate the preview again.");}else{uncertain=true;reset();status.textContent=t("Importstatus unklar. Schließen und Liste neu laden; nicht erneut importieren.","Import status uncertain. Close and reload the list; do not retry.");}}finally{setBusy(false);}
+    if(busy||state.wizard!==draft||!review||uncertain||(!conflict.hidden&&!ack.checked))return;
+    if(!auth.hidden&&(!user.value||!pass.value||Array.from(user.value).length>128||Array.from(pass.value).length>256||
+       user.value.includes(":")||/[\p{Cc}\p{Cs}]/u.test(user.value+pass.value))){status.textContent=t("Gültige Kamera-Zugangsdaten eingeben.","Enter valid camera credentials.");return;}
+    const controls={review_token:review.review_token,confirm_new:true,confirm_calibration:true,confirm_baseline:true,
+      acknowledge_conflicts:ack.checked,credentials:auth.hidden?null:{username:user.value,password:pass.value}};
+    const payload=JSON.stringify({...documentValue,...controls});user.value="";pass.value="";
+    setBusy(true);status.textContent=t("Wird importiert…","Importing…");
+    let committed=false;
+    try{
+      const result=await portablePost(API+"/import",payload);committed=true;
+      const confirmed=configurationRecord(result);
+      const stripIds=rows=>rows.map((r,index)=>({...r,id:"import-readback-"+index}));
+      if(confirmed.name!==desired.name||!confirmed.source_id||confirmed.source_revision!==0||
+        state.meters.some(m=>m.id===confirmed.id)||cameraState.sources.some(source=>source.id===confirmed.source_id)||
+        !sameOrientation(confirmed.orientation,desired.orientation)||!sameRegions(stripIds(confirmed.digits),stripIds(desired.digits))||
+        !sameRegions(stripIds(confirmed.dials),stripIds(desired.dials))||
+        Object.entries(desired.operation).some(([k,v])=>confirmed.operation[k]!==v)||
+        confirmed.calibration_status!=="confirmed"||confirmed.confirmed_geometry_revision!==confirmed.geometry_revision||
+        !confirmed.operation.baseline_confirmed||confirmed.operation.enabled||confirmed.operation.ha_included)throw new Error("unconfirmed import setup");
+      const source=sourceRecord(await request(sourceUrl(confirmed.source_id)));
+      if(source.id!==confirmed.source_id||source.name!==documentValue.camera.name||source.url!==documentValue.camera.url||
+        source.has_credentials!==documentValue.camera.requires_credentials||source.revision!==confirmed.source_revision)throw new Error("unconfirmed import camera");
+      const stored=await imageExchange(meterUrl(confirmed.id)+"/reference");
+      if(!confirmed.reference||stored.etag!=='"'+confirmed.reference.digest+'"'||stored.width!==confirmed.reference.width||
+        stored.height!==confirmed.reference.height||base64Image(stored)!==desired.reference_jpeg_base64)throw new Error("unconfirmed import reference");
+      const created=configToMeter(confirmed);state.meters=[...state.meters,created];state.record=created;state.selectedId=created.id;
+      cameraState.sources=[...cameraState.sources,source];state.page="meter";state.tab="overview";state.configStep=4;
+      state.wizard=null;cameraState.capture=null;state.mutation=false;closePortable(dialog);writeRoute("replace");render();
+      showToast(t("Zähler hinzugefügt. Geplante Messungen und HA bleiben aus.","Meter added. Scheduled measurements and HA remain off."));
+    }catch(error){
+      review=null;
+      if(!committed&&error.status&&error.status<500){status.textContent=t("Import abgelehnt. Schließen und die Einrichtung erneut prüfen.","Import refused. Close and review the setup again.");}
+      else{uncertain=true;draft.uncertain=true;status.textContent=t("Importstatus unklar. Schließen und Liste neu laden; nicht erneut importieren.","Import status uncertain. Close and reload the list; do not retry.");}
+    }finally{setBusy(false);}
   },{className:"primary",disabled:true});
-  area.addEventListener("input",()=>{if(busy||uncertain)return;reset();status.textContent="";});ack.addEventListener("change",()=>{if(!busy&&!uncertain)updateCommit();});
-  file.addEventListener("change",async()=>{if(busy||uncertain)return;reset();const chosen=file.files?.[0];file.value="";if(!chosen)return;try{if(chosen.size>PORTABLE_LIMIT)throw new Error();setBusy(true);area.value=await chosen.text();status.textContent="";}catch{status.textContent=t("Datei zu groß oder nicht lesbar.","File too large or unreadable.");}finally{setBusy(false);}});
-  dialog.append(paragraph(t("JSON einfügen oder Datei auswählen. Es wird keine Kamera kontaktiert.","Paste JSON or choose a file. No camera will be contacted."),"muted small"),file,area,status,summary,auth,conflict,element("div",{className:"form-footer"},close,preview,commit));
-  dialog.addEventListener("cancel",event=>{event.preventDefault();dismiss();});
+  dialog.append(status,summary,auth,conflict,element("div",{className:"form-footer"},close,commit));
+  dialog.addEventListener("cancel",event=>{event.preventDefault();dismiss();});ack.addEventListener("change",()=>{if(!busy&&!uncertain)updateCommit();});
+  state.mutation=true;render();
+  try{
+    review=portableReview(await portablePost(API+"/import/preview",text));
+    if(review.name!==documentValue.name||review.camera.name!==documentValue.camera.name||review.camera.url!==documentValue.camera.url||
+      review.camera.requires_credentials!==documentValue.camera.requires_credentials||review.image.width!==currentImage(draft).width||
+      review.image.height!==currentImage(draft).height||review.digits!==documentValue.digits.length||review.dials!==documentValue.dials.length||
+      review.baseline_m3!==documentValue.operation.baseline_m3)throw new Error("preview changed");
+    conflict.hidden=!portableMatches(review);
+    summary.replaceChildren(element("strong",{},review.name),paragraph(review.camera.name+": "+review.camera.url),
+      paragraph(t("Bestätigter Ausgangswert: ","Confirmed manual baseline: ")+displayVolume(review.baseline_m3)),
+      portableMatches(review)?paragraph(portableConflictText(review)):null,
+      paragraph(t("Neue, getrennte Kamera und pausierter Zähler. Home Assistant bleibt aus.","New separate camera and paused meter. Home Assistant stays off."),"small"));
+    status.textContent=t("Prüfung erfolgreich. Noch nichts gespeichert.","Validated. Nothing has been saved.");
+  }catch{review=null;status.textContent=t("Konfiguration ungültig oder nicht verfügbar. Schließen und prüfen.","Configuration invalid or unavailable. Close and review.");}finally{setBusy(false);}
 }
 function meterMenu(meter){
   const pop=element("div",{className:"meter-menu-panel",hidden:""});pop.hidden=true;
@@ -462,12 +597,12 @@ function meterNavigation() {
   for(const meter of state.meters){const selected=state.page==="meter"&&state.selectedId===meter.id;
     desktop.append(element("div",{className:"meter-entry"+(selected?" selected":"")},button([element("strong",{},meter.name),element("small",{className:meter.acquisition_enabled===true?"meter-active":""},meterStatus(meter))],()=>selectMeter(meter.id),{className:"meter-nav","aria-current":String(selected),disabled:state.mutation}),meterMenu(meter)));
   }
-  desktop.append(button(t("+  Neuer Zähler","+  New meter"),()=>openWizard(),{className:"add-meter","aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),button(t("Importieren","Import"),importPortable,{className:"add-meter",disabled:state.loading||!!state.error||state.mutation}),element("div",{className:"rail-footer"},element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),button("Home Assistant Integration",()=>openIntegration(),{"aria-current":String(state.page==="integration"),disabled:state.loading||state.mutation}),button(t("Trainingsdaten","Training data"),()=>openLearningSettings(),{"aria-current":String(state.page==="learning-settings"),disabled:state.loading||state.mutation||!routesReady})));
+  desktop.append(button(t("+  Neuer Zähler","+  New meter"),()=>openWizard(),{className:"add-meter","aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),element("div",{className:"rail-footer"},element("div",{className:"rail-heading"},element("h2",{},t("Einstellungen","Settings"))),button("Home Assistant Integration",()=>openIntegration(),{"aria-current":String(state.page==="integration"),disabled:state.loading||state.mutation}),button(t("Trainingsdaten","Training data"),()=>openLearningSettings(),{"aria-current":String(state.page==="learning-settings"),disabled:state.loading||state.mutation||!routesReady})));
   const mobileSelect=element("select",{"aria-label":t("Wasserzähler auswählen","Select water meter"),disabled:state.mutation,onChange:event=>selectMeter(event.target.value)});
   mobileSelect.append(element("option",{value:""},t("Wasserzähler","Water meters")));
   for(const meter of state.meters)mobileSelect.append(element("option",{value:meter.id},meter.name));
   mobileSelect.value=state.page==="meter"?state.selectedId||"":"";
-  const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",()=>openWizard(),{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),button(t("Import","Import"),importPortable,{"aria-label":t("Konfiguration importieren","Import configuration"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,element("div",{className:"mobile-settings"},button("Home Assistant",()=>openIntegration(),{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}),button(t("Trainingsdaten","Training data"),()=>openLearningSettings(),{"aria-label":t("Trainingsdaten Einstellungen","Training data settings"),"aria-current":String(state.page==="learning-settings"),disabled:state.loading||state.mutation||!routesReady})));
+  const mobile=element("div",{className:"mobile-nav"},mobileSelect,button("+",()=>openWizard(),{"aria-label":t("Neuer Zähler","New meter"),disabled:state.loading||!!state.error||state.mutation}),state.record&&state.page==="meter"?meterMenu(state.record):null,element("div",{className:"mobile-settings"},button("Home Assistant",()=>openIntegration(),{"aria-label":"Home Assistant Integration",disabled:state.loading||state.mutation}),button(t("Trainingsdaten","Training data"),()=>openLearningSettings(),{"aria-label":t("Trainingsdaten Einstellungen","Training data settings"),"aria-current":String(state.page==="learning-settings"),disabled:state.loading||state.mutation||!routesReady})));
   return element("aside",{className:"rail","aria-label":t("Navigation","Navigation")},desktop,mobile);
 }
 // A live scheduler readback can supersede an earlier collection/detail read
@@ -655,6 +790,8 @@ function sourceListTextOwner(input) {
   if(input.id==="meter-name")value=draft.name;
   else if(input.id==="camera-name"&&editor&&input.closest(".source-editor"))value=editor.name;
   else if(input.id==="camera-url"&&editor&&input.closest(".source-editor"))value=editor.url;
+  else if(input.id==="import-camera-name"&&draft.importCamera)value=draft.importCamera.name;
+  else if(input.id==="import-camera-url"&&draft.importCamera)value=draft.importCamera.url;
   else return null;
   if(value!==input.value)return null; // never replay a value from a stale DOM node
   return {page:state.page,meterId,draft,editor};
@@ -1743,7 +1880,7 @@ function operationView(entry,wizard=false){
   };
   return element("div",{className:"form-area"},
     element("h2",{},wizard?t("Ausgangswert & Plausibilität","Baseline & plausibility"):t("Betrieb","Operation")),
-    wizard?[baselineField(),paragraph(t("Exakter manueller Wert, keine automatische Messung.","Exact manual value, not an automatic reading."),"muted small"),
+    wizard?[baselineField(),paragraph(entry.importCamera?t("Importierter Ausgangswert ist kein aktueller Messwert. Lies ihn direkt vom Zähler ab und bestätige den aktuellen Wert.","An imported baseline is not a current reading. Read the meter directly and confirm the current value."):t("Exakter manueller Wert, keine automatische Messung.","Exact manual value, not an automatic reading."),"muted small"),
       checkbox(t("Ausgangswert bestätigen","Confirm baseline"),"confirm-baseline",o.confirmBaseline,v=>change("confirmBaseline",v),!reviewAllowed())]:
       element("section",{className:"baseline-summary"},element("h3",{},t("Manueller Ausgangswert","Manual baseline")),
         paragraph(t("Gespeicherter Ausgangswert: ","Stored baseline: ")+displayVolume(entry.config.operation.baseline_m3),"small"),
@@ -1759,7 +1896,7 @@ function operationView(entry,wizard=false){
     paragraph(t("Überlauf nur bei exakt bekannter Grenze des Zählwerks aktivieren.","Allow rollover only with the exact known display wrap capacity."),"muted small"),
     !wizard?checkbox(t("Geplante Messungen aktivieren","Enable scheduled measurements"),"enable-acquisition",o.enabled,v=>change("enabled",v),!entry.config.source_id||entry.config.calibration_status!=="confirmed"||!entry.config.operation.baseline_confirmed||!!entry.config.operation.baseline_confirmation_error):null,
     !wizard?paragraph(t("Messwerte werden nur bei bestätigter Geometrie, unterstütztem Modell, ausreichender Zeitkontinuität und bestandenen Prüfungen übernommen. Unklare Versuche bleiben Diagnosen.","Readings are accepted only with confirmed geometry, a supported model, sufficient clock continuity and all checks passed. Uncertain attempts remain diagnostic."),"muted small"):null,
-    checkbox(t("In Home Assistant aufnehmen","Include in Home Assistant"),"include-ha",o.ha_included,v=>change("ha_included",v)),
+    checkbox(t("In Home Assistant aufnehmen","Include in Home Assistant"),"include-ha",o.ha_included,v=>change("ha_included",v),!!entry.importCamera),
     paragraph(t("Die Aufnahme allein veröffentlicht nichts. MQTT wird separat aktiviert; nur nachgewiesene bestätigte V2-Messwerte einer geeigneten aktuellen Konfiguration werden veröffentlicht.","Inclusion alone publishes nothing. MQTT is enabled separately; only proven confirmed V2 readings from a currently eligible configuration are published."),"muted small"));
 }
 async function confirmGeometry(record,entry){
@@ -1886,6 +2023,12 @@ function wizardStepError(draft,index){
   if(index===0){
     const name=draft.name.trim();
     if(!name||Array.from(name).length>100||/[\p{Cc}\p{Cs}]/u.test(name))return "name";
+    if(draft.importCamera){
+      const camera=draft.importCamera,cameraName=camera.name.trim();
+      if(!cameraName||Array.from(cameraName).length>100||/[\p{Cc}\p{Cs}]/u.test(cameraName))return "camera_name";
+      if(normalizeCameraUrl(camera.url.trim())===null)return "camera_url";
+      return null;
+    }
     if(cameraState.editor)return "camera_save";if(sourceNeedsReview(draft))return "source_conflict";
     if(draft.source_id&&!cameraState.sources.some(s=>s.id===draft.source_id))return "camera_save";
     if(guidedSetup(draft)&&(!currentImage(draft)||draft.referenceLoading||draft.referenceError))return "reference_required";
@@ -1915,7 +2058,8 @@ async function advanceWizard(){
   const operation=operationData(draft,true);
   if(operation.error){state.formError=operation.error;render();return;}
   const desired={name:draft.name,source_id:draft.source_id,source_revision:draft.sourceRevision,reference_jpeg_base64:base64Image(currentImage(draft)),
-    orientation:draft.orientation,digits:draft.geometry.digits,dials:draft.geometry.dials,operation:{...operation.operation,...(guidedSetup(draft)?{enabled:false,ha_included:false}:{})},confirm_calibration:true,confirm_baseline:true};
+    orientation:draft.orientation,digits:draft.geometry.digits,dials:draft.geometry.dials,operation:{...operation.operation,...(guidedSetup(draft)||draft.importCamera?{enabled:false,ha_included:false}:{})},confirm_calibration:true,confirm_baseline:true};
+  if(draft.importCamera){await finishImportedWizard(draft,desired);return;}
   state.mutation=true;state.formError=null;render();
   try{
     const confirmed=configurationRecord(await request(API+"/setup","POST",desired));
@@ -1955,12 +2099,12 @@ function wizardView(){
   const guided=guidedSetup(draft),indices=[0,2,3,4],visibleIndex=indices.indexOf(step);
   const steps=guided?element("nav",{className:"stepper","aria-label":t("Konfigurationsschritte","Configuration steps")},[t("Bild","Image"),t("Ziffern","Digits"),t("Zeiger","Pointers"),t("Prüfen","Review")].map((label,i)=>button("",()=>{if(i<=visibleIndex){draft.step=indices[i];state.formError=null;cameraState.editor=null;render();}else if(i===visibleIndex+1)advanceWizard();},{disabled:state.mutation||draft.uncertain||i>visibleIndex+1,"aria-current":i===visibleIndex?"step":"false"}))):configStepper(step,i=>{if(i<=step){draft.step=i;state.formError=null;cameraState.editor=null;render();}else if(i===step+1)advanceWizard();},draft.uncertain,true);
   if(guided)[...steps.children].forEach((node,i)=>node.append(element("span",{},String(i+1))," "+[t("Bild","Image"),t("Ziffern","Digits"),t("Zeiger","Pointers"),t("Prüfen","Review")][i]));
-  const content=step===0?(guided?element("div",{className:"source-workspace guided-reference-step"},cameraConfiguration(draft,true),referenceView(draft,draft)):cameraConfiguration(draft)):step===1?referenceView(draft,draft):step===2?regionEditor(draft,"digits"):
+  const content=step===0?(draft.importCamera?importCameraView(draft):guided?element("div",{className:"source-workspace guided-reference-step"},cameraConfiguration(draft,true),referenceView(draft,draft)):cameraConfiguration(draft)):step===1?referenceView(draft,draft):step===2?regionEditor(draft,"digits"):
     step===3?regionEditor(draft,"dials"):guided?element("div",{className:"source-workspace"},element("div",{},geometryReview(draft,true,draft),element("div",{id:"manual-preview"},guidedPreview(draft)),paragraph(t("Vorschau der eingegebenen Stellen. Keine automatische Erkennung.","Preview of entered places. Not automatic recognition."),"muted small")),guidedOperationView(draft)):[operationView(draft,true),geometryReview(draft,true,draft)];
   return element("div",{className:"wizard"},
     element("header",{className:"detail-head"},element("h1",{},t("Wasserzähler einrichten","Set up water meter")),
       paragraph(t("Lokale Einrichtung · keine automatische Erfassung","Local setup · no automatic capture"),"muted")),
-    element("div",{className:"content"},steps,step===0?button(guided?t("Erweiterte Einrichtung","Advanced setup"):t("Geführte Einrichtung","Guided setup"),()=>{draft.setupMode=guided?"advanced":"guided";draft.confirmGeometry=false;draft.operation.confirmBaseline=false;draft.operation.ha_included=false;if(!guided)assignGuidedPlaces(draft);state.formError=null;render();},{className:"quiet",disabled:state.mutation||draft.geometry.digits.length>0||draft.geometry.dials.length>0}):null,content,
+    element("div",{className:"content"},steps,step===0?element("div",{className:"source-actions"},button(t("Konfiguration importieren","Import configuration"),importPortable,{className:"quiet",disabled:state.mutation||draft.uncertain||draft.referenceLoading}),draft.importCamera?null:button(guided?t("Erweiterte Einrichtung","Advanced setup"):t("Geführte Einrichtung","Guided setup"),()=>{draft.setupMode=guided?"advanced":"guided";draft.confirmGeometry=false;draft.operation.confirmBaseline=false;draft.operation.ha_included=false;if(!guided)assignGuidedPlaces(draft);state.formError=null;render();},{className:"quiet",disabled:state.mutation||draft.geometry.digits.length>0||draft.geometry.dials.length>0})):null,content,
       element("div",{className:"form-footer"},button(t("Abbrechen","Cancel"),cancelWizard,{className:"quiet",disabled:state.mutation}),
         button(t("Zurück","Back"),wizardBack,{disabled:state.mutation||step===0}),
         button(step===4?(guided?t("Geprüft & anlegen","Reviewed & create"):t("Zähler hinzufügen","Add meter")):guided&&step===3&&!draft.geometry.dials.length?t("Zeiger überspringen","Skip pointers"):t("Weiter","Continue"),step===4&&guided?()=>confirmGuidedSetup(draft):advanceWizard,

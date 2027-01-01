@@ -428,7 +428,7 @@ class Store:
             db.execute("BEGIN")
             return setup.review(self._portable_conflicts(db,setup))
 
-    def import_portable(self, setup, token, acknowledge_conflicts, credentials):
+    def import_portable(self, setup, token, acknowledge_conflicts, credentials, *, confirmed=False):
         # Every import explicitly creates a separate source + meter, never
         # reuses or overwrites an existing record, even on equal URL/name.
         with self.connect() as db:
@@ -449,16 +449,20 @@ class Store:
             baseline=parse_m3(operation["baseline_m3"])
             state=default_state()
             state.update(orientation=setup.orientation,**geometry,anchors=geometry_anchors(geometry,frame),
-                         operation={k:v for k,v in operation.items() if k!="baseline_m3"})
+                         operation={k:v for k,v in operation.items() if k!="baseline_m3"},
+                         baseline_confirmed=confirmed)
             bump(state,geometry=True)
             state["operation"]["rollover_capacity_m3"]=operation["rollover_capacity_m3"]
+            if confirmed:
+                state.update(confirmed_geometry_revision=state["geometry_revision"],
+                             confirmed_reference_digest=image.digest,confirmed_source_id=source_id)
             db.execute("INSERT INTO sources (id,name,url,username,password) VALUES (?,?,?,?,?)",
                        (source_id,setup.camera["name"],setup.camera["url"],credentials["username"],credentials["password"]))
             db.execute("INSERT INTO meters (id,name,baseline_ml,source_id) VALUES (?,?,?,?)",
                        (meter_id,setup.name,baseline,source_id))
             self._write_reference(db,meter_id,image)
             insert_state(db,meter_id,state)
-            record_manual_baseline(db,meter_id,baseline,False,"portable_import_requires_review")
+            record_manual_baseline(db,meter_id,baseline,confirmed,None if confirmed else "portable_import_requires_review")
             meter=db.execute("SELECT * FROM meters WHERE id=?",(meter_id,)).fetchone()
             return configuration_record(db,meter,state,reference_meta(db,meter_id))
 
