@@ -179,17 +179,17 @@ _REFERENCE_ALIGNMENT_CACHE=_ReferenceAlignmentCache()
 
 def _reference_alignment_key(reference,configuration,frame,geometry,plan_builder,masks):
     # Confirmed geometry is normalized by confirmed_geometry, including IDs,
-    # exponents and dial centers/direction. Include revisions and meter
+    # exponents and dial centers/direction. Include revisions, meter and source
     # identity as well, even when the effective static mask stays the same.
     # Only ordinary bounded scalar identity fields enter the cache.
-    meter=configuration.get("id")
+    meter,source=configuration.get("id"),configuration.get("source_id")
     revisions=tuple(configuration.get(k) for k in (
         "revision","source_revision","geometry_revision","confirmed_geometry_revision"))
-    if (meter is not None and (type(meter) is not str or len(meter)>64)
+    if (any(v is not None and (type(v) is not str or len(v)>64) for v in (meter,source))
             or any(v is not None and (type(v) is not int or not 0<=v<=2**63-1) for v in revisions)):
         return None
     orientation=configuration["orientation"]
-    return (meter,revisions,reference.digest,reference.width,reference.height,
+    return (meter,source,revisions,reference.digest,reference.width,reference.height,
             orientation["quarter_turns"],orientation["fine_millidegrees"],frame,
             json.dumps(geometry,sort_keys=True,separators=(",",":")),plan_builder,masks)
 

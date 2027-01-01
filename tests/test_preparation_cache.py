@@ -22,7 +22,7 @@ def jpeg(im):
 
 
 def config(ref,angle=0):
-    return {"id":"synthetic-meter","revision":2,"source_revision":1,
+    return {"id":"synthetic-meter","source_id":"synthetic-source","revision":2,"source_revision":1,
             "geometry_revision":1,"confirmed_geometry_revision":1,
             "calibration_status":"confirmed",
             "reference":{"digest":ref.digest,"width":ref.width,"height":ref.height},
@@ -109,7 +109,7 @@ class PreparationCacheTests(unittest.TestCase):
     def test_changes_invalidate_even_when_window_bounds_unchanged(self):
         im=frame();ref=jpeg(im);obs=jpeg(moved(im,dx=2));cfg=config(ref)
         variants=[]
-        for key,value in (("id","another-meter"),("revision",3),("source_revision",2)):
+        for key,value in (("id","another-meter"),("source_id","another-source"),("revision",3),("source_revision",2)):
             modified=deepcopy(cfg);modified[key]=value;variants.append(modified)
         revised=deepcopy(cfg);revised["geometry_revision"]=revised["confirmed_geometry_revision"]=2
         variants.append(revised)
