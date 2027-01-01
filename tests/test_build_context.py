@@ -22,6 +22,7 @@ PUBLIC_BUILD_FILES = {
     "reader/consensus.py",
     "reader/reading_store.py",
     "reader/learning_store.py",
+    "reader/training_schedule.py",
     "reader/learning_burst.py",
     "reader/learning_export.py",
     "web/learning.mjs",
