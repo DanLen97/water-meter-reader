@@ -1463,11 +1463,6 @@ class ReadingStore:
                 WHERE a.meter_id=? AND s.observation_id=?""",(meter_id,observation_id)).fetchone()
             if row is None:return None
             result=json.loads(row['metadata'])
-            # Computed only on diagnostic GET. Never persisted, exported as
-            # training evidence, or referenced by an operational reading.
-            from .v3_shadow_r3 import burst_diagnostic
-            summary=burst_diagnostic(result)
-            if summary is not None:result['r3_burst_diagnostic']=summary
             pilot=db.execute('SELECT metadata FROM reading_fallback_pilot WHERE observation_id=?',(observation_id,)).fetchone()
             if pilot is not None:
                 # Malformed optional metadata must not conceal the ordinary

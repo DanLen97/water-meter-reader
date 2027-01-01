@@ -750,7 +750,11 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
         if not valid_id(observation_id):raise HTTPException(404,"V3 shadow not found")
         result=await run_in_threadpool(readings.v3_shadow,meter_id,observation_id)
         if result is None:raise HTTPException(404,"V3 shadow not found")
-        return result
+        # Presentation-only derivation, kept outside the raw retained shadow
+        # and learning export contract. No database or operational mutation.
+        from .v3_shadow_r3 import burst_diagnostic
+        summary=burst_diagnostic(result)
+        return {**result,'r3_burst_diagnostic':summary} if summary is not None else result
 
     @app.get("/api/v1/meters/{meter_id}/attempts/{observation_id}/digit-evidence")
     async def get_digit_evidence(meter_id:str,observation_id:str):

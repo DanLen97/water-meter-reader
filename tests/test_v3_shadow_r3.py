@@ -151,7 +151,8 @@ class R3Tests(unittest.TestCase):
         self.assertEqual(data['frames'],frames);self.assertEqual(f.readings.last_accepted(fixture.METER),accepted)
         with TestClient(create_app(f.store.path,start_scheduler=False),base_url='http://localhost') as client:
             route=f'/api/v1/meters/{fixture.METER}/attempts/{fence.observation_id}/v3-shadow'
-            self.assertEqual(client.get(route).json(),data)
+            self.assertNotIn('r3_burst_diagnostic',data)
+            self.assertEqual(client.get(route).json(),{**data,'r3_burst_diagnostic':r3.burst_diagnostic(data)})
             self.assertEqual(client.get(route.replace(fixture.METER,fixture.SOURCE)).status_code,404)
 
     def test_readonly_burst_summary_abstains_conservatively(self):

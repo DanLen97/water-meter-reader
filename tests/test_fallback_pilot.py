@@ -180,14 +180,15 @@ class PilotTests(unittest.TestCase):
         self.assertEqual(worker.calls,2)
         evidence=self.f.readings.v3_shadow(fixture.METER,p.fence.observation_id)
         self.assertEqual(evidence['fallback_pilot']['reason'],'v2_missing_regions')
-        diag=evidence['r3_burst_diagnostic']
+        self.assertNotIn('r3_burst_diagnostic',evidence)
+        diag=burst_diagnostic(evidence)
         self.assertEqual(diag['status'],'profile_agreement')
         self.assertEqual(diag['frame_count'],2);self.assertTrue(diag['local_only'])
         self.assertEqual(diag['below_score_wheels'],[]);self.assertEqual(diag['below_quality_wheels'],[])
         self.assertEqual(diag['min_score_ppm'],800000)
         with TestClient(create_app(self.f.store.path,start_scheduler=False),base_url='http://localhost') as client:
             response=client.get(f'/api/v1/meters/{fixture.METER}/attempts/{p.fence.observation_id}/v3-shadow')
-            self.assertEqual(response.status_code,200);self.assertEqual(response.json()['r3_burst_diagnostic'],diag)
+            self.assertEqual(response.status_code,200);self.assertEqual(response.json(),{**evidence,'r3_burst_diagnostic':diag})
         self.assertEqual(self.f.readings.last_accepted(fixture.METER),self.anchor)
         self.assertEqual(before.meters[0].latest_accepted,publication_snapshot(self.f.settings,qualified=lambda _:True,operational_identity=V2)[1].meters[0].latest_accepted)
         with self.f.store.connect() as db:
