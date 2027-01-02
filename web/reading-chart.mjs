@@ -3,7 +3,7 @@
 const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const MAX_ML=9223372036854775807n,MAX_POINTS=10000,MAX_TIME=253402300799999;
 const WINDOWS={'6h':21600000,'24h':86400000,'7d':604800000};
-const HEIGHT=164;
+const HEIGHT=216;
 const object=v=>v!==null&&typeof v==='object'&&!Array.isArray(v);
 function parseMl(value){
   if(typeof value!=='string'||!/^(0|[1-9][0-9]{0,12})(\.[0-9]{0,5}[1-9])?$/.test(value))throw new Error('invalid reading');
@@ -82,7 +82,7 @@ export function chartGeometry(points,width=360,language='en'){
   const diff=high-low,pad=diff===0n?0n:(diff+11n)/12n,minMl=low>pad?low-pad:0n,maxMl=high+pad>MAX_ML?MAX_ML:high+pad;
   const tickValues=diff===0n?[low]:[...new Set([low,low+diff/2n,high])];
   const labels=tickValues.map(v=>formatMl(v,language));
-  const left=Math.min(width*.52,Math.max(44,...labels.map(v=>v.length*6.4+8)));
+  const left=Math.min(width*.52,Math.max(44,...labels.map(v=>v.length*7+10)));
   const from=points[0].observed_at_ms,to=points.at(-1).observed_at_ms,span=to-from;
   const y=value=>maxMl===minMl?(top+bottom)/2:bottom-Number((value-minMl)*1000000n/(maxMl-minMl))/1000000*(bottom-top);
   const projected=points.map(point=>({point,x:decimal(span===0?(left+right)/2:left+(point.observed_at_ms-from)/span*(right-left)),y:decimal(y(point.ml))}));
