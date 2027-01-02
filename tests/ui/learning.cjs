@@ -95,7 +95,7 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
       return reply(404,{});
     }
     const asset=route==='/'?'index.html':route.slice(1);
-    if(['index.html','app.js','styles.css','calibration-geometry.mjs','recognition-diagnostic.mjs','reading-history.mjs','reading-chart.mjs','learning.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
+    if(['index.html','app.js','styles.css','calibration-geometry.mjs','recognition-diagnostic.mjs','reading-history.mjs','reading-chart.mjs','ui-icons.mjs','learning.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
     reply(404,{});
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));let browser;

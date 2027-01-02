@@ -1,5 +1,6 @@
 import {R3_PRIMARY_POLICY,R3_SINGLE_POLICY,isR3Policy,V2_OPERATIONAL_POLICY,V2_CONTEXT_POLICY,V2_PARTIAL_POLICY,V2_ROLLER_POLICY,V2_BOOTSTRAP_POLICY} from "./recognition-diagnostic.mjs";
 import {readingChart} from "./reading-chart.mjs";
+import {uiIcon} from "./ui-icons.mjs";
 // Read-only presentation: never promote candidate values or manual baselines to accepted history.
 const idPattern=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const exactM3=value=>{
@@ -404,7 +405,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     return lastSnapshot?.schedule_source==='live'&&Object.hasOwn(reasons,lastSnapshot.schedule.state)?reasons[lastSnapshot.schedule.state]:t('Betriebsstatus nicht verfügbar.','Acquisition status unavailable.');
   };
   const scheduleStatus=node('section',undefined,'schedule-status');scheduleStatus.setAttribute('aria-label',t('Nächste Messung','Next reading'));
-  const scheduleHeading=node('h3',t('Nächste Messung','Next reading'));
+  const scheduleHeading=node('h3',t('Nächste Messung','Next reading'),'icon-heading');scheduleHeading.prepend(uiIcon('schedule'));
   const scheduleState=node('p','', 'schedule-state');scheduleState.setAttribute('aria-live','polite');
   const scheduleTime=node('p','', 'muted small schedule-time');
   scheduleStatus.append(scheduleHeading,scheduleState,scheduleTime);
@@ -487,7 +488,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
   }
   function badge(a){
     const kind=statusKind(a),el=node('span',undefined,'history-status is-'+kind);
-    const icon=node('span',kind==='confirmed'?'✓':kind==='diagnostic'?'!':kind==='error'?'×':'–','status-icon');icon.setAttribute('aria-hidden','true');
+    const icon=uiIcon(kind==='confirmed'?'confirmed':kind==='diagnostic'&&a?.optical_hint_m3!==null?'optical-hint':kind==='neutral'?'unknown':'warning',{className:'status-icon',size:14});
     el.append(icon,attemptLabel(a));return el;
   }
   function imageFigure(attempt,kind,showHeading=true){
@@ -570,8 +571,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
     else readoutActions.append(node('p',t('Noch keine bestätigte Messung','No confirmed reading yet'),'readout empty'));
     manualButton=control(t('Jetzt Messwert aktualisieren','Update reading now'),()=>requestNow());manualButton.className='primary reading-update';
     const iconSlot=node('span',undefined,'reading-action-icon');iconSlot.setAttribute('aria-hidden','true');
-    const svg=document.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('class','reading-reload-icon');svg.setAttribute('fill','none');svg.setAttribute('stroke','currentColor');svg.setAttribute('stroke-width','2');svg.setAttribute('stroke-linecap','round');svg.setAttribute('stroke-linejoin','round');
-    const reload=document.createElementNS('http://www.w3.org/2000/svg','path');reload.setAttribute('d','M20 11a8 8 0 1 0-2 6M20 4v7h-7');svg.append(reload);
+    const svg=uiIcon('measure',{className:'reading-reload-icon',size:14});
     iconSlot.append(svg,node('span',undefined,'reading-spinner'));manualButton.prepend(iconSlot);
     const action=node('div',undefined,'reading-now');action.append(manualButton);
     updateManualButton();
@@ -616,7 +616,7 @@ export function readingPanel({meterId,language='en',history=false,request,resour
       const duration=a.duration_ms===null?'':t(' (Dauer ',' (Duration ')+a.duration_ms+' ms)';
       const mark=node('p',undefined,confirmed?'reading-success is-confirmed':'attempt-status current-attempt-note');
       const badgeLabel=node('span',undefined,'history-status is-'+kind);
-      const icon=node('span',kind==='confirmed'?'✓':kind==='diagnostic'?'!':kind==='error'?'×':'–','status-icon');icon.setAttribute('aria-hidden','true');
+      const icon=uiIcon(kind==='confirmed'?'confirmed':kind==='diagnostic'&&a?.optical_hint_m3!==null?'optical-hint':kind==='neutral'?'unknown':'warning',{className:'status-icon',size:14});
       badgeLabel.append(icon,label+duration);mark.append(badgeLabel);
       if(a.status!=='accepted')mark.append(node('span',reasonText(a.reason,language),'current-attempt-reason'));
       if(!confirmed&&r)mark.append(node('span',t('Letzte bestätigte Messung unverändert','Last confirmed reading unchanged'),'current-attempt-reason'));

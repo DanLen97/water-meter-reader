@@ -13,12 +13,14 @@ async function withPanel({language='en',history=false,reading=snapshot(hint,hint
   const prefix=ingress?'/api/hassio_ingress/synthetic-reading':'',requests=[];let current=reading,model=modelStatus,currentHistory=historyData??{meter_id:meter,readings:[accepted],attempts:[hint,failed]},currentSeries=seriesData??{meter_id:meter,points:[]},seriesDelayMs=seriesDelay;
   const script=await fs.readFile(path.join(__dirname,'../../web/reading-history.mjs'));
   const chartScript=await fs.readFile(path.join(__dirname,'../../web/reading-chart.mjs'));
+  const iconScript=await fs.readFile(path.join(__dirname,'../../web/ui-icons.mjs'));
   const recognitionScript=await fs.readFile(path.join(__dirname,'../../web/recognition-diagnostic.mjs'));
   const style=await fs.readFile(path.join(__dirname,'../../web/styles.css'));
   const server=http.createServer((req,res)=>{
     const url=new URL(req.url,'http://localhost');requests.push({path:url.pathname,method:req.method,body:null});
     const local=url.pathname.slice(prefix.length);
     if(!url.pathname.startsWith(prefix+'/')){res.writeHead(404);return res.end();}
+    if(local==='/ui-icons.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(iconScript);}
     if(local==='/reading-chart.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(chartScript);}
     if(local==='/reading-history.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(script);}
     if(local==='/recognition-diagnostic.mjs'){res.writeHead(200,{'Content-Type':'text/javascript'});return res.end(recognitionScript);}

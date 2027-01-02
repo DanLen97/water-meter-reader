@@ -53,7 +53,7 @@ if mode=="direct":
 
 assert mode in ("create","restart")
 for path in ("/","/app.js","/styles.css","/calibration-geometry.mjs",
-             "/recognition-diagnostic.mjs","/reading-history.mjs","/attempt-evidence.mjs","/reading-chart.mjs","/healthz"):
+             "/recognition-diagnostic.mjs","/reading-history.mjs","/attempt-evidence.mjs","/reading-chart.mjs","/ui-icons.mjs","/healthz"):
     code,body,h=request(path)
     assert code==200,(path,code)
     assert "frame-ancestors 'self'" in h["Content-Security-Policy"]

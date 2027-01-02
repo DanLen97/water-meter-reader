@@ -220,7 +220,7 @@ async function fixture(options={}) {
       if(mismatchDetail&&meter){mismatchDetail=false;return reply(200,{...meter,id:"33333333-3333-4333-8333-333333333333"});}
       return meter?reply(200,meter):reply(404,{error:"not_found"});
     }
-    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/recognition-diagnostic.mjs":"recognition-diagnostic.mjs","/reading-history.mjs":"reading-history.mjs","/reading-chart.mjs":"reading-chart.mjs","/learning.mjs":"learning.mjs","/styles.css":"styles.css"};
+    const assets={"/":"index.html","/index.html":"index.html","/app.js":"app.js","/calibration-geometry.mjs":"calibration-geometry.mjs","/recognition-diagnostic.mjs":"recognition-diagnostic.mjs","/reading-history.mjs":"reading-history.mjs","/reading-chart.mjs":"reading-chart.mjs","/ui-icons.mjs":"ui-icons.mjs","/learning.mjs":"learning.mjs","/styles.css":"styles.css"};
     const asset=assets[url.pathname];
     if(asset){try {const data=await fs.readFile(path.join(web,asset));res.writeHead(200,{"Content-Type":/\.m?js$/.test(asset)?"text/javascript":asset.endsWith(".css")?"text/css":"text/html"});return res.end(data);}catch{return reply(404,{error:"asset_not_found"});}}
     reply(404,{error:"not_found"});
@@ -1767,8 +1767,8 @@ test('approved marine theme, mark and favicon are legible at small dimensions in
     for(const mode of ['light','dark']){
       await page.emulateMedia({colorScheme:mode});
       assert.equal(await page.locator('html').getAttribute('data-theme'),mode);
-      const shape=await logo.evaluate(svg=>({width:svg.getBoundingClientRect().width,ink:getComputedStyle(svg.querySelector('.logo-ink')).fill,accent:getComputedStyle(svg.querySelector('.logo-accent-stroke')).stroke}));
-      assert.equal(shape.width,24);assert.equal(shape.ink,mode==='dark'?'rgb(231, 239, 248)':'rgb(21, 61, 72)');assert.notEqual(shape.accent,shape.ink);
+      const shape=await logo.evaluate(svg=>({width:svg.getBoundingClientRect().width,name:svg.getAttribute('data-icon'),strokes:[...svg.children].map(path=>getComputedStyle(path).stroke),fills:[...svg.children].map(path=>getComputedStyle(path).fill)}));
+      assert.equal(shape.width,24);assert.equal(shape.name,'meter');assert(shape.strokes.length>0&&shape.strokes.every(x=>x===(mode==='dark'?'rgb(128, 180, 244)':'rgb(36, 86, 154)')));assert(shape.fills.every(x=>x==='none'),'monochrome outline logo');
       const decoded=await page.locator('link[rel=icon]').evaluate(async link=>{const img=new Image();img.src=link.href;await img.decode();const canvas=document.createElement('canvas');canvas.width=16;canvas.height=16;const ctx=canvas.getContext('2d');ctx.drawImage(img,0,0,16,16);return {pixels:Array.from(ctx.getImageData(0,0,16,16).data).filter((value,i)=>i%4===3&&value>0).length,data:canvas.toDataURL('image/png')};});
       assert(decoded.pixels>25&&decoded.pixels<245,'16px icon must render a visible, non-solid mark');
       if(process.env.WMR_REDESIGN_SCREENSHOTS){await page.screenshot({path:`${process.env.WMR_REDESIGN_SCREENSHOTS}/workspace-${mode}-mobile.png`});await logo.screenshot({path:`${process.env.WMR_REDESIGN_SCREENSHOTS}/logo-${mode}-24.png`});await fs.writeFile(`${process.env.WMR_REDESIGN_SCREENSHOTS}/favicon-${mode}-16.png`,Buffer.from(decoded.data.split(',')[1],'base64'));}
@@ -2380,4 +2380,24 @@ test('portable confirmation retains busy fence and uncertain Escape reloads mete
     assert(await submit.isDisabled());await page.keyboard.press('Escape');await dialog.waitFor({state:'detached'});await page.getByRole('heading',{name:initial.name,exact:true}).waitFor();
     assert(requests.filter(r=>r.path==='/api/v1/meters'&&r.method==='GET').length>before);assert.equal(calls.filter(c=>c.path.endsWith('/import')).length,1);
   },{portable,portableHold:()=>{entered();return gate;},portableCommitError:true,ingress:true});}finally{release();}
+});
+
+// The supplied icon set is local, accessible, and independent of app state.
+test('shared Water Meter icons retain navigation text, currentColor and accessible hidden semantics',async()=>{
+  for(const width of [1440,320])await withPage(width,'en-US',async({page,calls,manualCalls})=>{
+    const toolbar=page.getByRole('tablist',{name:'Meter view'});
+    await toolbar.waitFor();
+    const icons=await toolbar.locator('svg[data-icon]').evaluateAll(nodes=>nodes.map(n=>[n.getAttribute('data-icon'),n.getAttribute('aria-hidden'),n.getAttribute('stroke')]));
+    assert.deepEqual(icons.map(x=>x[0]),['overview','configuration','history','learning']);
+    assert(icons.every(x=>x[1]==='true'&&x[2]==='currentColor'));
+    await page.getByRole('tab',{name:'Overview',exact:true}).waitFor();
+    assert(await page.locator('.reading-update svg[data-icon="measure"]').isVisible());
+    await page.getByRole('tab',{name:'Configuration',exact:true}).click();
+    await page.getByRole('button',{name:'1 Image source',exact:true}).waitFor();
+    assert.equal(await page.locator('.stepper svg[data-icon]').count(),0,'configuration steps remain text-only');
+    assert.equal(await page.locator('.meter-nav svg[data-icon], .rail-footer svg[data-icon], .mobile-settings svg[data-icon]').count(),0,'side navigation remains text-only');
+    await page.getByRole('tab',{name:'History',exact:true}).click();
+    await page.getByRole('tab',{name:'Overview',exact:true}).click();
+    assert.equal(calls.length+manualCalls.length,0);
+  },{ingress:true,acquisitionEnabled:true});
 });

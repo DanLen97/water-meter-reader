@@ -45,7 +45,7 @@ async function withHeader({ingress=false,width=1200,locale='en-US',clock=false,l
     if(route===`/api/v1/meters/${id}/learning/status`&&config)return reply(200,{meter_id:id,enabled:false,revision:0,pending_count:0,usage:{meter_count:0,max_meter_count:200,total_image_bytes:0,max_total_image_bytes:67108864,full:false}});
     if(route==='/api/v1/sources')return reply(200,{sources:[{id:sourceId,name:'Synthetic camera',url:'http://192.168.10.7/snapshot.jpg',has_credentials:false,revision:0}]});
     const asset=route==='/'?'index.html':route.slice(1);
-    if(['index.html','app.js','styles.css','calibration-geometry.mjs','reading-history.mjs','reading-chart.mjs','recognition-diagnostic.mjs','learning.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
+    if(['index.html','app.js','styles.css','calibration-geometry.mjs','reading-history.mjs','reading-chart.mjs','ui-icons.mjs','recognition-diagnostic.mjs','learning.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
     return reply(404,{error:'not found'});
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));

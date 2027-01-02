@@ -40,6 +40,7 @@
 !web/reading-history.mjs
 !web/attempt-evidence.mjs
 !web/reading-chart.mjs
+!web/ui-icons.mjs
 !reader/wheel_phase.py
 !reader/wheel_phase_calibration.py
 !reader/phase_carry.py
