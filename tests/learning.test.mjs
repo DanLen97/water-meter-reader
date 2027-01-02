@@ -1,7 +1,7 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {createHash} from 'node:crypto';
-import {canonicalLearningValue,parseLearningExample,parseLearningStatus,previewSha256Fallback,partialMaskComplete,learningPrefill} from '../web/learning.mjs';
+import {canonicalLearningValue,parseLearningExample,parseLearningStatus,previewSha256Fallback,partialMaskComplete,learningPrefill,learningCandidates} from '../web/learning.mjs';
 const meter='11111111-1111-4111-8111-111111111111',id='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
 const example={id,status:'pending',revision:0,attempt_status:'rejected',attempt_reason:'unresolved_region',attempt_completed_at_ms:1798636800000,sha256:'a'.repeat(64),width:640,height:96,suggested_raw_m3:'12.3',label_m3:null,resolution_m3:'0.001'};
 const snapshot={meter_id:meter,enabled:false,revision:0,pending_count:1,usage:{meter_count:1,max_meter_count:200,total_image_bytes:12000,max_total_image_bytes:67108864,full:false},examples:[example]};
@@ -98,4 +98,15 @@ test('learning status schedule is bounded and complete',()=>{
   const schedule={schedule_cron:'*/30 4-21 * * *',schedule_timezone:'Europe/Vienna',schedule_next_local:'2027-01-02T04:00+01:00'};
   assert.deepEqual(parseLearningStatus({...snapshot,...schedule},meter,{examples:true}),{...snapshot,...schedule});
   for(const bad of [{schedule_cron:'0 6 * * *'},{...schedule,schedule_timezone:'../etc/passwd'},{...schedule,schedule_next_local:'junk'},{...schedule,schedule_cron:'<script>'}])assert.throws(()=>parseLearningStatus({...snapshot,...bad},meter));
+});
+
+test('possible optical completions preserve known places and meter resolution, bound suggestions',()=>{
+  const ex={...example,suggested_raw_m3:null,suggested_display:'00123.4?5',previous_raw_m3:'123.415'};
+  assert.deepEqual(learningCandidates(ex),['00123.415','00123.405','00123.425','00123.435','00123.445']);
+  assert.deepEqual(learningCandidates({...ex,suggested_display:'012.3?',previous_raw_m3:null,resolution_m3:'0.05'}),['012.30','012.35']);
+  assert.deepEqual(learningCandidates({...ex,suggested_display:'012.??',previous_raw_m3:null}),[]);
+  assert.equal(learningCandidates({...ex,suggested_display:'012.??',previous_raw_m3:'12.15'}).length,5);
+  assert.deepEqual(learningCandidates({...ex,suggested_display:'012.???'}),[]);
+  assert.deepEqual(learningCandidates({...ex,suggested_raw_m3:'123.415'}),[]);
+  assert.deepEqual(learningCandidates({...ex,label_m3:'123.415'}),[]);
 });

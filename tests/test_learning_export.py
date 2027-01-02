@@ -20,7 +20,7 @@ from reader.images import verify_jpeg
 from reader.learning_export import export_learning
 import reader.learning_export as exporting
 from reader.learning_store import canonical, create_learning_tables
-from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_ROLLER_POLICY
+from reader.operational_identity import V2_OPERATIONAL_POLICY,V2_ROLLER_POLICY,R3_SINGLE_POLICY_ID
 from reader.store import SEED_ID, Store
 
 
@@ -253,7 +253,7 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
         self.store.create(METER,"Synthetic meter",None)
         self.store.create(OTHER,"Synthetic unrelated",None)
 
-    def insert_burst(self, *, meter=METER, status="accepted", expected=3, retained=3, shadow=False, raw=False):
+    def insert_burst(self, *, meter=METER, status="accepted", expected=3, retained=3, shadow=False, raw=False, direct_r3=False):
         from reader.v3_shadow_r3 import EVIDENCE_SCHEMA,MODEL_ID,RECIPE_ID
         from reader.learning_burst import parse_burst
         obs=str(uuid4());image=jpeg("red");ids=[]
@@ -263,7 +263,7 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
             "dials":[],"resolution_m3":"0.001","weights_ml":[{"id":f"w{i}","weight_ml":str(10**(10-i))} for i in range(8)]}
         clock=lambda i:{"utc_ms":1730350000000+1000*i,"monotonic_ms":1000+1000*i,"verified":True}
         reason="coherent_complete_burst" if status=="accepted" else "capture_timeout"
-        policy_id=V2_OPERATIONAL_POLICY.policy_id if status=="accepted" else None
+        policy_id=(R3_SINGLE_POLICY_ID if direct_r3 else V2_OPERATIONAL_POLICY.policy_id) if status=="accepted" else None
         parent={"schema_version":2,"meter_id":meter,"observation_id":obs,"expected_count":expected,"actual_count":retained,
             "calibration_revision":"a"*64,"acquisition_revision":"b"*64,"reference_digest":self.ref.digest,
             "geometry_revision":3,"config_revision":4,"source_revision":1,"started":clock(0),"completed":clock(retained+1),
@@ -331,6 +331,28 @@ class ExportTests(unittest.IsolatedAsyncioTestCase):
         with zipfile.ZipFile(io.BytesIO(await self.body(self.export()))) as archive:
             self.assertEqual(set(archive.namelist()),{"manifest.jsonl",f"images/{ids[0]}.jpg",f"images/{legacy}.jpg"})
             self.assertTrue(all(json.loads(line)['schema_version']==1 for line in archive.read('manifest.jsonl').splitlines()))
+
+    async def test_direct_r3_both_exports_preserve_confirmed_evidence(self):
+        self.burst_store()
+        ids,parent,_,image,geom=self.insert_burst(direct_r3=True,expected=2,retained=2)
+        with zipfile.ZipFile(io.BytesIO(await self.body(self.export_bursts()))) as archive:
+            item=json.loads(archive.read("manifest.jsonl"))
+            self.assertEqual(item["burst"],parent)
+            self.assertEqual(item["geometry"],geom)
+            self.assertEqual([frame["sha256"] for frame in item["frames"]],[image.digest]*2)
+            self.assertEqual([frame["revision"] for frame in item["frames"]],[2,2])
+            for identity in ids:self.assertEqual(archive.read(f"images/{identity}.jpg"),image.data)
+        with zipfile.ZipFile(io.BytesIO(await self.body(self.export()))) as archive:
+            item=json.loads(archive.read("manifest.jsonl"))
+            self.assertEqual(item["operational_policy_id"],R3_SINGLE_POLICY_ID)
+            self.assertEqual(item["revision"],2)
+            self.assertEqual(item["sha256"],image.digest)
+            self.assertEqual(archive.read(f"images/{ids[0]}.jpg"),image.data)
+        with self.store.connect() as db:
+            db.execute("UPDATE learning_examples SET provenance='unrecognized-policy' WHERE id=?",(ids[0],))
+        for export in (self.export,self.export_bursts):
+            with self.assertRaises(HTTPException) as failure:export()
+            self.assertEqual(failure.exception.status_code,503)
 
     async def test_failed_partial_capture_and_explicit_deleted_gap(self):
         self.burst_store();ids,parent,_,_,_=self.insert_burst(status="failed",expected=3,retained=2)
