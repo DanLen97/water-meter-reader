@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.10.1 (experimental)
+
+- Polish the existing dashboard, responsive navigation, history chart and training review layout without changing application behavior.
+
 ## 0.10.0 (experimental)
 
 - Show retained R3 image transformation pipeline; publish and display physical raw readings only with explicit reset semantics.
