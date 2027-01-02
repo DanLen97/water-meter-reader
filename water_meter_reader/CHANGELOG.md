@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.11.0 (experimental)
+
+- Use supplied monochrome icons, simplify training review and capture ZIP export, and fix approved R3 provenance validation.
+
 ## 0.10.1 (experimental)
 
 - Polish the existing dashboard, responsive navigation, history chart and training review layout without changing application behavior.

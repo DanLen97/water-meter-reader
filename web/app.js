@@ -5,6 +5,7 @@ import {orientationFrame,reprojectGeometry,pointFromClient,calibrationView,moveR
 import {recognitionDiagnostic} from "./recognition-diagnostic.mjs";
 import {readingPanel,resumeReview} from "./reading-history.mjs";
 import {learningBadge,watchLearningBadge,learningPanel,learningSettings} from "./learning.mjs";
+import {uiIcon} from "./ui-icons.mjs";
 
 // The module's directory is the authenticated ingress mount (or "/" standalone).
 // Only resolve internal, app-owned API route strings; never use forwarded headers,
@@ -17,7 +18,7 @@ function appUrl(path){
   return url.href;
 }
 const intentHeaders=method=>method==="GET"||method==="HEAD"?{}:{"X-WMR-Intent":"same-origin"};
-const APP_VERSION = '0.10.1';
+const APP_VERSION = '0.11.0';
 const API = "/api/v1/meters";
 const maxMillilitres = 9223372036854775807n;
 const header = document.querySelector("#header");
@@ -179,13 +180,7 @@ function setLanguage(value) {
 function toggleTheme() {
   theme=theme === "dark" ? "light":"dark";preferences.set("theme",theme);render();
 }
-function brandMark(){
-  const svg=svgElement("svg",{viewBox:"0 0 64 64",width:"28",height:"28","aria-hidden":"true",focusable:"false",class:"brand-mark"});
-  svg.append(svgElement("path",{class:"logo-ink-stroke",fill:"none","stroke-width":7,"stroke-linecap":"square",d:"M10 43a26 26 0 1 1 44 0"}),
-    svgElement("path",{class:"logo-ink",d:"m43 16-15 17 5 5 17-17Z"}),
-    svgElement("path",{class:"logo-accent-stroke",fill:"none","stroke-width":7,"stroke-linecap":"square","stroke-linejoin":"round",d:"M5 51c9.5 0 9.5-6 19-6s10 6 19 6 9.5-6 16-6"}));
-  return svg;
-}
+function brandMark(){return uiIcon("meter",{size:28,className:"brand-mark"});}
 function renderHeader() {
   document.documentElement.lang=language;document.documentElement.dataset.theme=theme;
   const locale=element("select",{"aria-label":t("Sprache","Language"),onChange:event=>setLanguage(event.target.value)},
@@ -568,15 +563,11 @@ async function finishImportedWizard(draft,desired){
 function meterMenu(meter){
   const pop=element("div",{className:"meter-menu-panel",hidden:""});pop.hidden=true;
   const trigger=button("⋯",()=>{const wasOpen=!pop.hidden;for(const panel of workspace.querySelectorAll(".meter-menu-panel"))panel.hidden=true;for(const b of workspace.querySelectorAll(".meter-menu-trigger"))b.setAttribute("aria-expanded","false");pop.hidden=wasOpen;trigger.setAttribute("aria-expanded",String(!wasOpen));},{className:"meter-menu-trigger","aria-label":t("Zähleraktionen: ","Meter actions: ")+meter.name,"aria-expanded":"false","data-meter-id":meter.id,disabled:state.mutation});
-  const choice=(label,kind,cls)=>button(label,()=>{pop.hidden=true;trigger.setAttribute("aria-expanded","false");openMeterAction(meter,kind);},{className:cls});
+  const choice=(label,kind,cls)=>button([uiIcon(kind==="edit"?"configuration":kind,{className:"menu-action-icon"}),label],()=>{pop.hidden=true;trigger.setAttribute("aria-expanded","false");openMeterAction(meter,kind);},{className:cls});
   pop.append(choice(t("Umbenennen","Rename"),"rename"),choice(t("Konfiguration bearbeiten","Edit configuration"),"edit"),button(t("Konfiguration exportieren","Export configuration"),()=>{pop.hidden=true;trigger.setAttribute("aria-expanded","false");exportPortable(meter);}));if(meter.acquisition_enabled!==null)pop.append(choice(meter.acquisition_enabled?t("Pausieren","Pause"):t("Fortsetzen","Resume"),meter.acquisition_enabled?"pause":"resume"));pop.append(choice(t("Löschen","Delete"),"delete","danger"));
   const menu=element("div",{className:"meter-menu"},trigger,pop);menu.addEventListener("keydown",event=>{if(event.key==="Escape"&&!pop.hidden){pop.hidden=true;trigger.setAttribute("aria-expanded","false");trigger.focus();}});return menu;
 }
-function meterHeaderIcon(kind){
-  const paths={rename:["M13.5 6.5 17.5 10.5","M5 19l4.8-1 10-10a2.1 2.1 0 0 0-3-3l-10 10L5 19Z"],pause:["M9 5v14","M15 5v14"],resume:["M8 5l12 7-12 7V5Z"],delete:["M4 7h16","M9 7V4h6v3","M6 7l1 13h10l1-13","M10 10v7m4-7v7"],refresh:["M20 5v5h-5","M20 10a8 8 0 0 0-14-4","M4 19v-5h5","M4 14a8 8 0 0 0 14 4"],unknown:["M9 8a3 3 0 0 1 6 0c0 3-3 3-3 6","M12 18h.01"]};
-  return svgElement("svg",{class:"meter-header-icon",viewBox:"0 0 24 24",width:16,height:16,fill:"none",stroke:"currentColor","stroke-width":1.8,"stroke-linecap":"round","stroke-linejoin":"round","aria-hidden":"true",focusable:"false"},
-    ...(paths[kind]??paths.unknown).map(d=>svgElement("path",{d})));
-}
+function meterHeaderIcon(kind){return uiIcon(kind,{className:"meter-header-icon"});}
 function meterTitleActions(meter){
   const run=kind=>{
     if(state.page!=="meter"||state.selectedId!==meter.id||state.record?.id!==meter.id)return;
@@ -2104,7 +2095,7 @@ async function confirmGeometry(record,entry){
 function geometryReview(entry,wizard,record){
   const frame=currentFrame(entry),padding=geometryInPadding(entry.geometry,frame);const valid=completeGeometryValid(entry.geometry,frame),dirty=entry.dirty&&(entry.dirty.reference||entry.dirty.digits||entry.dirty.dials||entry.dirty.static_anchors);
   return element("div",{className:"section geometry-review"},
-    element("h2",{},t("Kalibrierung prüfen","Review calibration")),
+    element("h2",{className:"icon-heading"},uiIcon("calibration",{size:20}),t("Kalibrierung prüfen","Review calibration")),
     canvasGeometry(entry),paragraph(padding?t("Bereiche im leeren Rotationsrand verschieben. Alle Bereiche müssen vollständig im Originalbild liegen.","Move regions out of blank rotation padding. Every region must lie inside the original image."):valid?t("Prüfe alle Ziffern- und Zeigerbereiche im Referenzbild.","Review every digit and dial region in the reference image."):
       t("Geometrie unvollständig oder ungültig. Ziffern und Zeiger müssen aufeinanderfolgende Stellen ohne Überlappung im Originalbild haben.","Geometry is incomplete or invalid. Digits and dials must have consecutive places without overlap inside the original image."),"muted small"),
     staticAnchorPanel(entry,wizard,record),
@@ -2185,7 +2176,7 @@ function detailView() {
   const dataRefresh=state.tab==="overview"||state.tab==="history"?meterDataRefresh(record,state.tab):null;
   return element("div",{className:"detail meter-detail"},
     element("header",{className:"detail-head meter-title-head"},element("div",{className:"meter-title"},element("div",{className:"meter-title-line"},element("h1",{},record.name),dataRefresh?.control),paragraph(meterStatus(record),record.acquisition_enabled===true?"meter-active":"")),meterTitleActions(record)),
-    element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button(label,()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
+    element("div",{className:"tabs",role:"tablist","aria-label":t("Zähleransicht","Meter view")},tabs.map(([key,label])=>button([uiIcon(key==="config"?"configuration":key,{size:20,className:"tab-icon"}),element("span",{className:"tab-label"},label)],()=>selectTab(key,true),{id:"tab-"+key,role:"tab","aria-controls":"meter-panel","aria-selected":String(state.tab===key),tabindex:state.tab===key?"0":"-1",disabled:state.mutation,onKeyDown:event=>tabKey(event,tabs,key)}))),
     element("div",{id:"meter-panel",role:"tabpanel",tabindex:"0","aria-labelledby":"tab-"+state.tab},state.tab==="overview"?overviewView(record,dataRefresh?.options):state.tab==="history"?historyView(record,dataRefresh?.options):state.tab==="learning"?learningPanel({meterId:record.id,language,resourceUrl:appUrl,badge,isCurrent:()=>state.page==="meter"&&state.record?.id===record.id&&state.tab==="learning",onSettings:()=>openLearningSettings()}):configView(record)));
 }
 function openWizard(routeMode="push",fromRoute=false){
@@ -2386,7 +2377,7 @@ function integrationView() {
       element('section',{className:'section'},element('h2',{},t('Gespeicherter Status','Stored status')),element('p',{className:'readout-label'},locale),
         paragraph(t('Der Status zeigt die letzte bekannte Übermittlung, keine dauerhafte Verbindung.','Status reflects the last known delivery, not a continuous connection.'),'muted small'),
         r.cleanup_pending?paragraph(t('Ausstehende Bereinigung: ','Pending cleanup items: ')+r.cleanup_pending,'notice'):null),
-      element('section',{className:'section'},element('h2',{},t('MQTT-Broker','MQTT broker')),
+      element('section',{className:'section'},element('h2',{className:'icon-heading'},uiIcon('mqtt',{size:20}),t('MQTT-Broker','MQTT broker')),
         field(t('MQTT-Broker-URL','MQTT broker URL'),'ha-url',d.url,v=>{d.url=v;if((v.trim()?brokerUrl(v.trim()):null)!==r.url)disarm();},{disabled:locked,maxlength:256,placeholder:'mqtt://192.168.1.20',autocomplete:'off',spellcheck:'false'}),
         paragraph(t('Private IP-Adresse mit mqtt:// oder mqtts://, optional Port. Kein Pfad, Hostname oder Zugangsdaten in der URL. mqtt:// ist unverschlüsselt; mqtts:// prüft das Zertifikat für die IP-Adresse.','Private IP address with mqtt:// or mqtts:// and optional port. No path, hostname or credentials in the URL. mqtt:// is unencrypted; mqtts:// verifies the certificate for the IP address.'),'muted small'),
         element('div',{className:'field'},element('label',{for:'ha-credentials'},t('Anmeldedaten','Credentials')),credentials),

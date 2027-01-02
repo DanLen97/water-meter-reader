@@ -414,6 +414,10 @@ def create_app(database: Path | str | None = None, *, web_dir: Path | None = Non
     def reading_chart_javascript():
         return asset("reading-chart.mjs","application/javascript")
 
+    @app.get("/ui-icons.mjs")
+    def ui_icons_javascript():
+        return asset("ui-icons.mjs","application/javascript")
+
     @app.get("/learning.mjs")
     def learning_javascript():
         return asset("learning.mjs","application/javascript")

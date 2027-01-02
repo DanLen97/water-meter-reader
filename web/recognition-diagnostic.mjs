@@ -1,3 +1,4 @@
+import {uiIcon} from './ui-icons.mjs';
 // A diagnostic presentation only. Never derives a complete reading or mutates a meter.
 const reasonLabels={
   window_geometry_invalid:['Ungültige Fenstergeometrie','Invalid window geometry'],
@@ -182,8 +183,7 @@ export function recognitionDiagnostic({config,language='en',eligible=false,reque
   panel.append(field,statusFrame,node('p',t('Dieser Referenzbildtest ist nur eine Diagnose. Er übernimmt keine Messwerte und veröffentlicht nichts an Home Assistant.','This saved-reference test is diagnostic only. It accepts no reading and publishes nothing to Home Assistant.'),'muted small'),button,outcome);
   function opticalStatus(label,kind){
     const row=node('strong',undefined,'optical-'+kind);
-    const icon=node('span',kind==='success'?'✓':kind==='uncertain'?'△':'×','optical-status-icon');
-    icon.setAttribute('aria-hidden','true');
+    const icon=uiIcon(kind==='success'?'optical-hint':'warning',{size:14,className:'optical-status-icon'});
     row.append(icon,node('span',label));return row;
   }
   let pending=false,blocked=false,metadata=null,statusLoading=true,legacy=false;

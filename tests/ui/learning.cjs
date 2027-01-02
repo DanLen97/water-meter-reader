@@ -28,7 +28,7 @@ function zipFile(content){
   const end=Buffer.alloc(22);end.writeUInt32LE(0x06054b50,0);end.writeUInt16LE(1,8);end.writeUInt16LE(1,10);end.writeUInt32LE(central.length+name.length,12);end.writeUInt32LE(local.length+name.length+data.length,16);
   return Buffer.concat([local,name,data,central,name,end]);
 }
-async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false,previewMode='missing',previewDelay=0,maskDemo=false,noWebCrypto=false,fallbackDemo=false,burstDemo=false},run){
+async function withPage({language='en',width=1200,ingress=false,seeded=false,deep='',clock=false,full=false,wrongImage=false,exif=false,swappedMetadata=false,previewMode='missing',previewDelay=0,listDelayAfterMutation=0,maskDemo=false,noWebCrypto=false,fallbackDemo=false,burstDemo=false,burstExportStatus=200},run){
   const prefix=ingress?'/api/hassio_ingress/synthetic-learning':'';
   const original=exif?exifRotated(jpeg):jpeg,originalDigest=createHash('sha256').update(original).digest('hex');
   const widthMeta=exif||swappedMetadata?96:640,heightMeta=exif||swappedMetadata?640:96;
@@ -62,9 +62,9 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
       if(tail==='/reading-series')return reply(200,{meter_id:id,points:[]});
       if(req.method==='GET'){
         if(tail==='/learning/status')return reply(200,snapshot(id,false));
-        if(tail==='/learning')return reply(200,invalidList?{...snapshot(id,true),meter_id:other}:snapshot(id,true));
+        if(tail==='/learning'){if(listDelayAfterMutation&&mutations.length)await new Promise(resolve=>setTimeout(resolve,listDelayAfterMutation));return reply(200,invalidList?{...snapshot(id,true),meter_id:other}:snapshot(id,true));}
         if(tail==='/learning/export'){zipExports++;const bytes=zipFile(JSON.stringify({examples:s.examples.filter(e=>e.status==='confirmed').map(({id,revision})=>({id,revision}))}));res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="water-meter-learning.zip"'});return res.end(bytes);}
-        if(tail==='/learning/export-bursts'){burstExports++;const bytes=zipFile(JSON.stringify({examples:s.examples.filter(e=>Object.hasOwn(e,'burst_index')).map(({id,status,label_m3,burst_index})=>({id,status,label_m3,burst_index}))}));res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="water-meter-learning-bursts.zip"'});return res.end(bytes);}
+        if(tail==='/learning/export-bursts'){burstExports++;if(burstExportStatus!==200)return reply(burstExportStatus,{});const bytes=zipFile(JSON.stringify({examples:s.examples.filter(e=>Object.hasOwn(e,'burst_index')).map(({id,status,label_m3,burst_index})=>({id,status,label_m3,burst_index}))}));res.writeHead(200,{'Content-Type':'application/zip','Content-Disposition':'attachment; filename="water-meter-learning-bursts.zip"'});return res.end(bytes);}
         const preview=/^\/learning\/examples\/([^/]+)\/preview$/.exec(tail);
         if(preview&&s.examples.some(e=>e.id===preview[1])&&previewMode!=='missing'){
           if(previewDelay)await new Promise(resolve=>setTimeout(resolve,previewDelay));
@@ -95,7 +95,7 @@ async function withPage({language='en',width=1200,ingress=false,seeded=false,dee
       return reply(404,{});
     }
     const asset=route==='/'?'index.html':route.slice(1);
-    if(['index.html','app.js','styles.css','calibration-geometry.mjs','recognition-diagnostic.mjs','reading-history.mjs','reading-chart.mjs','learning.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
+    if(['index.html','app.js','styles.css','calibration-geometry.mjs','recognition-diagnostic.mjs','reading-history.mjs','reading-chart.mjs','ui-icons.mjs','learning.mjs'].includes(asset)){res.writeHead(200,{'Content-Type':asset.endsWith('.html')?'text/html':asset.endsWith('.css')?'text/css':'text/javascript'});return res.end(await fs.readFile(path.join(web,asset)));}
     reply(404,{});
   });
   await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));let browser;
@@ -142,7 +142,7 @@ test('editable cron and timezone, explicit save, next occurrence and invalid set
     assert.equal(states.get(meter).enabled,false);assert.equal(await cron.inputValue(),'0 6-20 * * *');
   });
 });
-test('label actual original image, correct previous label, uncertainty, filters, ZIP without auto-delete and explicit delete',async()=>{
+test('label actual original image, correct previous label, uncertainty, filters, legacy export unavailable and explicit delete',async()=>{
   await withPage({seeded:true,deep:'#/meter/'+meter+'/learning'},async({page,states,requests,mutations,exports})=>{
     await page.getByText('Training data collection disabled. Saved images remain available.',{exact:false}).waitFor();assert.equal(await badge(page).textContent(),'2');
     assert.equal(requests.filter(x=>x.route.endsWith('/image')).length,0);
@@ -161,8 +161,8 @@ test('label actual original image, correct previous label, uncertainty, filters,
     await input.fill('12.346');await page.getByRole('button',{name:'Save label'}).click();await page.waitForFunction(()=>document.querySelector('.learning-example-list').textContent.includes('12.346'));
     assert.equal(states.get(meter).examples[0].label_m3,'12.346');
     const before=mutations.length,count=states.get(meter).examples.length;
-    const download=page.waitForEvent('download');await page.getByRole('button',{name:'Download confirmed images (ZIP)'}).click();assert.equal((await download).suggestedFilename(),'water-meter-learning.zip');
-    await page.getByText('ZIP download started. All training images remain stored.',{exact:true}).waitFor();assert.equal(exports(),1);assert.equal(mutations.length,before);assert.equal(states.get(meter).examples.length,count);
+    assert(await page.getByRole('button',{name:'Download captures (ZIP)',exact:true}).isDisabled());
+    assert.equal(exports(),0);assert.equal(mutations.length,before);assert.equal(states.get(meter).examples.length,count);
     await page.getByLabel('Filter training images').selectOption('uncertain');await page.locator('.learning-example-row').first().click();await page.getByRole('button',{name:'Delete image',exact:true}).click();
     await page.getByRole('dialog').getByRole('button',{name:'Cancel'}).click();assert.equal(mutations.length,before);
     await page.getByRole('button',{name:'Delete image',exact:true}).click();await page.getByRole('dialog').getByRole('button',{name:'Delete permanently'}).click();
@@ -177,12 +177,12 @@ test('all-photo cleanup confirms exact snapshot regardless of filter, conflicts 
     const filter=page.getByLabel(de?'Trainingsbilder filtern':'Filter training images');
     await filter.selectOption('confirmed');assert.equal(await page.locator('.learning-example-row').count(),1);
     const bulk=page.getByRole('button',{name:de?'Alle Fotos löschen':'Delete all photos',exact:true});
-    const zip=page.getByRole('button',{name:de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)',exact:true});
+    const zip=page.getByRole('button',{name:de?'Aufnahmen herunterladen (ZIP)':'Download captures (ZIP)',exact:true});
     const snapshot=()=>rows.map(e=>({id:e.id,expected_revision:e.revision}));
     const original=snapshot();
     await bulk.click();const dialog=page.getByRole('dialog');
     assert(await dialog.getByText(de?'Alle 4 Trainingsfotos dieses Zählers werden endgültig gelöscht (1 bestätigt, 2 offen, 1 unsicher).':'All 4 training photos for this meter will be permanently deleted (1 confirmed, 2 pending, 1 uncertain).',{exact:false}).isVisible());
-    assert(await dialog.getByText(de?'Der ZIP-Download enthält nur bestätigte Fotos.':'The ZIP download contains only confirmed photos.',{exact:false}).isVisible());
+    assert(await dialog.getByText(de?'Alte Einzelbilder ohne Aufnahmegruppe sind nicht im ZIP enthalten und gehen verloren.':'Older individual photos without a group are not in the ZIP and will be lost.',{exact:false}).isVisible());
     await dialog.getByRole('button',{name:de?'Abbrechen':'Cancel'}).click();assert.equal(mutations.length,0);
     const confirm=()=>dialog.getByRole('button',{name:de?'Endgültig löschen':'Delete permanently'}).click();
     const conflict=()=>page.getByText(de?'Daten wurden geändert.':'Data has changed.',{exact:false}).waitFor();
@@ -207,7 +207,7 @@ test('all-photo cleanup remains available even without confirmed photos and in a
     await page.reload();
     const filter=page.getByLabel('Filter training images');await filter.selectOption('confirmed');
     await page.getByText('No images in this filter.',{exact:true}).waitFor();
-    const zip=page.getByRole('button',{name:'Download confirmed images (ZIP)',exact:true});
+    const zip=page.getByRole('button',{name:'Download captures (ZIP)',exact:true});
     assert(await zip.isDisabled());
     await page.getByRole('button',{name:'Delete all photos',exact:true}).click();
     const dialog=page.getByRole('dialog');assert(await dialog.getByText('All 4 training photos for this meter will be permanently deleted (0 confirmed, 2 pending, 2 uncertain).',{exact:false}).isVisible());
@@ -267,7 +267,7 @@ test('verified crop is default in DE/mobile and EN/desktop, original toggle and 
     const de=language==='de',partial=de?'00123,4?5':'00123.4?5',input=page.getByLabel(de?'Abgelesener Rohstand (m³)':'Observed raw display (m³)');
     const confirm=page.getByRole('button',{name:de?'Wert bestätigen':'Confirm value',exact:true});
     const preview=page.getByRole('button',{name:de?'Ausschnitt':'Preview',exact:true}),original=page.getByRole('button',{name:'Original',exact:true});
-    const zip=page.getByRole('button',{name:de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)',exact:true});
+    const zip=page.getByRole('button',{name:de?'Aufnahmen herunterladen (ZIP)':'Download captures (ZIP)',exact:true});
     await page.locator('.learning-example-row').first().click();await page.getByRole('img',{name:de?'Ausschnitt des gespeicherten Zählerbilds':'Cropped retained meter image'}).waitFor();
     assert.equal(await preview.getAttribute('aria-pressed'),'true');assert.equal(await original.getAttribute('aria-pressed'),'false');
     assert.equal(requests.filter(r=>r.route.endsWith('/image')).length,0);
@@ -275,7 +275,7 @@ test('verified crop is default in DE/mobile and EN/desktop, original toggle and 
     assert.equal(await input.inputValue(),partial);assert(await confirm.isDisabled());
     assert(await page.getByText(de?'Unbekannte Ziffern (?) am Bild ablesen und ersetzen. Alle Stellen beibehalten, auch Nullen.':'Read and replace unknown digits (?) from the image. Keep every position, including zeros.',{exact:true}).isVisible());
     assert.match(await zip.getAttribute('class'),/primary/);
-    assert.equal(await zip.textContent(),de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)');
+    assert.equal(await zip.textContent(),de?'Aufnahmen herunterladen (ZIP)':'Download captures (ZIP)');
     await input.fill(de?'00123,45':'00123.45');assert(await confirm.isDisabled(),'removing the unknown position may not imply a trailing zero');
     assert(await page.locator('.learning-unknown').isVisible());assert.equal(mutations.length,0);
     const geometry=await page.evaluate(()=>{const input=document.querySelector('#learning-label-value').getBoundingClientRect(),button=document.querySelector('.learning-value-entry .primary').getBoundingClientRect(),image=document.querySelector('.learning-image').getBoundingClientRect();return {inputBottom:input.bottom,buttonBottom:button.bottom,imageTop:image.top};});
@@ -348,7 +348,7 @@ test('previous raw suggestion is explicit and confirmation opens next pending im
   });
 });
 
-test('grouped captures remain individually reviewable and have a separate explicit ZIP in DE and EN',async()=>{
+test('grouped captures remain individually reviewable and have a single primary ZIP in DE and EN',async()=>{
   for(const [language,width,ingress] of [['de',320,true],['en',1200,false]])await withPage({language,width,ingress,seeded:true,burstDemo:true,deep:'#/meter/'+meter+'/learning'},async({page,states,requests,mutations,exports,burstExports})=>{
     const de=language==='de',rows=states.get(meter).examples;
     await page.locator('.learning-example-row').first().waitFor();
@@ -357,10 +357,10 @@ test('grouped captures remain individually reviewable and have a separate explic
     const groupRows=page.locator('.learning-example-row .learning-example-burst');
     assert.deepEqual(await groupRows.allTextContents(),de?['Aufnahme 1/3 · 3/4 aufgenommen (unvollständig)','Aufnahme 2/3 · 3/4 aufgenommen (unvollständig)','Aufnahme 3/3 · 3/4 aufgenommen (unvollständig)']:['Capture 1/3 · 3/4 captured (incomplete)','Capture 2/3 · 3/4 captured (incomplete)','Capture 3/3 · 3/4 captured (incomplete)']);
     const legacy=page.locator('.learning-example-row').nth(2);assert.equal(await legacy.locator('.learning-example-burst').count(),0);
-    const completeZip=page.getByRole('button',{name:de?'Komplette Aufnahmegruppen exportieren':'Export complete capture groups',exact:true});
-    const confirmedZip=page.getByRole('button',{name:de?'Bestätigte Bilder herunterladen (ZIP)':'Download confirmed images (ZIP)',exact:true});
-    assert(await completeZip.isEnabled());assert(await confirmedZip.isEnabled());
-    assert(await page.getByText(de?'Aufnahmegruppen-ZIP: alle erhaltenen Bilder dieser Gruppen, auch offene und unsichere, mit individuellem Status und vorhandener bestätigter Beschriftung. Fehlende Bilder werden nicht ergänzt.':'Capture groups ZIP: all retained images from these groups, including pending and uncertain images, with individual status and any confirmed label. Missing images are not reconstructed.',{exact:true}).isVisible());
+    const completeZip=page.getByRole('button',{name:de?'Aufnahmen herunterladen (ZIP)':'Download captures (ZIP)',exact:true});
+    assert.equal(await page.locator('.learning-controls button').count(),1);
+    assert(await completeZip.isEnabled());assert.match(await completeZip.getAttribute('class'),/primary/);
+    assert(await page.getByText(de?'Alte Einzelbilder ohne Aufnahmegruppe sind nicht enthalten.':'Older individual photos without a group are not included.',{exact:false}).isVisible());
     await page.locator('.learning-example-row').first().click();await page.locator('.learning-image img').waitFor();
     const input=page.getByLabel(de?'Abgelesener Rohstand (m³)':'Observed raw display (m³)');
     assert.equal(await input.inputValue(),de?'12,3':'12.3');
@@ -369,13 +369,11 @@ test('grouped captures remain individually reviewable and have a separate explic
     await page.waitForFunction(()=>document.querySelector('#learning-label-value')?.value.replace(',','.')==='12.4');
     assert.equal(rows[0].label_m3,'13.5');assert.equal(rows[1].label_m3,null);assert.equal(rows[3].label_m3,null);assert.equal(mutations.length,1);
     await filter.selectOption('uncertain');
-    // Both endpoints are independent of filter; the grouped archive includes pending/uncertain rows.
+    // The grouped archive is independent of filter and includes pending/uncertain rows.
     let download=page.waitForEvent('download');await completeZip.click();assert.equal((await download).suggestedFilename(),'water-meter-learning-bursts.zip');
     await page.getByText(de?'Aufnahmegruppen-ZIP-Download gestartet. Alle Trainingsbilder bleiben gespeichert.':'Capture groups ZIP download started. All training images remain stored.',{exact:true}).waitFor();
     assert.equal(burstExports(),1);assert.equal(exports(),0);
-    download=page.waitForEvent('download');await confirmedZip.click();assert.equal((await download).suggestedFilename(),'water-meter-learning.zip');
-    await page.getByText(de?'ZIP-Download gestartet. Alle Trainingsbilder bleiben gespeichert.':'ZIP download started. All training images remain stored.',{exact:true}).waitFor();
-    assert.equal(exports(),1);assert.equal(burstExports(),1);assert.equal(mutations.length,1);assert.equal(states.get(meter).examples.length,4);
+    assert.equal(exports(),0);assert.equal(burstExports(),1);assert.equal(mutations.length,1);assert.equal(states.get(meter).examples.length,4);
     assert(requests.some(r=>r.method==='GET'&&r.route.endsWith('/learning/export-bursts')));
   });
 });
@@ -385,7 +383,61 @@ test('legacy-only training list does not offer a capture groups archive',async()
     await page.locator('.learning-example-row').first().waitFor();
     assert.equal(await page.locator('.learning-example-burst').count(),0);
     assert.equal(await page.getByRole('button',{name:'Export complete capture groups',exact:true}).count(),0);
-    assert(await page.getByRole('button',{name:'Download confirmed images (ZIP)',exact:true}).isEnabled());
+    assert(await page.getByRole('button',{name:'Download captures (ZIP)',exact:true}).isDisabled());
     assert(!requests.some(r=>r.route.endsWith('/learning/export-bursts')));assert.equal(mutations.length,0);
+  });
+});
+
+test('automatic review advance keeps the editor and reserved preview visible throughout delayed reload and image verification',async()=>{
+  await withPage({seeded:true,previewMode:'good',previewDelay:600,listDelayAfterMutation:600,deep:'#/meter/'+meter+'/learning'},async({page,mutations})=>{
+    await page.locator('.learning-example-row').first().click();await page.locator('.learning-image img').waitFor();
+    const area=page.locator('.learning-examples-area'),image=page.locator('.learning-image');
+    const before=await image.boundingBox();
+    await page.getByRole('button',{name:'Confirm value',exact:true}).click();
+    await page.getByText('Saved.',{exact:true}).waitFor();
+    assert.match(await area.getAttribute('class'),/has-selection/,'editor must not collapse while the post-save list request is pending');
+    assert.equal(await image.locator('img').count(),0,'previous image must not be presented as the next image');
+    assert(await page.getByRole('button',{name:'Confirm value',exact:true}).isDisabled());
+    assert.equal((await image.boundingBox()).height,before.height);
+    await page.waitForFunction(()=>document.querySelector('#learning-label-value')?.value==='');
+    assert(await page.getByRole('button',{name:'Confirm value',exact:true}).isDisabled(),'new image must be verified before confirmation');
+    assert.equal((await image.boundingBox()).height,before.height);
+    await image.locator('img').waitFor();
+    assert.equal((await image.boundingBox()).height,before.height);assert.equal(mutations.length,1);
+  });
+});
+test('verified partial optical candidates deliberately confirm one exact value and advance',async()=>{
+  for(const [language,width] of [['de',320],['en',1200]])await withPage({seeded:true,language,width,fallbackDemo:true,previewMode:'good',previewDelay:600,deep:'#/meter/'+meter+'/learning'},async({page,mutations})=>{
+    const de=language==='de';
+    await page.locator('.learning-example-row').first().click();
+    const group=page.locator('.learning-candidates'),choices=group.locator('button');
+    assert.equal(await group.getAttribute('data-ready'),'false');
+    assert.equal(await choices.count(),5);assert(await choices.first().isDisabled());
+    await page.locator('.learning-image img').waitFor();
+    assert.equal(await group.getAttribute('data-ready'),'true');assert(await choices.first().isEnabled());
+    assert.equal(await page.locator('#learning-label-value').inputValue(),de?'00123,415':'00123.415');
+    await page.getByRole('button',{name:de?'Wert 00123,425 bestätigen':'Confirm 00123.425',exact:true}).click();
+    await page.waitForFunction(()=>document.querySelector('#learning-label-value')?.value.replace(',','.')==='123.426');
+    assert.equal(mutations.length,1);
+    assert.deepEqual(mutations[0].body,{expected_revision:0,status:'confirmed',label_m3:'123.425'});
+    assert.equal(await group.count(),0);
+  });
+});
+test('failed capture groups ZIP is explicit and leaves all rows untouched',async()=>{
+  await withPage({seeded:true,burstDemo:true,burstExportStatus:503,deep:'#/meter/'+meter+'/learning'},async({page,mutations,burstExports,states})=>{
+    await page.getByRole('button',{name:'Download captures (ZIP)',exact:true}).click();
+    await page.getByText('Capture groups ZIP could not be downloaded. Nothing was deleted. (HTTP 503)',{exact:true}).waitFor();
+    assert.equal(burstExports(),1);assert.equal(mutations.length,0);assert.equal(states.get(meter).examples.length,4);
+  });
+});
+
+test('a partial optical candidate cannot confirm when both image representations fail verification',async()=>{
+  await withPage({seeded:true,fallbackDemo:true,previewMode:'wrongHash',wrongImage:true,deep:'#/meter/'+meter+'/learning'},async({page,mutations})=>{
+    await page.locator('.learning-example-row').first().click();
+    await page.getByText('Original image unavailable.',{exact:true}).waitFor();
+    assert.equal(await page.locator('.learning-candidates').getAttribute('data-ready'),'false');
+    assert(await page.locator('.learning-candidates button').first().isDisabled());
+    assert(await page.getByRole('button',{name:'Confirm value',exact:true}).isDisabled());
+    assert.equal(mutations.length,0);
   });
 });

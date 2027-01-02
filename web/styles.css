@@ -3,7 +3,6 @@
   color-scheme:light; --bg:#f8fafc; --panel:#ffffff; --text:#182b40; --muted:#52667a;
   --line:#cbd6e0; --accent:#24569a; --rail:#eaf0f6; --bad:#a32d39; --good:#1f6942;
   --warn:#8a5911; --button-text:#ffffff; --soft:#ebf2fa; --roi:#4a94dd;
-  --logo-ink:#153d48; --logo-accent:#447e85;
   --space-1:4px; --space-2:8px; --space-3:12px; --space-4:16px; --space-5:24px; --space-6:32px;
   --radius-control:6px; --radius-card:12px; --gutter:24px; --content-max:1240px;
   --subtle-line:#dfe6ed; --surface-muted:#f1f5f9; --nav-selected:#e2ecf8;
@@ -12,7 +11,6 @@
   color-scheme:dark; --bg:#172331; --panel:#1a2838; --text:#e7eff8; --muted:#a9bed1;
   --line:#3b4e62; --accent:#80b4f4; --rail:#14202d; --bad:#ffadb2; --good:#85d7a4;
   --warn:#edc678; --button-text:#142334; --soft:#20374f; --roi:#90bdf2;
-  --logo-ink:#e7eff8; --logo-accent:#80b4f4;
   --subtle-line:#2b3d50; --surface-muted:#162331; --nav-selected:#21364c;
 }
 * {box-sizing:border-box}
@@ -212,8 +210,7 @@ input,select {width:100%;min-width:0;padding:8px}
 
 /* Application shell: flat meter rail, independently scrolling main workspace. */
 .brand{display:flex;align-items:center;gap:9px;font-size:15px;line-height:1.2;color:var(--text);min-width:0}
-.brand-mark{display:block;flex:none;width:28px;height:28px}
-.logo-ink{fill:var(--logo-ink)}.logo-ink-stroke{stroke:var(--logo-ink)}.logo-accent-stroke{stroke:var(--logo-accent)}
+.brand-mark{display:block;flex:none;width:28px;height:28px;color:var(--accent)}
 .top{background:var(--panel)}
 .layout{grid-template-columns:232px minmax(0,1fr);height:calc(100dvh - 48px);min-height:0;overflow:hidden}
 .rail{display:flex;flex-direction:column;overflow-y:auto;overflow-x:hidden}.desktop-nav{flex:none}.rail-version{flex:none;margin-top:auto;padding:12px 10px 0;color:var(--muted);font-size:11px;font-variant-numeric:tabular-nums}.detail{overflow-y:auto;min-height:0;max-width:none;scrollbar-gutter:stable}
@@ -703,3 +700,27 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
   .overview-a {grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);gap:var(--space-4)}
   .reading-summary {padding-inline:var(--space-4)}
 }
+
+/* Shared currentColor SVG icon system. Keep accessible text and semantic colors. */
+.ui-icon{display:inline-block;flex:none;vertical-align:middle;pointer-events:none}
+.meter-menu-panel button{display:flex;align-items:center;gap:8px;text-align:left}
+.tabs button{display:inline-flex;align-items:center;gap:6px;flex-shrink:0}
+.tab-label{display:inline-flex;align-items:center;white-space:nowrap}
+.icon-heading{display:flex;align-items:center;gap:7px}
+.icon-heading>.ui-icon{color:var(--accent)}
+.status-icon,.optical-status-icon{width:14px;height:14px;min-width:14px;vertical-align:-2px}
+@media(max-width:620px){.tabs button{flex-direction:column;justify-content:center;gap:3px}.tabs .tab-icon{width:16px;height:16px}}
+/* Review stability: keep the same frame through loading, fallback and decode. */
+.learning-image {height:clamp(112px,20vh,210px);min-height:0;max-height:none;min-width:0}
+.learning-image:not(.zoomed) img {max-height:100%}
+.learning-image-note:empty {display:block;min-height:1.5em}
+.learning-image-note {min-height:1.5em}
+.learning-panel>.learning-action-status:empty {display:block}
+.learning-panel>.learning-action-status {min-height:1.5em}
+.learning-candidates {border-top:1px solid var(--subtle-line);margin-top:var(--space-3);padding-top:var(--space-3)}
+.learning-candidates[data-ready=false] {visibility:hidden}
+.learning-candidates h4 {margin:0 0 4px;font-size:13px;font-weight:650}
+.learning-candidate-buttons {display:grid;grid-template-columns:repeat(auto-fit,minmax(min(126px,100%),1fr));gap:var(--space-2);margin-top:var(--space-2)}
+.learning-candidate {font-variant-numeric:tabular-nums;color:var(--accent);font-weight:550;min-width:0;overflow-wrap:anywhere}
+@media (max-width:1050px) {.learning-examples-area.has-selection .learning-example-list {height:180px}}
+@media (max-width:620px) {.learning-examples-area.has-selection .learning-example-list {height:112px}.learning-image-note {min-height:2.8em}}

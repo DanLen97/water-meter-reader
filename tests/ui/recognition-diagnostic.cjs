@@ -22,6 +22,7 @@ async function fixture(fn,width=320,options={}){
         return route.abort();
       }
       if(url.pathname==='/')return route.fulfill({contentType:'text/html',body:'<!doctype html><meta name="viewport" content="width=device-width, initial-scale=1"><main id="test"></main>'});
+      if(url.pathname==='/ui-icons.mjs')return route.fulfill({contentType:'text/javascript',body:await fs.readFile(path.join(web,'ui-icons.mjs'))});
       if(url.pathname==='/recognition-diagnostic.mjs')return route.fulfill({contentType:'text/javascript',body:await fs.readFile(path.join(web,'recognition-diagnostic.mjs'))});
       if(url.pathname==='/api/v1/recognition-engine'){
         metadataCalls.push(route.request().method());
@@ -81,7 +82,7 @@ test('mismatched revision or malformed region evidence does not expose any candi
   await fixture(async(page,calls)=>{
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Recognition test unavailable.',{exact:true}).waitFor();
-    assert.equal(await page.locator('.optical-error .optical-status-icon').innerText(),'×');
+    assert.equal(await page.locator('.optical-error .optical-status-icon').getAttribute('data-icon'),'warning');
     assert.equal(await page.getByText('Candidate: 0',{exact:true}).count(),0);
     assert.equal(calls.length,1);
   },400,{reply:{...reply,revision:8}});
@@ -310,7 +311,7 @@ test('complete strict optical test has a green-only diagnostic result and lowest
   await fixture(async(page,calls)=>{
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Optical test succeeded',{exact:true}).waitFor();
-    assert.equal(await page.locator('.optical-success .optical-status-icon').innerText(),'✓');
+    assert.equal(await page.locator('.optical-success .optical-status-icon').getAttribute('data-icon'),'optical-hint');
     await page.getByText('92 / 100',{exact:true}).waitFor();
     await page.getByText('Lowest optical model score (uncalibrated), not a probability.',{exact:true}).waitFor();
     await page.getByText('Not a confirmed reading.',{exact:true}).waitFor();
@@ -325,7 +326,7 @@ test('a high raw optical score does not color uncertain phase evidence green',as
     await page.getByRole('button',{name:'Test recognition',exact:true}).click();
     await page.getByText('Optical test: uncertain',{exact:true}).waitFor();
     assert.equal(await page.locator('.optical-success').count(),0);
-    assert.equal(await page.locator('.optical-uncertain .optical-status-icon').innerText(),'△');
+    assert.equal(await page.locator('.optical-uncertain .optical-status-icon').getAttribute('data-icon'),'warning');
     await page.getByText('98.5 / 100',{exact:true}).waitFor();
     await page.getByText('Not a confirmed reading.',{exact:true}).waitFor();
     await openDiagnosticDetails(page);
