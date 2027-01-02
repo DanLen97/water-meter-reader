@@ -278,8 +278,8 @@ input,select {width:100%;min-width:0;padding:8px}
 
 /* Reserve inline baseline feedback space across draft/review states. Keep
    reset instructions unchanged through input updates and validation rerenders. */
-#baseline-review-status{min-block-size:3em;overflow-wrap:anywhere}
-#baseline-draft-marker{display:inline-block;min-inline-size:7.5em;min-block-size:1.5em;white-space:nowrap;vertical-align:middle}
+#baseline-review-status{min-block-size:4.5em;overflow-wrap:anywhere}
+#baseline-draft-marker{display:inline-block;inline-size:10.5em;min-inline-size:10.5em;min-block-size:1.5em;white-space:nowrap;vertical-align:middle}
 
 /* Keep the application shell and meter tab navigation stationary. Only the
    active tab panel scrolls, including narrow/mobile and ingress iframes. */
@@ -696,4 +696,10 @@ body{height:100%;height:100dvh;display:flex;flex-direction:column;overflow:hidde
   .learning-label-actions button,.learning-image-head button {font-size:12px;padding:6px 8px;min-height:32px}
   .learning-image-head {gap:5px;margin:4px 0 2px}
   .learning-image-note {font-size:12px;line-height:1.4;margin:2px 0}
+}
+/* The wide translated update action and 8rem readout both need space at
+   the narrower desktop breakpoint, including wider Linux system fonts. */
+@media (min-width:1200px) and (max-width:1319px) {
+  .overview-a {grid-template-columns:minmax(0,1.08fr) minmax(0,.92fr);gap:var(--space-4)}
+  .reading-summary {padding-inline:var(--space-4)}
 }
